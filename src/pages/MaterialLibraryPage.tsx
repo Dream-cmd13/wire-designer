@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { ConnectorsTab } from '@/components/materials/ConnectorsTab';
+import { ConnectorPreview } from '@/plugins/connectorPreview/ConnectorPreview';
 import { ExcelPreviewModal } from '@/components/materials/ExcelPreviewModal';
 import { FinishedHarnessMaterialDetailDialog } from '@/components/materials/FinishedHarnessMaterialDetailDialog';
 import { FinishedHarnessesTab } from '@/components/materials/FinishedHarnessesTab';
@@ -683,6 +684,7 @@ export function MaterialLibraryPage({
       </section>
 
       {/* 页签保留各自的筛选和页码，只有当前页签渲染表格。 */}
+      {activeTab === 'connectors' && <ConnectorPreview />}
       <ConnectorsTab
         connectors={connectors}
         priceIndex={priceIndex}
