@@ -10,13 +10,14 @@ export type AppRouteId =
   | 'drawing-workbench'
   | 'dwg-viewer'
   | 'model-viewer'
-  | 'materials';
+  | 'materials'
+  | 'selection';
 
 export interface AppRoute {
   id: AppRouteId;
   path: string;
   title: string;
-  section: 'projects' | 'auto-quote' | 'quote-requests' | 'designer' | 'drawing' | 'materials';
+  section: 'projects' | 'auto-quote' | 'quote-requests' | 'designer' | 'drawing' | 'materials' | 'selection';
 }
 
 export const appRoutes: Record<AppRouteId, AppRoute> = {
@@ -65,6 +66,7 @@ export const appRoutes: Record<AppRouteId, AppRoute> = {
     title: '物料库',
     section: 'materials',
   },
+  selection: { id: 'selection', path: '/selection', title: '选型', section: 'selection' },
 };
 
 export const defaultRoute = appRoutes['designer-projects'];
@@ -83,6 +85,7 @@ export function requiresAuth(route: AppRoute): boolean {
 export function shouldKeepRouteAfterLogin(route: AppRoute): boolean {
   return route.section === 'designer'
     || route.id === 'materials'
+    || route.id === 'selection'
     || route.id === 'drawing-workbench'
     || route.id === 'dwg-viewer'
     || route.id === 'model-viewer'

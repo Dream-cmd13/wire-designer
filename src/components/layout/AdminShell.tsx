@@ -12,6 +12,7 @@ import {
   LogOut,
   PanelLeftClose,
   PanelLeftOpen,
+  ListFilter,
   PenTool,
   Redo2,
   Undo2,
@@ -19,6 +20,7 @@ import {
 } from 'lucide-react';
 import { appRoutes, resolveRoleRoute, type AppRoute, type AppRouteId } from '@/lib/appRoute';
 import type { User as AppUser } from '@/types/user';
+import { canViewPricing } from '@/lib/permissions';
 import { PageHeaderActionsTarget } from './pageHeaderActionsTarget';
 
 export interface SidebarItem {
@@ -26,7 +28,7 @@ export interface SidebarItem {
   path?: string;
   icon: ComponentType<{ className?: string }>;
   children?: SidebarItem[];
-  access?: 'projects' | 'materials';
+  access?: 'projects' | 'materials' | 'selection';
 }
 
 const sidebarItems: SidebarItem[] = [
@@ -53,6 +55,7 @@ const sidebarItems: SidebarItem[] = [
     icon: Database,
     access: 'materials',
   },
+  { label: '选型', path: appRoutes.selection.path, icon: ListFilter, access: 'selection' },
   {
     label: '制作图纸',
     path: appRoutes['drawing-workbench'].path,
@@ -209,6 +212,7 @@ export function AdminShell({
   const accessProjects = canAccessProjects ?? Boolean(currentUser);
   const accessMaterials = canAccessMaterials ?? Boolean(currentUser);
   const visibleSidebarItems = sidebarItems.filter((item) => {
+    if (item.access === 'selection') return canViewPricing(currentUser?.role);
     if (currentUser && (!currentUser.role || currentUser.role === 'sales')) {
       return Object.values(appRoutes).some((route) => route.path === item.path && resolveRoleRoute(route, 'sales') === route);
     }
@@ -219,6 +223,7 @@ export function AdminShell({
   const showDesignerActions = (currentUser?.role === 'engineer' || currentUser?.role === 'admin') && route.section === 'designer' && Boolean(currentProjectId && currentProjectName);
   const showQuoteToggle = route.section === 'quote-requests' && (currentUser?.role === 'sales' || currentUser?.role === 'admin');
   const contextLabel = route.section === 'quote-requests' ? undefined
+    : route.id === 'selection' ? '接插件 · 参数、图纸与价格'
     : route.id === 'drawing-workbench'
     ? '独立制图 · 新建后导出'
     : route.id === 'model-viewer'

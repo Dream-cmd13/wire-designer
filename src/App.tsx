@@ -43,6 +43,7 @@ const DrawingWorkbenchPage = lazy(() => import('@/pages/DrawingWorkbenchPage').t
 const DwgViewerPage = lazy(() => import('@/pages/DwgViewerPage').then((module) => ({ default: module.DwgViewerPage })));
 const ModelViewerPage = lazy(() => import('@/pages/ModelViewerPage').then((module) => ({ default: module.ModelViewerPage })));
 const RequestQuotePage = lazy(() => import('@/pages/RequestQuotePage'));
+const ConnectorPreview = lazy(() => import('@/plugins/connectorPreview/ConnectorPreview'));
 const QuoteRequestsPage = lazy(() => import('@/pages/QuoteRequestsPage'));
 const AutoQuotePage = lazy(() => import('@/pages/AutoQuotePage').then((module) => ({ default: module.AutoQuotePage })));
 
@@ -681,6 +682,7 @@ export default function App() {
     if (route.id === 'materials') {
       return <MaterialLibraryPage key={`${currentUser?.id}:${currentUser?.role}`} />;
     }
+    if (route.id === 'selection' && currentUser && !restricted) return <ConnectorPreview />;
 
     if (route.id === 'designer-projects') {
       return (
