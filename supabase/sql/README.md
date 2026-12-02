@@ -1,3 +1,9 @@
+## 线材改为按米单价（2026-12-02）
+
+现有库执行 [`supabase/updates/20261202_wire_price_per_meter.sql`](../updates/20261202_wire_price_per_meter.sql)，并同步构建部署 `quote` Edge Function（`npm run quote:build`）与前端；全新库直接使用已更新的 `10_schema/03_material_prices.sql` 与 `40_seed/04_material_prices.sql`。迁移保留每款线材原有 1 米（`length_mm = 1000`）的含税单价并原地转为 `length_mm = 0, unit = '元/米'`，清理其余长度档位行，并收紧约束 `material_prices_kind_length_unit_check`；执行前需确保不存在缺少 1000mm 基准价的线材。
+
+执行前备份命令：`select count(*), kind, unit from public.material_prices group by kind, unit order by kind, unit;` 与 `create table if not exists public.material_prices_backup_20261202 as table public.material_prices;`；执行后核对连接器、外模、内模数量和单价未变，线材均已转为 `length_mm = 0, unit = '元/米'` 且原 `1000mm` 价格保留。回退时恢复旧约束并从备份表还原 `元/条` 行，同时回退 `quote` 函数及前端版本。
+
 ## 三维模型文件上限 50 MiB（2026-11-26）
 
 已安装三维模型功能的库，在发布配套前端前执行 [`20261126_model_file_limit_50_mib.sql`](../updates/20261126_model_file_limit_50_mib.sql)。可以从 20 MiB 或 30 MiB 直接升级；旧的 30 MiB 迁移未执行时直接跳过，已执行时保留原记录。新库使用下方已更新的表与桶脚本。升级后不要重跑旧的 20 MiB 初始化或 30 MiB 迁移，以免降低上限。
@@ -58,7 +64,7 @@ node --env-file=.env scripts/migrate-dwg-drawings.mjs --project-ref '<项目 ref
 上线前先执行 `supabase/updates/20261012_material_price_edit.sql`，再部署前端。全新库在 `10_schema/07_pricing_permissions.sql` 之后执行 `10_schema/08_material_price_edit.sql`。
 脚本仅新增可重复安装的保存函数，不更新或删除现有数据。执行前备份价格表、审计表并记录行数；执行后核对原记录、金额及行数未变。
 恢复方案：回退前端版本；若需撤销接口，撤销 `save_material_prices(jsonb)` 的 authenticated 执行权限，保留价格数据及审计记录。已编辑的价格如需恢复，应按审计记录逐项核对后单独授权处理。
-工程师、管理员可编辑连接器、外模、内模单价及线材整条长度档位价格；允许零元和最多六位小数，未定价空值不写入，已有档位不改长度、不删除。
+工程师、管理员可编辑连接器、外模、内模单价（元/个）及线材单价（元/米）；允许零元和最多六位小数，未定价空值不写入，已有价格不可清空。
 保存仅提交修改行并校验原更新时间，新档位要求原记录不存在；任一冲突或无效值使整批回滚。Excel 导入仍为明确覆盖导入，后续手工保存将检测其版本变化。
 
 # Supabase SQL 执行顺序
@@ -124,7 +130,7 @@ values ('替换为准确的管理员账号UUID'::uuid, 'admin');
 13. `supabase/updates/20261013_password_change_required.sql`、`20261014_document_revision.sql`：与现有库使用同一迁移，保证新库具备强制改密门禁与文档版本控制。
 14. `40_seed/01_catalog_items.sql`：写入统一目录基线数据。
 15. `40_seed/02_real_harness_catalog.sql`：写入 12 个真实连接器和 10 个真实线材。
-16. `40_seed/04_material_prices.sql`：写入 24 个目录项的 54 条共享价格档位（依赖第 14、15 步的目录项，可单独重复执行）。
+16. `40_seed/04_material_prices.sql`：写入 24 个目录项的 26 条共享单价记录（连接器/外模/内模按元/个，线材按元/米；依赖第 14、15 步的目录项，可单独重复执行）。
 17. `40_seed/05_finished_harness_materials.sql`：写入外部系统导出的成品线束物料（可单独重复执行）。
 18. `40_seed/06_finished_harness_cost_analyses.sql`：写入 43 个成品方案成本分析、工序工时与定价公式推导基线数据（只新增或更新，可单独重复执行）。
 19. `40_seed/07_finished_harness_drawings.sql`：为原本无图纸的成品方案回填补充 2D 图纸对象路径（仅当 `file_2d` 为空时更新，可单独重复执行）。

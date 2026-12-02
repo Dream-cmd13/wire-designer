@@ -21,8 +21,8 @@ export function validatePrices(value: unknown): MaterialPrice[] {
       || typeof row.resourceId !== 'string' || !row.resourceId.trim()
       || typeof row.name !== 'string' || !row.name.trim()
       || typeof row.specification !== 'string' || !row.specification.trim()
-      || !Number.isSafeInteger(row.lengthMm)
-      || (row.kind === 'wire' ? row.lengthMm <= 0 || row.unit !== '元/条' : row.lengthMm !== 0 || row.unit !== '元/个')
+      || row.lengthMm !== 0
+      || row.unit !== (row.kind === 'wire' ? '元/米' : '元/个')
       || typeof row.taxIncludedPrice !== 'string'
       || !/^\d{1,9}(\.\d{1,6})?$/.test(row.taxIncludedPrice)) {
       throw new UserFacingError(`第 ${index + 2} 行价格、单位、长度或物料信息无效（单价最多 6 位小数）`);

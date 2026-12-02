@@ -295,7 +295,7 @@ export function MaterialLibraryPage({
 
       const latestCatalog = useCatalogStore.getState().snapshot ?? snapshot;
       const shared = latest.book?.prices ?? [];
-      const templateRows = buildCatalogPriceTemplateRows(latestCatalog, shared);
+      const templateRows = buildCatalogPriceTemplateRows(latestCatalog);
 
       if (!templateRows.length) {
         notify({
@@ -518,11 +518,6 @@ export function MaterialLibraryPage({
                 <p className="text-[11px] text-blue-800/80">
                   导入为增量更新，仅写入新增或单价变动的记录；删除 Excel 中的行不会删除系统已有价格。
                 </p>
-                {pendingImport.overMaxLengthCount > 0 && (
-                  <p className="text-[11px] font-medium text-amber-700">
-                    提醒：含 {pendingImport.overMaxLengthCount} 项超过 5 米的线材档位（系统自动报价超过 5 米将转人工核价）。
-                  </p>
-                )}
               </div>
               <div className="flex items-center gap-2">
                 <button

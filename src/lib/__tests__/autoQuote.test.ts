@@ -115,7 +115,7 @@ const mockCatalog: CatalogSnapshot = {
 function createPrices(config: NonNullable<ReturnType<typeof buildAutoQuoteConfig>['config']>): MaterialPrice[] {
   return getQuoteMaterials(config, mockCatalog).map((row) => ({
     ...row,
-    lengthMm: row.lengthMm,
+    lengthMm: 0,
     taxIncludedPrice: row.kind === 'wire' ? '4.50' : row.kind === 'connector' ? '2.80' : row.kind === 'inner-mold' ? '0.30' : '1.20',
   }));
 }

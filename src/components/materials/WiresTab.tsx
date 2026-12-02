@@ -4,8 +4,7 @@ import { useMaterialTabPage } from './useMaterialTabPage';
 import { MaterialPagination } from '@/components/materials/MaterialPagination';
 import { PriceUpdateInfo } from '@/components/materials/PriceUpdateInfo';
 import {
-  formatWireTierLength,
-  getWirePricesFromIndex,
+  getWirePriceFromIndex,
   type MaterialPriceIndex,
 } from '@/components/materials/materialPriceLookup';
 import { formatMaterialPrice } from '@/lib/materialPriceEdit';
@@ -104,7 +103,7 @@ export function WiresTab({
 
       if (!(matchQ && matchK && matchA && matchSh)) return false;
       if (wirePriceStatus === 'all') return true;
-      const hasPrice = getWirePricesFromIndex(priceIndex, w).length > 0;
+      const hasPrice = Boolean(getWirePriceFromIndex(priceIndex, w));
       return wirePriceStatus === 'priced' ? hasPrice : !hasPrice;
     });
   }, [wires, wireQuery, wireKind, wireAwg, wireShielded, wirePriceStatus, priceIndex]);
@@ -228,13 +227,15 @@ export function WiresTab({
                 <th className="w-[90px] min-w-[80px] px-4 py-3 font-semibold">芯数 / 屏蔽</th>
                 <th className="w-[110px] min-w-[100px] px-4 py-3 font-semibold">绝缘与外径 OD</th>
                 <th className="w-[110px] min-w-[100px] px-4 py-3 font-semibold">耐温与电气</th>
-                <th className="w-[240px] min-w-[230px] px-3.5 py-3 font-semibold text-right">参考单价与档位</th>
+                <th className="w-[120px] min-w-[110px] px-4 py-3 font-semibold text-right">含税单价</th>
                 <th className="w-[80px] min-w-[80px] px-4 py-3 font-semibold text-center">计价单位</th>
+                <th className="min-w-[160px] px-4 py-3 font-semibold">价格更新时间</th>
+                <th className="min-w-[105px] px-4 py-3 font-semibold">价格更新人</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {paginatedWires.map((w) => {
-                const wireTiers = getWirePricesFromIndex(priceIndex, w);
+                const price = getWirePriceFromIndex(priceIndex, w);
                 const s = w.spec;
                 return (
                   <tr key={w.id} className="hover:bg-slate-50 transition-colors">
@@ -303,55 +304,23 @@ export function WiresTab({
                         {s.flameTest || s.ingressProtection || '-'}
                       </p>
                     </td>
-                    <td className="w-[240px] min-w-[230px] px-3.5 py-3 text-right">
-                      {wireTiers.length > 0 ? (
-                        <div className="flex flex-col items-end">
-                          {wireTiers.length === 1 ? (
-                            <div
-                              className="inline-flex flex-wrap items-center gap-1.5 rounded-md border border-emerald-200/90 bg-emerald-50/90 px-2.5 py-1 text-xs whitespace-nowrap shadow-2xs"
-                              title={`线长档位 ≤ ${formatWireTierLength(wireTiers[0].lengthMm)} (${wireTiers[0].lengthMm}mm): 含税单价 ¥${formatMaterialPrice(wireTiers[0].taxIncludedPrice)} / 条`}
-                            >
-                              <span className="font-mono text-xs font-semibold text-emerald-700">
-                                {formatWireTierLength(wireTiers[0].lengthMm)}:
-                              </span>
-                              <span className="tabular-nums font-bold text-emerald-800">
-                                ¥ {formatMaterialPrice(wireTiers[0].taxIncludedPrice)}
-                              </span>
-                              <div className="w-full"><PriceUpdateInfo price={wireTiers[0]} /></div>
-                            </div>
-                          ) : (
-                            <div className="grid grid-cols-1 gap-1.5 w-full min-w-[230px]">
-                              {wireTiers.map((tier) => {
-                                const lenStr = formatWireTierLength(tier.lengthMm);
-                                return (
-                                  <div
-                                    key={tier.lengthMm}
-                                    className="flex flex-wrap items-center justify-between gap-1 rounded-md border border-emerald-200/90 bg-emerald-50/90 px-2 py-1 text-xs whitespace-nowrap shadow-2xs"
-                                    title={`线长档位 ≤ ${lenStr} (${tier.lengthMm}mm): 含税单价 ¥${formatMaterialPrice(tier.taxIncludedPrice)} / 条`}
-                                  >
-                                    <span className="font-mono text-xs font-semibold text-emerald-700">
-                                      {lenStr}:
-                                    </span>
-                                    <span className="tabular-nums font-bold text-emerald-800">
-                                      ¥ {formatMaterialPrice(tier.taxIncludedPrice)}
-                                    </span>
-                                    <div className="w-full"><PriceUpdateInfo price={tier} /></div>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          )}
-                        </div>
+                    <td className="w-[120px] min-w-[110px] px-4 py-3 text-right">
+                      {price ? (
+                        <span className="inline-block whitespace-nowrap rounded-md border border-emerald-200/90 bg-emerald-50/90 px-2.5 py-0.5 text-xs font-bold tabular-nums text-emerald-700 shadow-2xs">
+                          ¥ {formatMaterialPrice(price.taxIncludedPrice)}
+                        </span>
                       ) : (
-                        <span className="inline-block px-2 py-1 text-xs text-slate-400">
+                        <span className="inline-block px-2 py-0.5 text-xs text-slate-400">
                           待定价
                         </span>
                       )}
                       {renderEditPriceButton(w.resourceItemId || w.id, 'wire')}
                     </td>
                     <td className="w-[80px] min-w-[80px] px-4 py-3 text-center text-slate-500 whitespace-nowrap">
-                      元/条
+                      {price?.unit ?? '元/米'}
                     </td>
+                    <td className="px-4 py-3 whitespace-nowrap"><PriceUpdateInfo price={price} field="time" /></td>
+                    <td className="px-4 py-3"><PriceUpdateInfo price={price} field="user" /></td>
                   </tr>
                 );
               })}

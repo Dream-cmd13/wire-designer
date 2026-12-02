@@ -36,7 +36,7 @@ function LineRow({ line }: { line: QuoteLine }) {
       <span className="font-medium text-slate-700">{line.name}</span>
       <div className="ml-auto flex items-baseline gap-3 tabular-nums">
         <span className="text-[11px] text-slate-400">
-          {line.points} × ¥{line.unitPrice}
+          {line.kind === 'wire' ? `${line.points}m × ¥${line.unitPrice}/m` : `${line.points} × ¥${line.unitPrice}`}
         </span>
         <span className="min-w-[4.25rem] text-right font-semibold text-slate-900">
           ¥{formatQuoteMoney(line.amount)}
@@ -327,7 +327,7 @@ export function AutoQuotePriceCard({
             ))}
           </ul>
           <p className="pt-1 text-[11px] text-rose-700">
-            请确认物料库中是否已维护对应物料的含税价格档位。
+            请确认物料库中是否已维护对应物料的含税单价。
           </p>
         </div>
       )}

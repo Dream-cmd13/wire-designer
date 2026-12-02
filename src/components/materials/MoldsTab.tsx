@@ -5,7 +5,7 @@ import { MaterialPagination } from '@/components/materials/MaterialPagination';
 import { PriceUpdateInfo } from '@/components/materials/PriceUpdateInfo';
 import type { MaterialPriceIndex, MoldRow } from '@/components/materials/materialPriceLookup';
 import { formatMaterialPrice } from '@/lib/materialPriceEdit';
-import { materialPriceTierKey, type QuoteMaterial } from '@/lib/quoteMaterials';
+import { materialPriceKey, type QuoteMaterial } from '@/lib/quoteMaterials';
 import type { OvermoldSpec } from '@/types/harness';
 
 interface MoldsTabState {
@@ -101,10 +101,10 @@ export function MoldsTab({
             </thead>
             <tbody className="divide-y divide-slate-100">
               {paginatedOvermolds.map(({ candidate, parent }) => {
-                const price = priceIndex.moldMap.get(materialPriceTierKey(candidate));
+                const price = priceIndex.moldMap.get(materialPriceKey(candidate));
                 const inner = candidate.kind === 'inner-mold';
                 return (
-                  <tr key={materialPriceTierKey(candidate)} className="hover:bg-slate-50 transition-colors">
+                  <tr key={materialPriceKey(candidate)} className="hover:bg-slate-50 transition-colors">
                     <td className="px-4 py-3">
                       <p className="font-semibold text-slate-900">{candidate.name}</p>
                       <p className="mt-0.5 font-mono text-[11px] text-blue-600">{parent.id}</p>

@@ -41,7 +41,7 @@ function fixture() {
 }
 
 function quote(config: HarnessConfig, catalog: CatalogSnapshot) {
-  const prices = getQuoteMaterials(config, catalog).map(row => ({ ...row, taxIncludedPrice: '2' }));
+  const prices = getQuoteMaterials(config, catalog).map(row => ({ ...row, lengthMm: 0, taxIncludedPrice: '2' }));
   const result = quoteForRole(config, catalog, prices, DEFAULT_PRICING_SETTINGS, 'engineer');
   expect(result.status, JSON.stringify(result)).toBe('ready');
   if (!('price' in result) || !result.price.breakdown) throw new Error(JSON.stringify(result));
@@ -129,7 +129,7 @@ describe('quotation from canvas connections', () => {
   it('blocks references to nonexistent pins rather than silently producing a cheaper quote', () => {
     const { config, catalog } = fixture();
     config.materials[0].circuits[0].start!.pin = 99;
-    const prices = getQuoteMaterials(config, catalog).map(row => ({ ...row, taxIncludedPrice: '2' }));
+    const prices = getQuoteMaterials(config, catalog).map(row => ({ ...row, lengthMm: 0, taxIncludedPrice: '2' }));
     expect(quoteForRole(config, catalog, prices, DEFAULT_PRICING_SETTINGS, 'engineer').status).toBe('blocked');
   });
 

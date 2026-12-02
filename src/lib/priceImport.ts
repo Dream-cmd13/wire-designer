@@ -13,13 +13,11 @@ export const PRICE_KIND_LABEL = {
   'inner-mold': '内模',
 } as const;
 const PRICE_PATTERN = /^\d{1,9}(\.\d{1,6})?$/;
-const MAX_WIRE_AUTO_LENGTH_MM = 5000;
 const MAX_REPORTED_ERRORS = 8;
 
 export interface ParsedPriceWorkbook {
   prices: MaterialPrice[];
   skippedUnpricedCount: number;
-  overMaxLengthCount: number;
 }
 
 export interface PriceImportDiffItem {
@@ -37,10 +35,16 @@ export interface PriceImportDiff {
 }
 
 export function createPriceTemplate(materials: QuoteMaterial[], prices: MaterialPrice[]) {
-  const lookup = new Map(prices.map((row) => [materialPriceKey(row), row.taxIncludedPrice]));
-  const rows = materials.filter((row) => row.specification).map((row) => {
+  const lookup = new Map(prices.map((row) => [materialPriceKey({ ...row, lengthMm: 0 }), row.taxIncludedPrice]));
+  const uniqueMaterials = new Map<string, QuoteMaterial>();
+  for (const row of materials) {
+    if (!row.specification) continue;
+    const key = materialPriceKey({ ...row, lengthMm: 0 });
+    if (!uniqueMaterials.has(key)) uniqueMaterials.set(key, { ...row, lengthMm: 0 });
+  }
+  const rows = [...uniqueMaterials.values()].map((row) => {
     const price = lookup.get(materialPriceKey(row));
-    return [PRICE_KIND_LABEL[row.kind], row.name, formatMaterialSpecification(row), row.unit, price === undefined ? '' : Number(price)];
+    return [PRICE_KIND_LABEL[row.kind], row.name, formatMaterialSpecification(row, false), row.unit, price === undefined ? '' : Number(price)];
   });
   const book = XLSX.utils.book_new();
   const sheet = XLSX.utils.aoa_to_sheet([HEADERS, ...rows]);
@@ -57,17 +61,6 @@ function normalizeText(value: string): string {
 
 function matchKey(kind: string, name: string, specification: string, unit: string): string {
   return JSON.stringify([kind, normalizeText(name), normalizeText(specification), unit]);
-}
-
-function splitWireLength(specification: string, rowNumber: number) {
-  const normalized = normalizeText(specification);
-  const match = /^(.*?)\s+(\d+(?:\.\d+)?)\s*(MM|M|毫米|米)$/.exec(normalized);
-  if (!match) throw new UserFacingError(`第 ${rowNumber} 行线材规格末尾须有长度，例如 0.6m 或 600mm`);
-  const length = new Decimal(match[2]).mul(match[3] === 'M' || match[3] === '米' ? 1000 : 1);
-  if (!length.isInteger() || length.lte(0) || length.gt(Number.MAX_SAFE_INTEGER)) {
-    throw new UserFacingError(`第 ${rowNumber} 行线长必须为正整数毫米`);
-  }
-  return { specification: match[1].trim(), lengthMm: length.toNumber() };
 }
 
 function normalizePriceCell(rawCell: unknown): string | null {
@@ -122,7 +115,6 @@ export function parsePriceWorkbookDetailed(data: ArrayBuffer, candidates: QuoteM
   const errors: string[] = [];
   const seenKeys = new Map<string, number>();
   let skippedUnpricedCount = 0;
-  let overMaxLengthCount = 0;
 
   rows.slice(1).forEach((row, offset) => {
     if (row.every((cell) => String(cell ?? '').trim() === '')) return;
@@ -140,16 +132,7 @@ export function parsePriceWorkbookDetailed(data: ArrayBuffer, candidates: QuoteM
     }
 
     const name = String(row[1] ?? '').trim();
-    const rawSpec = String(row[2] ?? '').trim();
-    let specification: string;
-    let lengthMm: number;
-    try {
-      ({ specification, lengthMm } = kind === 'wire' ? splitWireLength(rawSpec, rowNumber) : { specification: rawSpec, lengthMm: 0 });
-    } catch (cause) {
-      errors.push(cause instanceof UserFacingError ? cause.message : `第 ${rowNumber} 行线材规格无效`);
-      return;
-    }
-
+    const specification = String(row[2] ?? '').trim();
     const unit = String(row[3] ?? '').trim();
     const matches = index.get(matchKey(kind, name, specification, unit));
     if (!matches?.size) {
@@ -163,13 +146,12 @@ export function parsePriceWorkbookDetailed(data: ArrayBuffer, candidates: QuoteM
 
     const candidate = [...matches.values()][0];
     if (!PRICE_PATTERN.test(priceText)
-      || !Number.isSafeInteger(lengthMm)
-      || (candidate.kind === 'wire' ? lengthMm <= 0 || candidate.unit !== '元/条' : lengthMm !== 0 || candidate.unit !== '元/个')) {
-      errors.push(`第 ${rowNumber} 行价格、单位、长度或物料信息无效（单价最多 6 位小数）`);
+      || candidate.unit !== (candidate.kind === 'wire' ? '元/米' : '元/个')) {
+      errors.push(`第 ${rowNumber} 行价格、单位或物料信息无效（单价最多 6 位小数）`);
       return;
     }
 
-    const key = materialPriceKey({ ...candidate, lengthMm });
+    const key = materialPriceKey({ ...candidate, lengthMm: 0 });
     const firstRow = seenKeys.get(key);
     if (firstRow !== undefined) {
       errors.push(`第 ${rowNumber} 行与第 ${firstRow} 行记录重复`);
@@ -177,10 +159,7 @@ export function parsePriceWorkbookDetailed(data: ArrayBuffer, candidates: QuoteM
     }
     seenKeys.set(key, rowNumber);
 
-    if (candidate.kind === 'wire' && lengthMm > MAX_WIRE_AUTO_LENGTH_MM) {
-      overMaxLengthCount += 1;
-    }
-    result.push({ ...candidate, lengthMm, taxIncludedPrice: priceText });
+    result.push({ ...candidate, lengthMm: 0, taxIncludedPrice: priceText });
   });
 
   if (errors.length === 1) throw new UserFacingError(errors[0]);
@@ -199,7 +178,6 @@ export function parsePriceWorkbookDetailed(data: ArrayBuffer, candidates: QuoteM
   return {
     prices: validatePrices(result),
     skippedUnpricedCount,
-    overMaxLengthCount,
   };
 }
 

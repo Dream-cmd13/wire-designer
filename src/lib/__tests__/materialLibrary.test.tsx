@@ -140,17 +140,8 @@ const mockPriceBook: PriceBook = {
       resourceId: 'res-wire-1',
       name: '测试电子线',
       specification: JSON.stringify(['electronic', 22, '黑色', '1007']),
-      lengthMm: 500,
-      unit: '元/条',
-      taxIncludedPrice: '1.80',
-    },
-    {
-      kind: 'wire',
-      resourceId: 'res-wire-1',
-      name: '测试电子线',
-      specification: JSON.stringify(['electronic', 22, '黑色', '1007']),
-      lengthMm: 1000,
-      unit: '元/条',
+      lengthMm: 0,
+      unit: '元/米',
       taxIncludedPrice: '2.60',
     },
   ],
@@ -226,7 +217,7 @@ describe('MaterialLibraryPage', () => {
     }
   });
 
-  it('renders wires tab correctly with multi-tier price tags and per-strip unit', () => {
+  it('renders wires tab correctly with per-meter price and update metadata', () => {
     setCatalogSnapshot(mockSnapshot);
     useCatalogStore.setState({ status: 'ready', snapshot: mockSnapshot });
     useCatalogStore.getInitialState = () => useCatalogStore.getState();
@@ -239,12 +230,14 @@ describe('MaterialLibraryPage', () => {
     expect(html).toContain('22 AWG');
     expect(html).toContain('300V');
 
-    // 多档位价格与元/条单位
-    expect(html).toContain('0.5m:');
-    expect(html).toContain('¥ 1.80');
-    expect(html).toContain('1m:');
+    // 按米含税单价与更新人信息列
+    expect(html).not.toContain('0.5m:');
+    expect(html).not.toContain('1m:');
     expect(html).toContain('¥ 2.60');
-    expect(html).toContain('元/条');
+    expect(html).toContain('元/米');
+    expect(html).toContain('>含税单价</th>');
+    expect(html).toContain('>价格更新时间</th>');
+    expect(html).toContain('>价格更新人</th>');
 
     // 统一分页组件
     expect(html).toContain('显示 1 - 1 条');
@@ -299,12 +292,7 @@ describe('MaterialLibraryPage', () => {
     const candidates = getCatalogPriceCandidates(mockSnapshot);
     expect(candidates.length).toBe(3);
 
-    const emptyPriceBook: PriceBook = {
-      importedAt: new Date().toISOString(),
-      sourceName: 'empty.xlsx',
-      prices: [],
-    };
-    const templateRows = buildCatalogPriceTemplateRows(mockSnapshot, emptyPriceBook.prices);
+    const templateRows = buildCatalogPriceTemplateRows(mockSnapshot);
 
     // 即使没有任何价格，也要包含全部物料候选以支持批量补价
     expect(templateRows.length).toBeGreaterThanOrEqual(3);
@@ -313,19 +301,17 @@ describe('MaterialLibraryPage', () => {
     expect(names).toContain('测试电子线');
     expect(names).toContain('直头外模');
 
-    // 线缆默认生成 1000mm 档位
+    // 线缆统一按元/米（lengthMm = 0）导出
     const wireRow = templateRows.find((r) => r.name === '测试电子线');
-    expect(wireRow?.lengthMm).toBe(1000);
-    expect(wireRow?.unit).toBe('元/条');
+    expect(wireRow?.lengthMm).toBe(0);
+    expect(wireRow?.unit).toBe('元/米');
   });
 
-  it('preserves all existing wire price tiers when exporting template', () => {
-    const templateRows = buildCatalogPriceTemplateRows(mockSnapshot, mockPriceBook.prices);
-
-    // 线缆在 mockPriceBook 中有 500mm 与 1000mm 两个档位，应全部导出
+  it('exports one per-meter row for each wire in the catalog', () => {
+    const templateRows = buildCatalogPriceTemplateRows(mockSnapshot);
     const wireRows = templateRows.filter((r) => r.name === '测试电子线');
-    expect(wireRows.length).toBe(2);
-    expect(wireRows.map((r) => r.lengthMm).sort((a, b) => a - b)).toEqual([500, 1000]);
+    expect(wireRows).toHaveLength(1);
+    expect(wireRows[0]).toMatchObject({ lengthMm: 0, unit: '元/米' });
   });
 
   it('does not falsely match price when resourceId is identical but specification differs', () => {
@@ -379,8 +365,8 @@ describe('MaterialLibraryPage', () => {
           resourceId: 'res-wire-1',
           name: '旧电子线名称',
           specification: JSON.stringify(['electronic', 22, '黑色', '1007']),
-          lengthMm: 1000,
-          unit: '元/条',
+          lengthMm: 0,
+          unit: '元/米',
           taxIncludedPrice: '3.50',
         },
         {
@@ -395,7 +381,7 @@ describe('MaterialLibraryPage', () => {
       ],
     };
 
-    const templateRows = buildCatalogPriceTemplateRows(mockSnapshot, outdatedPriceBook.prices);
+    const templateRows = buildCatalogPriceTemplateRows(mockSnapshot);
     // 导出的模板必须使用当前 Catalog 的权威名称
     const connRow = templateRows.find((r) => r.resourceId === 'res-conn-1');
     expect(connRow?.name).toBe('测试连接器A');
@@ -726,8 +712,8 @@ describe('MaterialLibraryPage', () => {
             resourceId: 'res-wire-p-21',
             name: '测试线缆-21',
             specification: JSON.stringify(['electronic', 20, '黑色', '1007']),
-            lengthMm: 1000,
-            unit: '元/条',
+            lengthMm: 0,
+            unit: '元/米',
             taxIncludedPrice: '3.50',
           },
         ],

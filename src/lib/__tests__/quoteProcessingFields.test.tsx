@@ -27,7 +27,7 @@ function Harness({ processingBasis = 'specification' }: { processingBasis?: 'con
   }));
   const catalog = { overmolds: [{ id: 'm', resourceItemId: 'm', name: '外模', outerMaterial: '黑色PVC', outerHardness: '45P', outerForm: 'straight' }] } as CatalogSnapshot;
   const saved = parseHarnessConfig(JSON.parse(JSON.stringify(config)));
-  const prices = getQuoteMaterials(config, catalog).map(row => ({ ...row, taxIncludedPrice: '2' }));
+  const prices = getQuoteMaterials(config, catalog).map(row => ({ ...row, lengthMm: 0, taxIncludedPrice: '2' }));
   const result = saved.success ? calculatePrice(saved.data, prices, catalog) : null;
   return <>
     <QuoteProcessingFields config={config} onChange={counts => setConfig(current => ({

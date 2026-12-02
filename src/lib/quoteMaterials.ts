@@ -1,6 +1,5 @@
 import type { HarnessConfig } from '@/types/harness';
 import type { CatalogSnapshot } from '@/types/catalog';
-import type { MaterialPrice } from '@/repositories/priceRepository';
 import { applyCatalogWireSpec } from './wireCatalog';
 import { resolveColor } from './canvasMaterials';
 import { getAvailableInnerMold } from './overmoldSpec';
@@ -11,7 +10,7 @@ export interface QuoteMaterial {
   name: string;
   specification: string;
   lengthMm: number;
-  unit: '元/个' | '元/条';
+  unit: '元/个' | '元/米';
   quantity: number;
 }
 
@@ -25,11 +24,6 @@ function normalizeSpecification(value: string): string {
 
 export function materialPriceKey(row: Omit<QuoteMaterial, 'name' | 'quantity'>): string {
   return JSON.stringify([row.kind, row.resourceId, normalizeSpecification(row.specification), row.lengthMm, row.unit]);
-}
-
-/** Price-tier identity, intentionally excluding length so the quote can choose the next tier. */
-export function materialPriceTierKey(row: Omit<QuoteMaterial, 'name' | 'quantity'>): string {
-  return JSON.stringify([row.kind, row.resourceId, normalizeSpecification(row.specification), row.unit]);
 }
 
 /** Business-facing text is independent of the internal exact-match key. */
@@ -51,7 +45,7 @@ export function formatMaterialSpecification(row: Omit<QuoteMaterial, 'quantity'>
   } else {
     tokens = [`UL${fields[3]}`, '电子线', `${fields[1]}AWG`, resolveColor(String(fields[2])).name];
   }
-  if (row.kind === 'wire' && includeLength) tokens.push(`${row.lengthMm / 1000}m`);
+  if (row.kind === 'wire' && includeLength && row.lengthMm > 0) tokens.push(`${row.lengthMm / 1000}m`);
   return tokens.filter((token) => token !== '' && token !== undefined).join(' ');
 }
 
@@ -85,7 +79,7 @@ export function getQuoteMaterials(config: HarnessConfig, catalog: CatalogSnapsho
       ? [s.kind, s.awg ?? null, s.coreCount, s.shielded, s.jacketMaterial, s.jacketColor, s.odMm, s.ulNumber || '', s.coreColors, ...(s.conductorAreaMm2 === undefined ? [] : [s.conductorAreaMm2])]
       : [s.kind, s.awg, s.color, s.ulNumber];
     rows.push({ kind: 'wire', resourceId: material.resourceItemId || '', name: material.name,
-      specification: JSON.stringify(specification), lengthMm: s.lengthMm, unit: '元/条', quantity: 1 });
+      specification: JSON.stringify(specification), lengthMm: s.lengthMm, unit: '元/米', quantity: 1 });
   }
   for (const model of config.models) {
     const spec = catalog?.overmolds.find((entry) => entry.id === model.overmoldSpecId);
@@ -111,7 +105,7 @@ export function getQuoteMaterials(config: HarnessConfig, catalog: CatalogSnapsho
 
 /**
  * 从 Catalog 全量元器件生成标准报价物料候选（不依赖任何特定项目工程）。
- * 线材默认采用 1000mm (1米) 作为初始基准档位。
+ * 所有物料（含线材）均使用 lengthMm = 0 作为单价匹配键，线材计价单位为元/米。
  */
 export function getCatalogPriceCandidates(catalog: CatalogSnapshot | null): QuoteMaterial[] {
   if (!catalog) return [];
@@ -148,8 +142,8 @@ export function getCatalogPriceCandidates(catalog: CatalogSnapshot | null): Quot
       resourceId: wire.resourceItemId || wire.id,
       name: wire.name,
       specification: JSON.stringify(specification),
-      lengthMm: 1000,
-      unit: '元/条',
+      lengthMm: 0,
+      unit: '元/米',
       quantity: 1,
     });
   }
@@ -178,41 +172,14 @@ export function getCatalogPriceCandidates(catalog: CatalogSnapshot | null): Quot
 
 /**
  * 构造用于价格模板导出的全量物料列表：
- * 保证当前 Catalog 中的每个物料都至少存在一行（方便批量补价）；
- * 同时若价格库已维护了多个线长档位，将保留所有有效档位行。
+ * 保证当前 Catalog 中的每个物料都存在一行（线材统一按元/米单价导出）。
  */
-export function buildCatalogPriceTemplateRows(
-  catalog: CatalogSnapshot | null,
-  sharedPrices: MaterialPrice[],
-): QuoteMaterial[] {
+export function buildCatalogPriceTemplateRows(catalog: CatalogSnapshot | null): QuoteMaterial[] {
   const candidates = getCatalogPriceCandidates(catalog);
   if (!candidates.length) return [];
 
-  const rows: QuoteMaterial[] = [];
-
-  for (const candidate of candidates) {
-    const tierKey = materialPriceTierKey(candidate);
-    const matchedPrices = sharedPrices.filter((p) => materialPriceTierKey(p) === tierKey);
-
-    if (matchedPrices.length > 0) {
-      for (const p of matchedPrices) {
-        rows.push({
-          kind: candidate.kind,
-          resourceId: candidate.resourceId,
-          name: candidate.name,
-          specification: candidate.specification,
-          lengthMm: p.lengthMm,
-          unit: candidate.unit,
-          quantity: 1,
-        });
-      }
-    } else {
-      rows.push(candidate);
-    }
-  }
-
   const uniqueMap = new Map<string, QuoteMaterial>();
-  for (const r of rows) {
+  for (const r of candidates) {
     uniqueMap.set(materialPriceKey(r), r);
   }
   return [...uniqueMap.values()];

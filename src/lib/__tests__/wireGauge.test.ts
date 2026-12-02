@@ -49,12 +49,12 @@ describe('area-based wire specifications', () => {
     expect(restored.data.materials[0].spec).toMatchObject({ conductorAreaMm2: 0.2, odMm: 5.8 });
     expect(restored.data.materials[0].spec.awg).toBeUndefined();
     const materials = getQuoteMaterials(config, null);
-    const price = { ...materials[0], taxIncludedPrice: '1.2345' };
+    const price = { ...materials[0], lengthMm: 0, taxIncludedPrice: '1.2345' };
     const data = XLSX.write(createPriceTemplate(materials, [price]), { type: 'array', bookType: 'xlsx' });
     expect(parsePriceWorkbook(data, materials)[0]).toMatchObject(price);
     if (spec.kind !== 'jacketed') throw new Error('Expected jacketed wire');
     spec.conductorAreaMm2 = 0.3;
-    expect(materialPriceKey(getQuoteMaterials(config, null)[0])).not.toBe(materialPriceKey(price));
+    expect(materialPriceKey({ ...getQuoteMaterials(config, null)[0], lengthMm: 0 })).not.toBe(materialPriceKey(price));
     spec.awg = 22;
     expect(parseHarnessConfig(config).success).toBe(false);
   });

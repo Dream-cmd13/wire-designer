@@ -9,12 +9,14 @@ create table public.material_prices (
   tax_included_price numeric not null check (tax_included_price >= 0 and tax_included_price < 1000000000 and scale(tax_included_price) <= 6),
   source_name text not null check (length(btrim(source_name)) between 1 and 255),
   updated_at timestamptz not null default now(),
-  check ((kind = 'wire' and length_mm > 0 and unit = '元/条')
-    or (kind <> 'wire' and length_mm = 0 and unit = '元/个')),
+  constraint material_prices_kind_length_unit_check check (
+    (kind = 'wire' and length_mm = 0 and unit = '元/米')
+    or (kind <> 'wire' and length_mm = 0 and unit = '元/个')
+  ),
   unique (kind, resource_id, specification, length_mm, unit)
 );
 
-comment on column public.material_prices.length_mm is '线材整条价格档位上限（毫米）：实际长度向上取最近档，边界使用本档；连接器、外模及内模为0。超过5000毫米由报价逻辑转人工核价。';
+comment on column public.material_prices.length_mm is '保留列（统一为 0）：连接器、外模、内模按元/个计价，线材统一按元/米计价（由原 1000mm 基准价迁移而来）。';
 
 create function public.validate_material_price() returns trigger
 language plpgsql set search_path = '' as $$

@@ -58,18 +58,17 @@ describe('material price dialog handlers', () => {
     expect(render().find(e => e.type === 'input')!.props.value).toBe('2');
     expect(close).not.toHaveBeenCalled();
   });
-  it('adds a wire length tier and submits per-strip pricing', async () => {
-    const wire: QuoteMaterial = { ...candidate, kind: 'wire', specification: '["electronic",24,"黑色","1007"]', unit: '元/条', lengthMm: 1000 };
-    render([wire]).find(e => e.type === 'button' && e.props.children === '新增长度档位')!.props.onClick!();
-    let inputs = render([wire]).filter(e => e.type === 'input');
-    expect(inputs).toHaveLength(4);
-    inputs[2].props.onChange!({ target: { value: '2000' } });
-    inputs = render([wire]).filter(e => e.type === 'input');
-    inputs[3].props.onChange!({ target: { value: '3.123456' } });
+  it('edits per-meter wire price without length tier controls', async () => {
+    const wire: QuoteMaterial = { ...candidate, kind: 'wire', specification: '["electronic",24,"黑色","1007"]', unit: '元/米', lengthMm: 0 };
+    const tree = render([wire]);
+    expect(tree.some(e => e.type === 'button' && e.props.children === '新增长度档位')).toBe(false);
+    const inputs = tree.filter(e => e.type === 'input');
+    expect(inputs).toHaveLength(1);
+    inputs[0].props.onChange!({ target: { value: '3.123456' } });
     harness.save.mockResolvedValue(undefined);
     submit(render([wire]));
     await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
-    expect(harness.save).toHaveBeenCalledWith([expect.objectContaining({ kind: 'wire', lengthMm: 2000, unit: '元/条', taxIncludedPrice: '3.123456', expectedUpdatedAt: null })]);
+    expect(harness.save).toHaveBeenCalledWith([expect.objectContaining({ kind: 'wire', lengthMm: 0, unit: '元/米', taxIncludedPrice: '3.123456', expectedUpdatedAt: null })]);
   });
   it('provides separate fields for outer and inner molds', () => {
     const mold: QuoteMaterial = { ...candidate, kind: 'outer-mold', specification: '["黑色PVC","45P","straight"]' };

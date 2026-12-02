@@ -1,4 +1,4 @@
-import { materialPriceTierKey, type QuoteMaterial } from '@/lib/quoteMaterials';
+import { materialPriceKey, type QuoteMaterial } from '@/lib/quoteMaterials';
 import { applyCatalogWireSpec } from '@/lib/wireCatalog';
 import type { MaterialPrice } from '@/repositories/priceRepository';
 import type { CatalogWire } from '@/types/catalog';
@@ -19,7 +19,7 @@ export const BASE_WIRE_SPEC = {
 export interface MaterialPriceIndex {
   connMap: Map<string, MaterialPrice>;
   moldMap: Map<string, MaterialPrice>;
-  wireTiersMap: Map<string, MaterialPrice[]>;
+  wireMap: Map<string, MaterialPrice>;
 }
 
 export interface MoldRow {
@@ -27,44 +27,26 @@ export interface MoldRow {
   parent: OvermoldSpec;
 }
 
-export function formatWireTierLength(lengthMm: number): string {
-  if (!Number.isFinite(lengthMm) || lengthMm <= 0) return '-';
-  if (lengthMm >= 1000) {
-    const m = lengthMm / 1000;
-    return `${Number(m.toFixed(2))}m`;
-  }
-  if (lengthMm % 100 === 0) {
-    return `${Number((lengthMm / 1000).toFixed(2))}m`;
-  }
-  return `${lengthMm}mm`;
-}
-
 /**
- * 构建连接器、模具与线材分档的精确价格索引。
+ * 构建连接器、模具与线材的精确价格索引。
  */
 export function buildMaterialPriceIndex(prices: readonly MaterialPrice[]): MaterialPriceIndex {
   const connMap = new Map<string, MaterialPrice>();
   const moldMap = new Map<string, MaterialPrice>();
-  const wireTiersMap = new Map<string, MaterialPrice[]>();
+  const wireMap = new Map<string, MaterialPrice>();
 
   for (const price of prices) {
-    const tierKey = materialPriceTierKey(price);
+    const key = materialPriceKey(price);
     if (price.kind === 'connector') {
-      connMap.set(tierKey, price);
+      connMap.set(key, price);
     } else if (price.kind === 'outer-mold' || price.kind === 'inner-mold') {
-      moldMap.set(tierKey, price);
+      moldMap.set(key, price);
     } else if (price.kind === 'wire') {
-      const list = wireTiersMap.get(tierKey) ?? [];
-      list.push(price);
-      wireTiersMap.set(tierKey, list);
+      wireMap.set(key, price);
     }
   }
 
-  for (const list of wireTiersMap.values()) {
-    list.sort((a, b) => a.lengthMm - b.lengthMm);
-  }
-
-  return { connMap, moldMap, wireTiersMap };
+  return { connMap, moldMap, wireMap };
 }
 
 /**
@@ -76,17 +58,17 @@ export function getConnectorPriceFromIndex(
 ): MaterialPrice | undefined {
   const resId = connector.resourceItemId || connector.id;
   const spec = JSON.stringify([connector.model || '', connector.series || '', connector.pinCount, connector.type]);
-  const tierKey = JSON.stringify(['connector', resId, spec, '元/个']);
-  return index.connMap.get(tierKey);
+  const key = JSON.stringify(['connector', resId, spec, 0, '元/个']);
+  return index.connMap.get(key);
 }
 
 /**
- * 按线缆资源 ID 与工程规格精准查找全部长度档位价格。
+ * 按线缆资源 ID 与工程规格精准查找按米含税单价。
  */
-export function getWirePricesFromIndex(
+export function getWirePriceFromIndex(
   index: MaterialPriceIndex,
   wire: CatalogWire,
-): MaterialPrice[] {
+): MaterialPrice | undefined {
   const resId = wire.resourceItemId || wire.id;
   const s = applyCatalogWireSpec(BASE_WIRE_SPEC, wire.spec);
   const specification =
@@ -104,6 +86,6 @@ export function getWirePricesFromIndex(
           ...(s.conductorAreaMm2 === undefined ? [] : [s.conductorAreaMm2]),
         ]
       : [s.kind, s.awg, s.color, s.ulNumber];
-  const tierKey = JSON.stringify(['wire', resId, JSON.stringify(specification), '元/条']);
-  return index.wireTiersMap.get(tierKey) ?? [];
+  const key = JSON.stringify(['wire', resId, JSON.stringify(specification), 0, '元/米']);
+  return index.wireMap.get(key);
 }

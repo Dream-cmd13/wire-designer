@@ -360,4 +360,49 @@ describe('real PostgreSQL pricing permissions', () => {
     expect(Number((await scalar('select count(*)::int as count from public.pricing_audit'))?.count)).toBe(Number(auditBefore.count) + 1);
   });
 
+  it('migrates wire prices from length tiers to per-meter preserving 1000mm rate and aborts if 1000mm is missing', async () => {
+    await db.exec('reset role');
+    const migration = readFileSync('supabase/updates/20261202_wire_price_per_meter.sql', 'utf8');
+    expect(/^(?:[\t \n]|--[^\n]*\n)*begin[\t ]*;([\s\S]+)\bcommit[\t ]*;\s*$/i.test(migration.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n'))).toBe(true);
+
+    const wireId = '00000000-0000-4000-8000-000000000099';
+    const wireWithout1000Id = '00000000-0000-4000-8000-000000000098';
+    await db.exec(`
+      insert into public.catalog_items(id,kind,code,name,model,spec) values
+        ('${wireId}','wire','test-wire-mig','测试护套线','TEST-WIRE','{"kind":"jacketed","awg":24,"coreCount":4,"shielded":true,"jacketMaterial":"PVC","jacketColor":"black","outerDiameterMm":5,"coreColors":["棕色","白色","蓝色","黑色"]}'),
+        ('${wireWithout1000Id}','wire','test-wire-missing','缺1米价线材','TEST-WIRE-2','{"kind":"jacketed","awg":24,"coreCount":4,"shielded":false,"jacketMaterial":"PVC","jacketColor":"black","outerDiameterMm":5,"coreColors":["棕色","白色","蓝色","黑色"]}');
+      alter table public.material_prices drop constraint material_prices_kind_length_unit_check;
+      alter table public.material_prices add constraint material_prices_legacy_check
+        check ((kind = 'wire' and length_mm > 0 and unit = '元/条') or (kind <> 'wire' and length_mm = 0 and unit = '元/个'));
+      insert into public.material_prices(id,resource_id,kind,name,specification,length_mm,unit,tax_included_price,source_name) values
+        ('10000000-0000-4000-8000-000000000500','${wireId}','wire','测试护套线','["jacketed",24,4,true,"PVC","black",5,"",["棕色","白色","蓝色","黑色"]]',500,'元/条',1.80,'legacy.xlsx'),
+        ('10000000-0000-4000-8000-000000001000','${wireId}','wire','测试护套线','["jacketed",24,4,true,"PVC","black",5,"",["棕色","白色","蓝色","黑色"]]',1000,'元/条',3.2655,'legacy.xlsx'),
+        ('10000000-0000-4000-8000-000000002000','${wireId}','wire','测试护套线','["jacketed",24,4,true,"PVC","black",5,"",["棕色","白色","蓝色","黑色"]]',2000,'元/条',6.30,'legacy.xlsx'),
+        ('10000000-0000-4000-8000-000000005000','${wireId}','wire','测试护套线','["jacketed",24,4,true,"PVC","black",5,"",["棕色","白色","蓝色","黑色"]]',5000,'元/条',15.50,'legacy.xlsx'),
+        ('20000000-0000-4000-8000-000000000500','${wireWithout1000Id}','wire','缺1米价线材','["jacketed",24,4,false,"PVC","black",5,"",["棕色","白色","蓝色","黑色"]]',500,'元/条',1.20,'legacy.xlsx');
+    `);
+
+    const beforeAbort = await db.query('select id, length_mm, unit, tax_included_price from public.material_prices order by id');
+    await expect(db.exec(migration)).rejects.toThrow('缺1米价线材');
+    await db.exec('rollback');
+    expect(await db.query('select id, length_mm, unit, tax_included_price from public.material_prices order by id')).toEqual(beforeAbort);
+
+    await db.exec(`delete from public.material_prices where resource_id = '${wireWithout1000Id}'`);
+    const connectorsBefore = await db.query(`select id, tax_included_price, unit, length_mm from public.material_prices where kind <> 'wire' order by id`);
+
+    await db.exec(migration);
+    await db.exec(migration);
+
+    expect(await db.query(`select id, tax_included_price, unit, length_mm from public.material_prices where kind <> 'wire' order by id`)).toEqual(connectorsBefore);
+    const wiresAfter = await db.query(`select id, length_mm, unit, tax_included_price from public.material_prices where kind = 'wire' order by id`);
+    expect(wiresAfter.rows).toEqual([
+      { id: '10000000-0000-4000-8000-000000001000', length_mm: 0, unit: '元/米', tax_included_price: '3.2655' },
+    ]);
+
+    await expect(db.exec(`insert into public.material_prices(resource_id,kind,name,specification,length_mm,unit,tax_included_price,source_name)
+      values ('${wireWithout1000Id}','wire','缺1米价线材','[]',1000,'元/条',2,'bad')`)).rejects.toThrow();
+    await expect(db.exec(`insert into public.material_prices(resource_id,kind,name,specification,length_mm,unit,tax_included_price,source_name)
+      values ('${wireWithout1000Id}','wire','缺1米价线材','[]',1000,'元/米',2,'bad')`)).rejects.toThrow();
+  });
+
 });

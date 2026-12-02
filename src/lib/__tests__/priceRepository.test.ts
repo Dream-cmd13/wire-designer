@@ -4,9 +4,9 @@ import { createDatabasePriceRepository, type MaterialPrice } from '@/repositorie
 
 const price: MaterialPrice = { kind: 'wire', resourceId: 'wire-id', name: '线材',
   specification: '["jacketed",24,4,false,"PVC","black",5,"",[]]',
-  lengthMm: 1000, unit: '元/条', taxIncludedPrice: '1.123456' };
+  lengthMm: 0, unit: '元/米', taxIncludedPrice: '1.123456' };
 const row = { kind: price.kind, resource_id: price.resourceId, name: price.name,
-  specification: price.specification, length_mm: 1000, unit: price.unit,
+  specification: price.specification, length_mm: 0, unit: price.unit,
   tax_included_price: '1.123456', source_name: 'shared.xlsx', updated_by: 'engineer-id', updated_by_name: '张工', updated_at: '2026-09-10T00:00:00Z' };
 
 function database(pages: unknown[][] = [[row]], failure: string | null = null) {
@@ -20,8 +20,8 @@ function database(pages: unknown[][] = [[row]], failure: string | null = null) {
 }
 
 describe('shared database prices', () => {
-  it('reads all pages, preserving precise prices and length variants', async () => {
-    const db = database([Array.from({ length: 500 }, (_, i) => ({ ...row, length_mm: i + 1 })), [row]]);
+  it('reads all pages, preserving precise prices across paginated results', async () => {
+    const db = database([Array.from({ length: 500 }, (_, i) => ({ ...row, resource_id: `wire-id-${i}` })), [row]]);
     const book = await createDatabasePriceRepository(db.client).load();
     expect(book?.prices).toHaveLength(501);
     expect(book?.prices[500]).toEqual({ ...price, updatedAt: row.updated_at, updatedBy: row.updated_by, updatedByName: row.updated_by_name });
@@ -29,9 +29,9 @@ describe('shared database prices', () => {
   });
   it('submits the complete batch to the validated RPC once and reloads shared data', async () => {
     const db = database();
-    const result = await createDatabasePriceRepository(db.client).merge([price, { ...price, lengthMm: 500 }], 'import.xlsx');
+    const result = await createDatabasePriceRepository(db.client).merge([price, { ...price, resourceId: 'wire-id-2' }], 'import.xlsx');
     expect(db.rpc).toHaveBeenCalledExactlyOnceWith('import_material_prices', {
-      price_rows: [price, { ...price, lengthMm: 500 }], source_name: 'import.xlsx',
+      price_rows: [price, { ...price, resourceId: 'wire-id-2' }], source_name: 'import.xlsx',
     });
     expect(result.sourceName).toBe('shared.xlsx');
   });

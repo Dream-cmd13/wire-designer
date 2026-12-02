@@ -28,7 +28,7 @@ function fixture() {
   return { config, prices };
 }
 function pricesFor(config: HarnessConfig): MaterialPrice[] {
-  return getQuoteMaterials(config, catalog).map((row) => ({ ...row, taxIncludedPrice: row.kind === 'wire' ? '4' : row.kind === 'connector' ? '2' : row.kind === 'inner-mold' ? '0.3' : '1' }));
+  return getQuoteMaterials(config, catalog).map((row) => ({ ...row, lengthMm: 0, taxIncludedPrice: row.kind === 'wire' ? '4' : row.kind === 'connector' ? '2' : row.kind === 'inner-mold' ? '0.3' : '1' }));
 }
 function ready(config: HarnessConfig, prices = pricesFor(config)) {
   const result = calculatePrice(config, prices, catalog);
@@ -93,23 +93,22 @@ describe('M8/M12 quotation', () => {
     const { config, prices } = fixture();
     const p = ready(config, prices);
     expect(p.labor.map((line) => line.points)).toEqual([2, 8, 2, 2, 2, 10, 4, 0, 1, 1, 1]);
-    expect(p).toMatchObject({ materialSubtotal: '10.6', materialLoss: '0.318', laborSubtotal: '4.2', processingLoss: '0.21', cost: '15.328', sellingPrice: '19.16', unitPrice: '19.73', totalPrice: '1973.00' });
+    expect(p).toMatchObject({ materialSubtotal: '9', materialLoss: '0.27', laborSubtotal: '4.2', processingLoss: '0.21', cost: '13.68', sellingPrice: '17.1', unitPrice: '17.61', totalPrice: '1761.00' });
   });
-  it('uses database finishing prices at actual wire length regardless of the material price tier', () => {
+  it('uses database finishing prices at actual wire length with per-meter wire pricing', () => {
     const { config, prices } = fixture();
     config.materials[0].spec.lengthMm = 500;
-    const tierPrices = prices.map(row => row.kind === 'wire' ? { ...row, lengthMm: 5000 } : row);
     const parameters = { ...DEFAULT_PRICING_SETTINGS, laborRates: {
       ...DEFAULT_PRICING_SETTINGS.laborRates, 裁线: '0.07',
     }, finishingLaborRates: { ...DEFAULT_PRICING_SETTINGS.finishingLaborRates,
       '500': { 电测: '0.12', 外观: '0.23', 包装人工: '0.34' },
     } };
-    const result = calculatePrice(config, tierPrices, catalog, parameters);
+    const result = calculatePrice(config, prices, catalog, parameters);
     expect(result.status).toBe('ready');
     if (result.status !== 'ready') throw new Error(JSON.stringify(result));
     expect(result.price.labor.slice(-3).map(row => row.amount)).toEqual(['0.12', '0.23', '0.34']);
     expect(result.price.labor[0].amount).toBe('0.07');
-    const original = ready(config, tierPrices);
+    const original = ready(config, prices);
     expect(Number(result.price.laborSubtotal) - Number(original.laborSubtotal)).toBeCloseTo(0.56);
     expect(Number(result.price.processingLoss) - Number(original.processingLoss)).toBeCloseTo(0.028);
   });
@@ -125,7 +124,7 @@ describe('M8/M12 quotation', () => {
     const inner = p.materials.find((row) => row.kind === 'inner-mold');
     if (count === 0) expect(inner).toBeUndefined();
     else expect(inner).toMatchObject({ points: count, unitPrice: '0.3', amount: String(count * 0.3) });
-    expect(p.materialSubtotal).toBe(String(10 + count * 0.3));
+    expect(p.materialSubtotal).toBe(String(8.4 + count * 0.3));
     expect(p.materials.find((row) => row.kind === 'outer-mold')?.amount).toBe('2');
     expect(p.labor.find((row) => row.name === '成型')?.points).toBe(2 + count);
   });
@@ -143,11 +142,12 @@ describe('M8/M12 quotation', () => {
       .toMatchObject({ unitPrice: '0.45', amount: '0.9' });
     expect(calculatePrice(config, prices.filter((row) => row.kind !== 'inner-mold'), catalog).status).toBe('blocked');
   });
-  it.each([[1, 1], [500, 1], [501, 2], [600, 2], [1000, 2], [5000, 10]])('rounds %i mm cutting to %i points without scaling cable price', (length, points) => {
+  it.each([[1, 1, '0.004', '6.604'], [500, 1, '2', '8.6'], [501, 2, '2.004', '8.604'], [600, 2, '2.4', '9'], [1000, 2, '4', '10.6'], [5000, 10, '20', '26.6']])('rounds %i mm cutting to %i points while scaling wire cost by actual meters', (length, points, wireAmount, subtotal) => {
     const { config } = fixture(); config.materials[0].spec.lengthMm = length;
     const p = ready(config);
     expect(p.labor[0].points).toBe(points);
-    expect(p.materialSubtotal).toBe('10.6');
+    expect(p.materials.find((row) => row.kind === 'wire')).toMatchObject({ points: length / 1000, unitPrice: '4', amount: wireAmount });
+    expect(p.materialSubtotal).toBe(subtotal);
   });
   it('charges all nominal cores on a single nonshielded end', () => {
     const { config } = fixture(); config.connectors.pop(); config.models.pop(); config.quotation = { processingEnds: 1, srPoints: 0, processingBasis: 'specification' };
@@ -160,12 +160,12 @@ describe('M8/M12 quotation', () => {
     const { config } = fixture(); config.materials[0].spec.lengthMm = 5001;
     expect(calculatePrice(config, [], catalog)).toEqual({ status: 'manual', issues: ['超过 5 米，需人工核价'] });
   });
-  it('blocks missing, duplicate, wrong-length and changed-spec prices', () => {
+  it('blocks missing, duplicate, non-zero-length wire and changed-spec prices', () => {
     const { config, prices } = fixture();
     expect(calculatePrice(config, [], catalog).status).toBe('blocked');
     expect(calculatePrice(config, [...prices, prices[0]], catalog).status).toBe('blocked');
-    config.materials[0].spec.lengthMm = 1000;
-    expect(calculatePrice(config, prices, catalog).status).toBe('blocked');
+    const nonZeroWire = prices.map((row) => row.kind === 'wire' ? { ...row, lengthMm: 1000 } : row);
+    expect(calculatePrice(config, nonZeroWire, catalog).status).toBe('blocked');
     config.materials[0].spec.lengthMm = 600; config.materials[0].spec.awg = 26;
     expect(calculatePrice(config, prices, catalog).status).toBe('blocked');
   });
@@ -189,20 +189,19 @@ describe('M8/M12 quotation', () => {
     const { config, prices } = fixture(); prices[0].taxIncludedPrice = 'not-a-price';
     expect(calculatePrice(config, prices, catalog).status).toBe('blocked');
   });
-  it('uses the next length tier and treats an exact boundary as the current tier', () => {
+  it('calculates wire material cost as actual meters multiplied by per-meter price with no minimum floor', () => {
     const { config, prices } = fixture();
     const wire = prices.find((row) => row.kind === 'wire')!;
-    const tier = (lengthMm: number, taxIncludedPrice: string) => ({ ...wire, lengthMm, taxIncludedPrice });
-    const tierPrices = [...prices.filter((row) => row.kind !== 'wire'), tier(500, '3'), tier(1000, '4'), tier(2000, '8'), tier(5000, '20')];
-    for (const [length, expected] of [[1, '3'], [499, '3'], [500, '3'], [501, '4'], [600, '4'],
-      [999, '4'], [1000, '4'], [1001, '8'], [1500, '8'], [2000, '8'], [2001, '20'], [5000, '20']] as const) {
+    const perMeterPrices = [...prices.filter((row) => row.kind !== 'wire'), { ...wire, taxIncludedPrice: '3' }];
+    for (const [length, expectedAmount] of [[1, '0.003'], [280, '0.84'], [499, '1.497'], [500, '1.5'], [600, '1.8'],
+      [1000, '3'], [1500, '4.5'], [5000, '15']] as const) {
       config.materials[0].spec.lengthMm = length;
-      const quote = ready(config, tierPrices);
-      expect(quote.materials.find((row) => row.name === '线材')?.unitPrice).toBe(expected);
+      const quote = ready(config, perMeterPrices);
+      expect(quote.materials.find((row) => row.kind === 'wire')).toMatchObject({ points: length / 1000, unitPrice: '3', amount: expectedAmount });
       expect(quote.labor[0].points).toBe(Math.ceil(length / 500));
     }
     config.materials[0].spec.lengthMm = 600;
-    expect(calculatePrice(config, [...tierPrices, tier(1000, '99')], catalog).status).toBe('blocked');
+    expect(calculatePrice(config, [...perMeterPrices, { ...wire, taxIncludedPrice: '99' }], catalog).status).toBe('blocked');
   });
   it('uses decimal half-up formatting', () => { expect(formatQuoteMoney('1.005')).toBe('1.01'); });
   it('preserves quotation settings on project save/read and rejects invalid settings', () => {
@@ -228,7 +227,8 @@ describe('price workbook and repository', () => {
     const { config, prices } = fixture();
     expect(() => parsePriceWorkbook(bytes(createPriceTemplate(getQuoteMaterials(config, catalog), [])), getPriceImportCandidates(config, catalog))).toThrow();
     expect(() => validatePrices([...prices, prices[0]])).toThrow('重复');
-    expect(() => validatePrices([{ ...prices[1], unit: '元/米' }])).toThrow();
+    expect(() => validatePrices([{ ...prices[1], unit: '元/条' }])).toThrow();
+    expect(() => validatePrices([{ ...prices[1], lengthMm: 1000 }])).toThrow();
     const book = createPriceTemplate(getQuoteMaterials(config, catalog), prices); book.Sheets['材料价格'].E2.f = '1+1';
     expect(() => parsePriceWorkbook(bytes(book), getPriceImportCandidates(config, catalog))).toThrow('公式');
   });
@@ -238,53 +238,47 @@ describe('price workbook and repository', () => {
   it('accepts explicit zero and six-decimal purchase prices', () => {
     for (const price of ['0', '0.123456']) expect(validatePrices([{ ...fixture().prices[0], taxIncludedPrice: price }])[0].taxIncludedPrice).toBe(price);
   });
-  it('exports only five business columns, with readable length in specification and numeric prices', () => {
+  it('exports only five business columns, without length in wire specification and with numeric prices', () => {
     const { config, prices } = fixture();
     const sheet = createPriceTemplate(getQuoteMaterials(config, catalog), prices).Sheets['材料价格'];
     const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1 });
     expect(rows[0]).toEqual(['物料类型', '物料名称', '规格', '单位', '含税单价']);
     expect(rows[2][2]).toContain('4芯 24AWG 屏蔽 黑色 OD5mm');
-    expect(rows[2][2]).toContain('0.6m');
+    expect(rows[2][2]).not.toContain('0.6m');
+    expect(rows[2][3]).toBe('元/米');
     expect(rows[2][2]).not.toContain('"');
     expect(rows[2][4]).toBe(4);
   });
   it.each([' ', ',', '，'])('matches separator %s and assigns internal identity automatically', (separator) => {
     const { config, prices } = fixture(); const materials = getQuoteMaterials(config, catalog);
     const book = createPriceTemplate(materials, prices);
-    book.Sheets['材料价格'].C3.v = formatMaterialSpecification(materials[1]).replace(/ /g, separator).replace('0.6m', '600mm');
+    book.Sheets['材料价格'].C3.v = formatMaterialSpecification(materials[1], false).replace(/ /g, separator);
     const result = parsePriceWorkbook(bytes(book), materials);
-    expect(result[1]).toMatchObject({ resourceId: 'wire-resource', lengthMm: 600, taxIncludedPrice: '4', specification: materials[1].specification });
+    expect(result[1]).toMatchObject({ resourceId: 'wire-resource', lengthMm: 0, unit: '元/米', taxIncludedPrice: '4', specification: materials[1].specification });
   });
-  it('imports a new full-cable length without scaling the price', () => {
-    const { config, prices } = fixture(); const materials = getQuoteMaterials(config, catalog);
-    const book = createPriceTemplate(materials, prices);
-    book.Sheets['材料价格'].C3.v = formatMaterialSpecification(materials[1]).replace('0.6m', '2米');
-    const result = parsePriceWorkbook(bytes(book), materials);
-    expect(result[1]).toMatchObject({ lengthMm: 2000, taxIncludedPrice: '4' });
-  });
-  it('round-trips every shared price including lengths not in the current design', () => {
+  it('round-trips every shared price with per-meter wire pricing', () => {
     const { config, prices } = fixture();
-    const wire = prices.find((row) => row.kind === 'wire')!;
-    const shared = [...prices, { ...wire, lengthMm: 1000, taxIncludedPrice: '6.123456' },
-      { ...wire, lengthMm: 5000, taxIncludedPrice: '25' }];
-    const rows = shared.map((row) => ({ ...row, quantity: 1 }));
-    const exported = createPriceTemplate(rows, shared);
+    const rows = prices.map((row) => ({ ...row, quantity: 1 }));
+    const exported = createPriceTemplate(rows, prices);
     const imported = parsePriceWorkbook(bytes(exported), [...getPriceImportCandidates(config, catalog), ...rows]);
-    expect(imported.map(({ lengthMm, taxIncludedPrice }) => ({ lengthMm, taxIncludedPrice })))
-      .toEqual(shared.map(({ lengthMm, taxIncludedPrice }) => ({ lengthMm, taxIncludedPrice })));
-    expect(imported).toHaveLength(6);
+    expect(imported.map(({ lengthMm, unit, taxIncludedPrice }) => ({ lengthMm, unit, taxIncludedPrice })))
+      .toEqual(prices.map(({ lengthMm, unit, taxIncludedPrice }) => ({ lengthMm, unit, taxIncludedPrice })));
+    expect(imported).toHaveLength(4);
   });
-  it('rejects unknown names, missing lengths, ambiguous materials and duplicate keys', () => {
+  it('rejects unknown names, length-suffixed wire specs, ambiguous materials and duplicate keys', () => {
     const { config, prices } = fixture(); const materials = getQuoteMaterials(config, catalog);
     let book = createPriceTemplate(materials, prices);
     book.Sheets['材料价格'].B2.v = 'unknown';
     expect(() => parsePriceWorkbook(bytes(book), materials)).toThrow('未匹配');
     book = createPriceTemplate(materials, prices);
-    book.Sheets['材料价格'].C3.v = formatMaterialSpecification(materials[1], false);
-    expect(() => parsePriceWorkbook(bytes(book), materials)).toThrow('末尾须有长度');
+    book.Sheets['材料价格'].C3.v = `${formatMaterialSpecification(materials[1], false)} 0.6m`;
+    expect(() => parsePriceWorkbook(bytes(book), materials)).toThrow('未匹配');
     book = createPriceTemplate(materials, prices);
     expect(() => parsePriceWorkbook(bytes(book), [...materials, { ...materials[0], resourceId: 'another-id' }])).toThrow('多个物料');
-    book = createPriceTemplate([...materials, materials[0]], prices);
+    book = createPriceTemplate(materials, prices);
+    const aoa = XLSX.utils.sheet_to_json<unknown[]>(book.Sheets['材料价格'], { header: 1 });
+    aoa.push(aoa[1]);
+    book.Sheets['材料价格'] = XLSX.utils.aoa_to_sheet(aoa);
     expect(() => parsePriceWorkbook(bytes(book), materials)).toThrow('重复');
   });
   it('matches catalog-only materials not yet placed in the current design', () => {
@@ -300,8 +294,8 @@ describe('price workbook and repository', () => {
     const result = XLSX.read(bytes(createQuoteWorkbook(config, { unitPrice: p.unitPrice, totalPrice: p.totalPrice, breakdown: p }, 'internal', 'engineer')), { type: 'array' });
     expect(result.SheetNames).toEqual(['成本分析']);
     const row = XLSX.utils.sheet_to_json<Record<string, unknown>>(result.Sheets[result.SheetNames[0]])[0];
-    expect(row).toMatchObject({ '产品名称': config.name, '材料损耗': '0.318', '加工损耗': '0.21',
-      '产品含税成本': '15.328', '含税含运费单价': '19.73', '订单总价': '1973.00' });
+    expect(row).toMatchObject({ '产品名称': config.name, '材料损耗': '0.27', '加工损耗': '0.21',
+      '产品含税成本': '13.68', '含税含运费单价': '17.61', '订单总价': '1761.00' });
     expect(row).not.toHaveProperty('交期');
     expect(JSON.stringify(row)).not.toContain('wire-resource');
     expect(() => createQuoteWorkbook(config, { unitPrice: p.unitPrice, totalPrice: p.totalPrice, breakdown: p }, 'internal', 'sales')).toThrow('权限');
@@ -343,18 +337,13 @@ describe('price workbook and repository', () => {
     expect(message).toContain('第 5 行');
   });
 
-  it('accepts spaces before wire length units and counts tiers exceeding 5000mm', () => {
+  it('returns parsed prices and skipped unpriced count without wire length fields', () => {
     const { config, prices } = fixture();
     const materials = getQuoteMaterials(config, catalog);
     const book = createPriceTemplate(materials, prices);
-    book.Sheets['材料价格'].C3.v = formatMaterialSpecification(materials[1]).replace('0.6m', '6 m');
     const parsed = parsePriceWorkbookDetailed(bytes(book), materials);
-    expect(parsed.prices[1].lengthMm).toBe(6000);
-    expect(parsed.overMaxLengthCount).toBe(1);
-
-    const bookMm = createPriceTemplate(materials, prices);
-    bookMm.Sheets['材料价格'].C3.v = formatMaterialSpecification(materials[1]).replace('0.6m', '500 mm');
-    expect(parsePriceWorkbookDetailed(bytes(bookMm), materials).prices[1].lengthMm).toBe(500);
+    expect(parsed.prices.find((row) => row.kind === 'wire')).toMatchObject({ lengthMm: 0, unit: '元/米', taxIncludedPrice: '4' });
+    expect(parsed.skippedUnpricedCount).toBe(0);
   });
 
   it('normalizes IEEE-754 float tails while still rejecting true 7-decimal prices', () => {
