@@ -42,15 +42,13 @@ public/dwg/
 .tmp/
 .playwright-cli/
 output/
-outputs/
 wire-harness-designer图片备份/
-制作图纸参考图片/
+backups/
 supabase/.temp/
 supabase/functions/quote/engine.js
 test-results/
 playwright-report/
 excel/
-catalog-source/
 参考资料/
 
 # Generated OCCT runtime assets
