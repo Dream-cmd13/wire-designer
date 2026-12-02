@@ -12,6 +12,14 @@
 
 ## 迁移清单
 
+### 20261202_import_m8_m12_connectors.sql / 20261202_dedupe_connector_prices.sql
+
+- 前置条件：`10_schema/02_catalog.sql`、`10_schema/03_material_prices.sql`、`10_schema/04_suppliers.sql` 及基础连接器种子已安装。
+- 影响范围：幂等补齐供应商 `嘉艺 (A580)`，按 `wanlian_shop` 上架完整连接器（`M12XXX-07/08`、`M08XXX-07/08`，排除缺价与 `-ZT` 等半成品主体）增量写入 `public.catalog_items`（共 330 条，净新增 318 条）与 `public.material_prices`（采购价按 `最低售价 × 0.8` 写入），并去重清理因 `jsonb::text` 空格差异产生的重复价格行，完整保留既有 12 款连接器的 UUID、名称、图片绑定与原价记录。
+- 备份：`public.suppliers`、`public.catalog_items`（`kind = 'connector'`）、`public.material_prices`（`kind = 'connector'`）全量记录及计数（`backups/connectors-backup-20261202.json`）。
+- 校验：原有 12 款连接器与价格完整不变；连接器与连接器价格总数均达到 330 条且按 `(resource_id, specification)` 一一匹配；无 `-zt/-lm/-fsq/-dz` 等半成品记录；`shielded` 为布尔值且塑胶款为 `false`。
+- 回退：仅删除不在备份中的新增 `code`（对应 `material_prices` 级联删除）及新增供应商 `A580`，保留原有 12 款连接器、价格及全部既有业务数据。
+
 ### 20261012_material_price_edit.sql
 
 - 前置条件：`10_schema/07_pricing_permissions.sql` 已安装（角色与定价函数存在）。

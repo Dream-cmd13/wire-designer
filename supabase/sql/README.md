@@ -120,6 +120,7 @@ values ('替换为准确的管理员账号UUID'::uuid, 'admin');
 7. `supabase/updates/20261014_document_revision.sql`（配套发布新前端）
 8. `supabase/updates/20261104_model_preview.sql`（三维模型元数据、私有桶及权限）
 9. `supabase/updates/20261126_model_file_limit_50_mib.sql`（三维模型直接升级至 50 MiB，配套发布新前端；跳过尚未执行的 30 MiB 迁移）
+10. `supabase/updates/20261202_import_m8_m12_connectors.sql`、`20261202_dedupe_connector_prices.sql`（增量导入 318 款 M8/M12 连接器及采购价并去重，保留既有 12 款及原价）
 
 执行前备份相关表并记录行数/哈希；执行后核对既有数据未变；回退与验证细节见 [数据保留升级说明](../../docs/data-preserving-upgrades.md)。
 
@@ -146,6 +147,7 @@ values ('替换为准确的管理员账号UUID'::uuid, 'admin');
 17. `40_seed/05_finished_harness_materials.sql`：写入外部系统导出的成品线束物料（可单独重复执行）。
 18. `40_seed/06_finished_harness_cost_analyses.sql`：写入 43 个成品方案成本分析、工序工时与定价公式推导基线数据（只新增或更新，可单独重复执行）。
 19. `40_seed/07_finished_harness_drawings.sql`：为原本无图纸的成品方案回填补充 2D 图纸对象路径（仅当 `file_2d` 为空时更新，可单独重复执行）。
+20. `supabase/updates/20261202_import_m8_m12_connectors.sql`、`20261202_dedupe_connector_prices.sql`：增量补充 318 款 M8/M12 上架完整连接器目录与采购价（`最低售价 × 0.8`），并确保价格键唯一不重复。
 
 新增成品线束表与成本分析也可以在已有数据库上单独执行第 5、6、17、18、19 步，共享价格种子（第 16 步）同样可单独重复执行，无需执行任何 reset。若后续更新了 `excel/` 目录下的成本分析表格，运行 `npm run supabase:export-cost-seed` 刷新第 18 步种子后重新执行该文件：种子只新增或更新，不删除来源之外的历史记录；如需处理旧料号重命名，必须单独提供有准确旧新映射的迁移，不得以“本次未出现”作为删除授权。刷新前先确认本地 Excel 来源完整并审查种子差异，禁止直接执行到远程库。
 
@@ -185,7 +187,7 @@ npm run supabase:bootstrap-storage
 - 成品库只展示有来源图纸或被成本分析引用的物料由数据本身决定：种子与同步脚本不删除既有物料；若确需隐藏无图纸且无成本分析的旧记录，必须单独提供影响清单并经授权执行。
 - 成品方案补充的 2D 图纸存放在私有桶 `finished-harness-drawings`（对象名 `<platform_no>.<png|jpeg>`）；`file_2d` 保存对象路径或外部 CRM 链接，登录用户在物料库中通过签名 URL 查看；`file_2d` 仅在该列为空时回填，原本已有图纸的记录永不被覆盖。上传与回填使用 `node scripts/upload-cost-drawings.mjs`（默认只读预览，`--apply` 写入，`--write-seed` 刷新第 16 步种子）。
 - `excel/` 下每个成本分析 xlsx 存放在同名子文件夹中，从 xlsx 提取的 2D 图纸校对图片与 `2d-drawings-manifest.csv` 清单位于同目录；解析、同步与核验脚本均递归扫描该目录。
-- M12/M8 目录与价格来源表存放在 `catalog-source/`（`M12、M8线束报价 - IT版本(1).xlsx`、`M12单线材料价格导入.xlsx`），目录与价格计划通过 `node scripts/prepare-real-catalog.mjs <源文件>` 生成；目录源表不得放进 `excel/`，否则会被成本分析扫描器误收录。
+- M12/M8 目录与报价来源表存放在 `参考资料/线材报价/`（原 `catalog-source/` 已合并归档至此，含 `M12、M8线束报价 - IT版本(1).xlsx`、`M12单线材料价格导入.xlsx`、`2026-11供应商线材报价-截图整理.xlsx` 及 `2026-11报价截图/`），目录与价格计划通过 `node scripts/prepare-real-catalog.mjs <源文件>` 生成，供应商线材报价通过 `node --env-file=.env scripts/import-wire-quotes.mjs <excel-path...>` 解析导入；目录与报价源表不得放进 `excel/`，否则会被成本分析扫描器误收录。
 - 目录源表只以 `成本分析-M12单线` sheet 为准；同工作簿的 `M12单线`、`M12-M12`、`成本分析-M12双头`、`成本分析-M12工业以太网`、`成本分析-M8单线`、`M8单线`、`M8-M8`、`M8-M12`、`线材价格`、`M系列线束编码原则` 等 sheet 尚未完善或不准确，不得作为导入来源。
 - 成本分析解析器（`parseCostWorkbook`）在找不到 BOM/工序表头或汇总标签时输出告警摘要；导出的种子与数据库核对使用 `npm run supabase:verify-cost-analyses`。
 - 真实线材的原始描述保存在 `description`，工程字段保存在 `spec`；当来源文本与结构化值冲突时，两者都保留。
