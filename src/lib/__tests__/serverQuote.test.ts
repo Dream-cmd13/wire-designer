@@ -22,7 +22,7 @@ function fixture() {
       endTreatment: { start: { stripped: false, termination: 'none' }, end: { stripped: false, termination: 'none' } },
     } }],
   };
-  const prices = getQuoteMaterials(config, catalog).map(row => ({ ...row, taxIncludedPrice: row.kind === 'wire' ? '4' : '2' }));
+  const prices = getQuoteMaterials(config, catalog).map(row => ({ ...row, lengthMm: 0, taxIncludedPrice: row.kind === 'wire' ? '4' : '2' }));
   return { catalog, config, prices };
 }
 describe('server quote boundary', () => {
@@ -144,7 +144,7 @@ describe('server quote boundary', () => {
     const { catalog, config } = fixture();
     catalog.connectors[0].pinCount = 5;
     config.models = [];
-    const prices = getQuoteMaterials(config, catalog).map(row => ({ ...row, taxIncludedPrice: '2' }));
+    const prices = getQuoteMaterials(config, catalog).map(row => ({ ...row, lengthMm: 0, taxIncludedPrice: '2' }));
     expect(quoteForRole(config, catalog, prices, DEFAULT_PRICING_SETTINGS, 'engineer').status).toBe('ready');
   });
 
@@ -167,7 +167,7 @@ describe('server quote boundary', () => {
   it('estimates mixed specifications without requiring manually entered counts in specification mode', () => {
     const { catalog, config } = fixture();
     catalog.connectors[0].pinCount = 5;
-    const prices = getQuoteMaterials(config, catalog).map(row => ({ ...row, taxIncludedPrice: '2' }));
+    const prices = getQuoteMaterials(config, catalog).map(row => ({ ...row, lengthMm: 0, taxIncludedPrice: '2' }));
     const result = quoteForRole(config, catalog, prices, DEFAULT_PRICING_SETTINGS, 'engineer');
     expect(result.status).toBe('ready');
     if ('price' in result) expect(result.price.breakdown?.labor.find(row => row.name === '焊接')?.points).toBe(5);
@@ -181,7 +181,7 @@ describe('server quote boundary', () => {
     const before = structuredClone(config);
     const requested = { ...config, quotation: { ...config.quotation!, weldingPoints: 5, strippingPoints: 5 } };
     const canonical = canonicalizeQuote(requested, catalog);
-    const prices = getQuoteMaterials(canonical, catalog).map(row => ({ ...row, taxIncludedPrice: '2' }));
+    const prices = getQuoteMaterials(canonical, catalog).map(row => ({ ...row, lengthMm: 0, taxIncludedPrice: '2' }));
     const result = quoteForRole(requested, catalog, prices, DEFAULT_PRICING_SETTINGS, 'engineer');
     expect(result.status).toBe('ready');
     if (!('price' in result)) throw new Error('Expected ready quote');
