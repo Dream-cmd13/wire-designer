@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import XLSX from 'xlsx';
-import { parseWireQuoteWorkbook } from './wireQuoteImport.mjs';
+import { parseWireQuoteWorkbook, partitionExistingBaselineWires } from './wireQuoteImport.mjs';
 import { parseCatalogItemRow } from '@/lib/catalogItem';
 import { catalogFromRows } from '../../server/quoteService';
 import { calculatePrice, DEFAULT_PRICING_SETTINGS } from '../../server/pricing';
@@ -96,7 +96,7 @@ describe('wireQuoteImport', () => {
       compositeSpec: '2P(7/0.16TC) + 5C(11/0.16TC)',
     });
 
-    // Row 8: explicit 22AWG + 1P(红,黑)
+    // Row 8: explicit 22AWG + 1P(红,黑) + GT2010222004 & 101191000
     expect(byIndex(7).catalogItem.spec).toMatchObject({
       ulNumber: 'UL2464',
       awg: 22,
@@ -104,6 +104,7 @@ describe('wireQuoteImport', () => {
       jacketColor: 'black',
       coreColors: ['红色', '黑色'],
       outerDiameterMm: 4.5,
+      referencePartNos: ['GT2010222004', '101191000'],
     });
     expect(byIndex(7).catalogItem.spec.conductorAreaMm2).toBeUndefined();
 
@@ -263,6 +264,95 @@ describe('wireQuoteImport', () => {
     if (result.status === 'ready') {
       const wireLine = result.price.materials.find((m) => m.kind === 'wire');
       expect(wireLine?.unitPrice).toBe('5.16');
+    }
+  });
+
+  it('parses the 线材价格 sheet format and skips all 10 existing baseline wires while validating 21 new wires', () => {
+    const priceSheetRows = [
+      ['线材规格', '葛藤价格', '', 'MOQ', 'XX价格', 'XX价格', 'XX价格', 'XX价格', '铜价区间', ''],
+      ['22AWG*2C 黑色PVC', 1.16952, '2C*0.3平方 39/0.10TC*PVC*1.2*2C+无纺布 PVC OD4.0 (GT20.03.02.BKV)', '3000M', '', '', '', '', '104-106', ''],
+      ['22AWG*3C 黑色PVC', 1.60512, '3C*0.3平方 39/0.10TC*PVC*1.2*3C+无纺布 PVC OD4.2 (GT20.03.03.BKV)', '3000M', '', '', '', '', '104-106', ''],
+      ['22AWG*4C 黑色PVC', 2.08428, '4C*0.3平方 39/0.10TC*PVC*1.2*4C+无纺布 PVC OD4.5 (GT20.03.04.BKV)', '3000M', '', '', '', '', '104-106', ''],
+      ['22AWG*5C 黑色PVC', 2.60436, '5C*0.3平方 39/0.10TC*PVC*1.2*5C+无纺布 PVC OD5.0 (GT20.03.05.BKV)', '3000M', '', '', '', '', '104-106', ''],
+      ['24AWG*6C 黑色PVC', 2.19516, '6C*0.2平方 26/0.10TC*PVC*1.1*6C+无纺布 PVC OD5.0 (GT20.02.06.BKV)', '3000M', '', '', '', '', '104-106', ''],
+      ['24AWG*8C 黑色PVC', 2.8446, '8C*0.2平方 26/0.10TC*PVC*1.1*8C+无纺布 PVC OD5.5 (GT20.02.08.BKV)', '3000M', '', '', '', '', '104-106', ''],
+      ['26AWG*12C 黑色PVC', 3.00168, '12C*0.14平方 18/0.10TC*PVC*1.0*12C+无纺布 PVC OD6.0 (GT20.014.12.BKV)', '3000M', '', '', '', '', '104-106', ''],
+      ['26AWG*17C 黑色PVC', 4.28208, '17C*0.14平方 18/0.10TC*PVC*1.0*17C+无纺布 PVC OD7.0 (GT20.014.17.BKV)', '3000M', '', '', '', '', '104-106', ''],
+      ['22AWG*2C+屏蔽 黑色PVC', 1.97472, '2C*0.3平方 39/0.10TC*PVC*1.2*2C+AL+65%编织B16/4/0.10TC PVC OD4.5 (GT21.03.02.BKV)', '3000M', '', '', '', '', '104-106', ''],
+      ['22AWG*3C+屏蔽 黑色PVC', 2.6334, '3C*0.3平方 39/0.10TC*PVC*1.2*3C+AL+65%编织B16/5/0.10TC PVC OD4.8 (GT21.03.03.BKV)', '3000M', '', '', '', '', '104-106', ''],
+      ['22AWG*4C+屏蔽 黑色PVC', 3.11256, '4C*0.3平方 39/0.10TC*PVC*1.2*4C+AL+65%编织B16/5/0.10TC PVC OD5.0 (GT21.03.04.BKV)', '3000M', '', '', '', '', '104-106', ''],
+      ['22AWG*5C+屏蔽 黑色PVC', 3.84648, '5C*0.3平方 39/0.10TC*PVC*1.2*5C+AL+65%编织B16/6/0.10TC PVC OD5.5 (GT20.03.05.BKV)', '3000M', '', '', '', '', '104-106', ''],
+      ['24AWG*6C+屏蔽 黑色PVC', 3.44256, '6C*0.2平方 26/0.10TC*PVC*1.1*6C+AL+65%编织B16/6/0.10TC PVC OD5.5 (GT21.02.06.BKV)', '3000M', '', '', '', '', '104-106', ''],
+      ['24AWG*8C+屏蔽 黑色PVC', 4.0788, '8C*0.2平方 26/0.10TC*PVC*1.1*8C+AL+65%编织B16/6/0.10TC PVC OD5.8 (GT21.02.08.BKV)', '3000M', '', '', '', '', '104-106', ''],
+      ['26AWG*12C+屏蔽 黑色PVC', 4.521, '12C*0.14平方 18/0.10TC*PVC*1.0*12C+AL+65%编织B16/7/0.10TC PVC OD6.5 (GT21.014.12.BKV)', '3000M', '', '', '', '', '104-106', ''],
+      ['26AWG*17C+屏蔽 黑色PVC', 6.0918, '17C*0.14平方 18/0.10TC*PVC*1.0*17C+AL+65%编织B16/8/0.10TC PVC OD7.5 (GT21.014.17.BKV)', '3000M', '', '', '', '', '104-106', ''],
+      ['CAT5e 4P*24AWG+MY+ADB 黑色PVC', 4.53288, 'CAT.5E 7/0.20BC*HDPE*0.98*4P+AL+D7/0.20BC+65%编织B16/8/0.08TC PVC OD6.2 (GT60.02.08.BKV.004)', '3000M', '', '', '', '', '104-106', ''],
+      ['CAT5Ee 4P*26AWG+AL+B 黑色PVC', 3.09936, 'CAT.5E 7/0.16BC*HDPE*0.94*4P+AL+60%编织B16/7/0.08TC PVC OD6.5 (GT60.014.08.BKV.001)', '3000M', '', '', '', '', '104-106', ''],
+      ['CAT5e  UL20276 4P*26AWG+F+B 黑色PVC 1000万次拖链线', 4.2042, 'CAT.5E 28/0.08BC*HDPE*0.94*4P+填充棉线+无纺布+85%编织B16/12/0.08TC PVC OD6.4 拖链1000万次 (GT64.014.08.BKV.001)', '3000M', '', '', '', '', '104-106', ''],
+      ['CAT5e  UL20276 4P*26AWG+F+B 绿色TPU 1000万次拖链线', 5.5044, 'CAT.5E 28/0.08BC*HDPE*0.94*4P+填充棉线+无纺布+85%编织B16/12/0.08TC TPU OD6.4 拖链1000万次', '3000M', '', '', '', '', '104-106', ''],
+      ['CAT5e 2P*24AWG+AL+65%编织 黑色PVC', 2.76672, 'CAT.5E 7/0.20BC*HDPE*1.1*2P+AL+65%编织B16/7/0.08TC PVC OD6.0', '3000M', '', '', '', '', '104-106', ''],
+      ['CAT5e 2P*24AWG+填充棉线+无纺布+85%编织 绿色TPU 1000万次拖链线', 4.74408, 'CAT.5E 41/0.08BC*HDPE*1.1*2P+填充棉线+无纺布+85%编织B16/10/0.08TC+无纺布 TPU OD6.0 拖链1000万次 GT64.02.04.GNU.001)', '3000M', '', '', '', '', '104-106', ''],
+      ['CAT5e 2P*24AWG+填充棉线+无纺布+85%编织 黑色PVC 1000万次拖链线', 3.50988, 'CAT.5E 41/0.08BC*HDPE*1.1*2P+填充棉线+无纺布+85%编织B16/10/0.08TC PVC OD6.0 拖链1000万次 (GT64.02.04.GNV.002)', '3000M', '', '', '', '', '104-106', ''],
+      ['CAT6A 4P*26AWG+十字架+MY+AL+B 黑色PVC', 3.96264, 'CAT.6A 7/0.16BC*HDPE*0.94*4P+十字架+MY+AL+80%编织B16/12/0.08TC PVC OD6.5 (GT61.014.08.BKV.004)', '3000M', '', '', '', '', '104-106', ''],
+      ['CAT6A 4P*26AWG+F+W+B 黑色PVC 1000万次拖链线', 4.24512, 'CAT.6A (28/0.08BC*HDPE*0.94*1P+无纺布)4C+填充棉线+无纺布+85%编织B16/11/0.08TC PVC OD6.5 拖链1000万次 GT65.014.08.BKV.008)', '3000M', '', '', '', '', '104-106', ''],
+      ['CAT6A 2P*26AWG+AL+B 黑色PVC', 2.72316, 'CAT.5E 7/0.16BC*HDPE*0.94*2P+填充棉线+AL+85%编织B16/7/0.10TC PVC OD5.5', '3000M', '', '', '', '', '104-106', ''],
+      ['CAT6A 2P*26AWG+F+W+B 黑色PVC 1000万次拖链线', 2.8842, 'CAT.5E 28/0.08BC*HDPE*0.94*2P+填充棉线+无纺布+85%编织B16/9/0.08TC PVC OD5.5 拖链1000万次 (GT64.014.04.BKV.001)', '3000M', '', '', '', '', '104-106', ''],
+      ['UL2464 17/0.16TC*PVC*1.3*4C+AL+60%编织B16/5/0.10TC PVC 棕白蓝黑灰 OD5.2', 3.39, '', '3000M', '', '', '', '', '', 'WL-HTX-PVC-033'],
+      ['UL2464 17/0.16TC*PVC*1.3*5C+AL+65%编织B16/6/0.10TC PVC 棕白蓝黑灰 OD5.6', 4.1, '', '3000M', '', '', '', '', '', 'WL-HTX-PVC-034'],
+      ['UL2464 17/0.16TC*PVC*1.3*5C PVC 棕白蓝黑 OD5.1', 2.87, '', '3000M', '', '', '', '', '', 'WL-HTX-PVC-036'],
+      ['UL2464 17/0.16TC*PVC*1.3*4C PVC 棕白蓝黑 OD5.0', 2.34, '', '3000M', '', '', '', '', '', 'WL-HTX-PVC-037'],
+    ];
+
+    const wb = XLSX.utils.book_new();
+    const sheet = XLSX.utils.aoa_to_sheet(priceSheetRows);
+    XLSX.utils.book_append_sheet(wb, sheet, '线材价格');
+    const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+
+    const parsed = parseWireQuoteWorkbook(buffer, {
+      defaultYear: 2026,
+      sourceName: 'M12、M8线束报价 - IT版本(1).xlsx',
+    });
+
+    expect(parsed.errors).toEqual([]);
+    expect(parsed.items).toHaveLength(31);
+
+    const existingBaselineWires = [
+      { code: 'pvc-4c-0_3mm2-ns-od4_5', model: 'PVC-4C-0.3MM2-NS-OD4.5', description: '4C*0.3平方 39/0.10TC*PVC*1.2*4C+无纺布 PVC OD4.5' },
+      { code: 'pvc-5c-0_3mm2-ns-od5', model: 'PVC-5C-0.3MM2-NS-OD5', description: '5C*0.3平方 39/0.10TC*PVC*1.2*5C+无纺布 PVC OD5.0' },
+      { code: 'pvc-8c-0_2mm2-ns-od5_5', model: 'PVC-8C-0.2MM2-NS-OD5.5', description: '8C*0.2平方 26/0.10TC*PVC*1.1*8C+无纺布 PVC OD5.5' },
+      { code: 'pvc-4c-0_3mm2-sh-od5', model: 'PVC-4C-0.3MM2-SH-OD5', description: '4C*0.3平方 39/0.10TC*PVC*1.2*4C+AL+65%编织B16/5/0.10TC PVC OD5.0' },
+      { code: 'pvc-5c-0_3mm2-sh-od5_5', model: 'PVC-5C-0.3MM2-SH-OD5.5', description: '5C*0.3平方 39/0.10TC*PVC*1.2*5C+AL+65%编织B16/6/0.10TC PVC OD5.5' },
+      { code: 'pvc-8c-0_2mm2-sh-od5_8', model: 'PVC-8C-0.2MM2-SH-OD5.8', description: '8C*0.2平方 26/0.10TC*PVC*1.1*8C+AL+65%编织B16/6/0.10TC PVC OD5.8' },
+      { code: 'wl-htx-pvc-033', model: 'WL-HTX-PVC-033', description: 'WL-HTX-PVC-033 UL2464 4芯屏蔽线' },
+      { code: 'wl-htx-pvc-034', model: 'WL-HTX-PVC-034', description: 'WL-HTX-PVC-034 UL2464 5芯屏蔽线' },
+      { code: 'wl-htx-pvc-036', model: 'WL-HTX-PVC-036', description: 'WL-HTX-PVC-036 UL2464 5芯非屏蔽线' },
+      { code: 'wl-htx-pvc-037', model: 'WL-HTX-PVC-037', description: 'WL-HTX-PVC-037 UL2464 4芯非屏蔽线' },
+    ];
+
+    const { toImport, skippedExisting } = partitionExistingBaselineWires(parsed.items, existingBaselineWires);
+    expect(skippedExisting).toHaveLength(10);
+    expect(toImport).toHaveLength(21);
+
+    // Check UL20276 + 绿色TPU + referencePartNos inherited cleanly
+    const tpuDragChain = toImport.find((entry) => entry.rowNumber === 21);
+    expect(tpuDragChain?.catalogItem.spec).toMatchObject({
+      cableStandard: 'CAT.5E',
+      ulNumber: 'UL20276',
+      jacketMaterial: 'TPU',
+      jacketColor: 'green',
+      dragChainCycles: '拖链1000万次',
+    });
+    expect(tpuDragChain?.priceRow).toMatchObject({
+      tax_included_price: '5.5044',
+      moq_note: 'MOQ3000米',
+      copper_price_range: '104-106',
+    });
+
+    const cat6DragChain = toImport.find((entry) => entry.rowNumber === 26);
+    expect(cat6DragChain?.catalogItem.spec.referencePartNos).toEqual(['GT65.014.08.BKV.008']);
+
+    for (const entry of toImport) {
+      expect(() => parseCatalogItemRow(entry.catalogItem)).not.toThrow();
     }
   });
 });

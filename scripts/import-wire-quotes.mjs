@@ -2,10 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { createClient } from '@supabase/supabase-js';
-import { parseWireQuoteWorkbook } from './lib/wireQuoteImport.mjs';
+import {
+  dedupeParsedWireEntries,
+  parseWireQuoteWorkbook,
+  partitionExistingBaselineWires,
+} from './lib/wireQuoteImport.mjs';
 
 function printUsage() {
-  console.log('Usage: node --env-file=.env scripts/import-wire-quotes.mjs <excel-path> [--sheet <name>] [--year 2025] [--apply]');
+  console.log('Usage: node --env-file=.env scripts/import-wire-quotes.mjs <excel-path...> [--sheet <name>] [--year 2026] [--apply]');
 }
 
 async function fetchAllRows(client, table) {
@@ -29,16 +33,10 @@ async function main() {
     },
   });
 
-  const filePath = positionals[0];
-  if (!filePath) {
+  if (positionals.length === 0) {
     printUsage();
     process.exitCode = 1;
     return;
-  }
-
-  const resolvedFile = path.resolve(filePath);
-  if (!fs.existsSync(resolvedFile)) {
-    throw new Error(`找不到 Excel 文件：${resolvedFile}`);
   }
 
   const defaultYear = values.year ? Number(values.year) : new Date().getFullYear();
@@ -46,18 +44,77 @@ async function main() {
     throw new Error(`无效年份参数：${values.year}`);
   }
 
-  const parsed = parseWireQuoteWorkbook(resolvedFile, {
-    defaultYear,
-    sheetName: values.sheet,
+  const resolvedFiles = positionals.map((filePath) => {
+    const resolved = path.resolve(filePath);
+    if (!fs.existsSync(resolved)) {
+      throw new Error(`找不到 Excel 文件：${resolved}`);
+    }
+    return resolved;
+  });
+
+  const combinedEntries = [];
+  const allWarnings = [];
+  const allErrors = [];
+  const withinFileDuplicates = [];
+
+  for (const resolvedFile of resolvedFiles) {
+    const parsed = parseWireQuoteWorkbook(resolvedFile, {
+      defaultYear,
+      sheetName: values.sheet,
+    });
+    combinedEntries.push(...parsed.items);
+    allWarnings.push(...parsed.warnings);
+    allErrors.push(...parsed.errors);
+    withinFileDuplicates.push(...parsed.duplicates);
+  }
+
+  const { items: dedupedItems, duplicates: crossFileDuplicates } = dedupeParsedWireEntries(combinedEntries);
+  const allDuplicates = [...withinFileDuplicates, ...crossFileDuplicates];
+
+  const url = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
+  const key = process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const client = url && key
+    ? createClient(url, key, { auth: { persistSession: false, autoRefreshToken: false } })
+    : null;
+
+  let existingWires = [];
+  if (client) {
+    const { data, error } = await client
+      .from('catalog_items')
+      .select('id, code, model, description')
+      .eq('kind', 'wire');
+    if (error) {
+      throw new Error(`读取现库 wire 清单失败：${error.message}`);
+    }
+    existingWires = data ?? [];
+  }
+
+  const { toImport, skippedExisting } = partitionExistingBaselineWires(dedupedItems, existingWires);
+  toImport.forEach((entry, index) => {
+    entry.catalogItem.sort_order = 600 + index;
   });
 
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const outDir = path.resolve('.tmp', `wire-quote-import-${stamp}`);
   fs.mkdirSync(outDir, { recursive: true });
   const previewPath = path.join(outDir, 'preview.json');
-  fs.writeFileSync(previewPath, JSON.stringify(parsed, null, 2));
+  fs.writeFileSync(previewPath, JSON.stringify({
+    sources: resolvedFiles,
+    toImport,
+    skippedExisting: skippedExisting.map((s) => ({
+      row: `${s.entry.priceRow.source_name}:${s.entry.sheetName}:${s.entry.rowNumber}`,
+      reason: s.reason,
+      existingCode: s.existingCode,
+      existingModel: s.existingModel,
+      rawDescription: s.entry.catalogItem.description,
+    })),
+    duplicates: allDuplicates,
+    warnings: allWarnings,
+    errors: allErrors,
+  }, null, 2));
 
-  console.table(parsed.items.map((entry) => ({
+  console.table(toImport.map((entry) => ({
+    source: entry.priceRow.source_name,
     row: `${entry.sheetName}:${entry.rowNumber}`,
     model: entry.catalogItem.model,
     material: entry.catalogItem.spec.jacketMaterial,
@@ -73,22 +130,35 @@ async function main() {
     moq: entry.priceRow.moq_note ?? '-',
   })));
 
+  if (skippedExisting.length > 0) {
+    console.log(`跳过现库已有线材 ${skippedExisting.length} 条：`);
+    console.table(skippedExisting.map((s) => ({
+      source: s.entry.priceRow.source_name,
+      row: `${s.entry.sheetName}:${s.entry.rowNumber}`,
+      reason: s.reason,
+      existingCode: s.existingCode,
+      existingModel: s.existingModel,
+    })));
+  }
+
   console.log(JSON.stringify({
     mode: values.apply ? 'apply' : 'dry-run',
-    source: resolvedFile,
+    sources: resolvedFiles,
     previewPath,
-    readyCount: parsed.items.length,
-    duplicateCount: parsed.duplicates.length,
-    warningCount: parsed.warnings.length,
-    errorCount: parsed.errors.length,
+    parsedUniqueCount: dedupedItems.length,
+    skippedExistingCount: skippedExisting.length,
+    readyCount: toImport.length,
+    duplicateCount: allDuplicates.length,
+    warningCount: allWarnings.length,
+    errorCount: allErrors.length,
   }, null, 2));
 
-  if (parsed.warnings.length > 0) {
-    console.warn('Warnings:', parsed.warnings);
+  if (allWarnings.length > 0) {
+    console.warn('Warnings:', allWarnings);
   }
-  if (parsed.errors.length > 0) {
-    console.error('Parse errors:', parsed.errors);
-    throw new Error(`存在 ${parsed.errors.length} 条解析错误，已中止。`);
+  if (allErrors.length > 0) {
+    console.error('Parse errors:', allErrors);
+    throw new Error(`存在 ${allErrors.length} 条解析错误，已中止。`);
   }
 
   if (!values.apply) {
@@ -96,13 +166,9 @@ async function main() {
     return;
   }
 
-  const url = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
-  const key = process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!url || !key) {
+  if (!client) {
     throw new Error('缺少 SUPABASE_URL 或 SUPABASE_SECRET_KEY / SUPABASE_SERVICE_ROLE_KEY 环境变量');
   }
-
-  const client = createClient(url, key, { auth: { persistSession: false, autoRefreshToken: false } });
 
   // 写入前导出全量备份快照，严禁清空或删除现有数据
   const backupDir = path.join(outDir, 'backup');
@@ -116,7 +182,7 @@ async function main() {
   let upsertedCatalog = 0;
   let upsertedPrices = 0;
 
-  for (const entry of parsed.items) {
+  for (const entry of toImport) {
     const item = entry.catalogItem;
     const { data: savedCatalog, error: catalogError } = await client
       .from('catalog_items')

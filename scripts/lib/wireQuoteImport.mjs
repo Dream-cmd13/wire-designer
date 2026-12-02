@@ -140,13 +140,23 @@ function parseReferencePartNos(rawText) {
     seen.add(clean);
     refs.push(clean);
   };
-  for (const m of rawText.matchAll(/\bGT[A-Z0-9]+(?:\.[A-Z0-9]+)+\b/gi)) {
+  for (const m of rawText.matchAll(/\bGT(?:[A-Z0-9]+(?:\.[A-Z0-9]+)+|[A-Z0-9]{4,})\b/gi)) {
     pushRef(m[0].toUpperCase());
   }
   for (const m of rawText.matchAll(/料号[:：\s]*([A-Z0-9-]{5,})/gi)) {
     pushRef(m[1].toUpperCase());
   }
   return refs;
+}
+
+function normalizeWireSpecForCompare(rawText) {
+  return String(rawText ?? '')
+    .normalize('NFKC')
+    .replace(/[（(]\s*(?:速通\s*)?GT[^)）]*[)）]/gi, '')
+    .replace(/\bGT[A-Z0-9]{4,}(?:\.[A-Z0-9]+)*[)）]?/gi, '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toUpperCase();
 }
 
 function parseCoreCountAndGauge(cleanedSpec) {
@@ -242,15 +252,30 @@ function parseCoreCountAndGauge(cleanedSpec) {
   return { coreCount, awg: undefined, conductorAreaMm2: undefined, compositeSpec: undefined };
 }
 
-export function parseWireSpecText(rawSpec) {
+function extractJacketColor(text) {
+  if (/(?:^|\s)黑色(?:\s|$|改性PVC|PVC|PUR|TPU)/i.test(text)) {
+    return 'black';
+  }
+  if (/(?:^|\s)绿色(?:\s|$|改性PVC|PVC|PUR|TPU)/i.test(text)) {
+    return 'green';
+  }
+  return undefined;
+}
+
+export function parseWireSpecText(rawSpec, hints = {}) {
   const description = String(rawSpec ?? '').normalize('NFKC').trim().replace(/\s+/g, ' ');
   if (!description) {
     throw new Error('产品规格为空');
   }
 
+  const summaryText = hints?.summaryText
+    ? String(hints.summaryText).normalize('NFKC').trim().replace(/\s+/g, ' ')
+    : '';
+  const combinedText = summaryText ? `${description} ${summaryText}` : description;
+
   const certificationNote = parseCertificationNote(description);
-  const dragChainCycles = parseDragChainCycles(description);
-  const referencePartNos = parseReferencePartNos(description);
+  const dragChainCycles = parseDragChainCycles(combinedText);
+  const referencePartNos = parseReferencePartNos(combinedText);
   const { coreColors, coreColorDescription } = parseCoreColorsToken(description);
 
   // 去除括号内注释/料号以免干扰结构解析
@@ -259,7 +284,8 @@ export function parseWireSpecText(rawSpec) {
     .replace(/\s+/g, ' ')
     .trim();
 
-  const ulMatch = /\bUL\s*(\d{3,6})\b/i.exec(cleanedSpec);
+  const ulMatch = /\bUL\s*(\d{3,6})\b/i.exec(cleanedSpec)
+    ?? (summaryText ? /\bUL\s*(\d{3,6})\b/i.exec(summaryText) : null);
   const ulNumber = ulMatch ? `UL${ulMatch[1]}` : undefined;
 
   const catMatch = /\bCAT\.?\s*(5E|6A|6|7)\b/i.exec(cleanedSpec);
@@ -285,13 +311,8 @@ export function parseWireSpecText(rawSpec) {
   const odMatches = [...cleanedSpec.matchAll(/\bOD\s*[:：]?\s*(\d+(?:\.\d+)?)\b/gi)];
   const outerDiameterMm = odMatches.length > 0 ? Number(odMatches[odMatches.length - 1][1]) : undefined;
 
-  // 外被颜色：未明确写明则留空（undefined）
-  let jacketColor;
-  if (/(?:^|\s)黑色(?:\s|$|改性PVC|PVC|PUR|TPU)/i.test(cleanedSpec)) {
-    jacketColor = 'black';
-  } else if (/(?:^|\s)绿色(?:\s|$|改性PVC|PVC|PUR|TPU)/i.test(cleanedSpec)) {
-    jacketColor = 'green';
-  }
+  // 外被颜色：未明确写明则留空（undefined）；可从线材价格表摘要列补充明确外被色
+  const jacketColor = extractJacketColor(cleanedSpec) ?? (summaryText ? extractJacketColor(summaryText) : undefined);
 
   // 屏蔽与编织
   const hasShield = /\+AL\b|编织|\+B\b|\+F\+W\+B\b/i.test(cleanedSpec);
@@ -404,6 +425,15 @@ export function parseWireSpecText(rawSpec) {
   };
 }
 
+function formatMoqNote(rawNote) {
+  const clean = String(rawNote ?? '').trim();
+  if (!clean) return null;
+  if (/^\d+\s*[mM]$/.test(clean)) {
+    return `MOQ${clean.replace(/\s*[mM]$/, '米')}`;
+  }
+  return clean;
+}
+
 function findHeaderRow(rows) {
   for (let r = 0; r < rows.length; r += 1) {
     const cells = rows[r].map((c) => String(c ?? '').trim());
@@ -411,17 +441,136 @@ function findHeaderRow(rows) {
     const priceIdx = cells.findIndex((c) => c === '报价/米' || c.includes('报价'));
     if (specIdx !== -1 && priceIdx !== -1) {
       return {
+        format: 'quote-sheet',
         headerRowIndex: r,
         dateIdx: cells.findIndex((c) => c === '日期' || c.includes('日期')),
         companyIdx: cells.findIndex((c) => c === '公司名称' || c.includes('公司')),
         specIdx,
+        detailSpecIdx: -1,
         priceIdx,
         copperIdx: cells.findIndex((c) => c === '铜价区间' || c.includes('铜价')),
         noteIdx: cells.findIndex((c) => c === '备注' || c.includes('备注')),
       };
     }
+
+    const summaryIdx = cells.findIndex((c) => c === '线材规格' || c.includes('线材规格'));
+    const sheetPriceIdx = cells.findIndex((c) => c === '葛藤价格' || c === '报价/米');
+    if (summaryIdx !== -1 && sheetPriceIdx !== -1) {
+      const detailSpecIdx = sheetPriceIdx + 1 < cells.length && !cells[sheetPriceIdx + 1]
+        ? sheetPriceIdx + 1
+        : -1;
+      return {
+        format: 'price-sheet',
+        headerRowIndex: r,
+        dateIdx: cells.findIndex((c) => c === '日期' || c.includes('日期')),
+        companyIdx: -1,
+        specIdx: summaryIdx,
+        detailSpecIdx,
+        priceIdx: sheetPriceIdx,
+        copperIdx: cells.findIndex((c) => c === '铜价区间' || c.includes('铜价')),
+        noteIdx: cells.findIndex((c) => c === 'MOQ' || c === '备注' || c.includes('备注')),
+      };
+    }
   }
   return null;
+}
+
+export function dedupeParsedWireEntries(parsedEntries) {
+  const dedupedByCode = new Map();
+  const duplicates = [];
+  for (const entry of parsedEntries) {
+    const existing = dedupedByCode.get(entry.catalogItem.code);
+    if (!existing) {
+      dedupedByCode.set(entry.catalogItem.code, entry);
+      continue;
+    }
+    const existingDate = existing.priceRow.quote_date || '';
+    const nextDate = entry.priceRow.quote_date || '';
+    if (nextDate >= existingDate) {
+      duplicates.push({
+        code: entry.catalogItem.code,
+        keptRow: `${entry.sheetName}:${entry.rowNumber}`,
+        replacedRow: `${existing.sheetName}:${existing.rowNumber}`,
+      });
+      dedupedByCode.set(entry.catalogItem.code, entry);
+    } else {
+      duplicates.push({
+        code: entry.catalogItem.code,
+        keptRow: `${existing.sheetName}:${existing.rowNumber}`,
+        replacedRow: `${entry.sheetName}:${entry.rowNumber}`,
+      });
+    }
+  }
+  return {
+    items: [...dedupedByCode.values()],
+    duplicates,
+  };
+}
+
+export function partitionExistingBaselineWires(entries, existingDbWires = []) {
+  const existingCodes = new Set();
+  const existingModels = new Set();
+  const existingNormalizedSpecs = new Set();
+  const byCode = new Map();
+  const byModel = new Map();
+  const bySpec = new Map();
+
+  for (const dbWire of existingDbWires) {
+    const codeKey = String(dbWire.code ?? '').trim().toUpperCase();
+    const modelKey = String(dbWire.model ?? '').trim().toUpperCase();
+    const specKey = normalizeWireSpecForCompare(dbWire.description);
+    if (codeKey) {
+      existingCodes.add(codeKey);
+      byCode.set(codeKey, dbWire);
+    }
+    if (modelKey) {
+      existingModels.add(modelKey);
+      byModel.set(modelKey, dbWire);
+    }
+    if (specKey) {
+      existingNormalizedSpecs.add(specKey);
+      bySpec.set(specKey, dbWire);
+    }
+  }
+
+  const toImport = [];
+  const skippedExisting = [];
+
+  for (const entry of entries) {
+    const codeKey = String(entry.catalogItem.code ?? '').trim().toUpperCase();
+    const modelKey = String(entry.catalogItem.model ?? '').trim().toUpperCase();
+    const hintKey = String(entry.modelHint ?? '').trim().toUpperCase();
+    const specKey = normalizeWireSpecForCompare(entry.catalogItem.description);
+
+    let matchedDb = null;
+    let reason = '';
+    if (codeKey && existingCodes.has(codeKey)) {
+      matchedDb = byCode.get(codeKey);
+      reason = 'code';
+    } else if (hintKey && (existingModels.has(hintKey) || existingCodes.has(hintKey))) {
+      matchedDb = byModel.get(hintKey) ?? byCode.get(hintKey);
+      reason = 'modelHint';
+    } else if (modelKey && (existingModels.has(modelKey) || existingCodes.has(modelKey))) {
+      matchedDb = byModel.get(modelKey) ?? byCode.get(modelKey);
+      reason = 'model';
+    } else if (specKey && existingNormalizedSpecs.has(specKey)) {
+      matchedDb = bySpec.get(specKey);
+      reason = 'description';
+    }
+
+    if (matchedDb) {
+      skippedExisting.push({
+        entry,
+        reason,
+        existingCode: matchedDb.code,
+        existingModel: matchedDb.model,
+      });
+    } else {
+      toImport.push(entry);
+    }
+  }
+
+  return { toImport, skippedExisting };
 }
 
 export function parseWireQuoteWorkbook(sourceInput, options = {}) {
@@ -436,7 +585,6 @@ export function parseWireQuoteWorkbook(sourceInput, options = {}) {
   const parsedEntries = [];
   const errors = [];
   const warnings = [];
-  const duplicates = [];
 
   for (const sheetName of sheetNames) {
     const sheet = book.Sheets[sheetName];
@@ -449,7 +597,12 @@ export function parseWireQuoteWorkbook(sourceInput, options = {}) {
       const cells = rows[i];
       if (!cells || cells.every((c) => String(c ?? '').trim() === '')) continue;
       const rowNumber = i + 1;
-      const rawSpec = String(cells[header.specIdx] ?? '').trim();
+
+      const summarySpec = String(cells[header.specIdx] ?? '').trim();
+      const detailSpec = header.detailSpecIdx >= 0
+        ? String(cells[header.detailSpecIdx] ?? '').trim()
+        : '';
+      const rawSpec = detailSpec || summarySpec;
       if (!rawSpec) continue;
 
       const taxIncludedPrice = normalizePrice(cells[header.priceIdx]);
@@ -469,15 +622,28 @@ export function parseWireQuoteWorkbook(sourceInput, options = {}) {
         ? String(cells[header.copperIdx] ?? '').trim() || null
         : null;
       const moqNote = header.noteIdx >= 0
-        ? String(cells[header.noteIdx] ?? '').trim() || null
+        ? formatMoqNote(cells[header.noteIdx])
         : null;
 
+      let modelHint = null;
+      if (header.format === 'price-sheet') {
+        for (let c = header.priceIdx + 1; c < cells.length; c += 1) {
+          if (c === header.detailSpecIdx || c === header.copperIdx || c === header.noteIdx) continue;
+          const val = String(cells[c] ?? '').trim();
+          if (/^[A-Z]{2,}-[A-Z0-9-]+$/i.test(val)) {
+            modelHint = val.toUpperCase();
+            break;
+          }
+        }
+      }
+
       try {
-        const parsed = parseWireSpecText(rawSpec);
+        const parsed = parseWireSpecText(rawSpec, detailSpec ? { summaryText: summarySpec } : {});
         const id = deterministicUuid(`wire-quote:${parsed.code}`);
         parsedEntries.push({
           sheetName,
           rowNumber,
+          ...(modelHint ? { modelHint } : {}),
           catalogItem: {
             id,
             kind: 'wire',
@@ -518,39 +684,16 @@ export function parseWireQuoteWorkbook(sourceInput, options = {}) {
   }
 
   if (parsedEntries.length === 0 && errors.length === 0) {
-    throw new Error('未在工作簿中找到包含“产品规格”和“报价/米”的数据表头。');
+    throw new Error('未在工作簿中找到包含“产品规格/报价/米”或“线材规格/葛藤价格”的数据表头。');
   }
 
   // 按规格去重：同一规格出现多次报价时，保留较新的报价日期（日期相同或均为空时保留最后一条）
-  const dedupedByCode = new Map();
-  for (const entry of parsedEntries) {
-    const existing = dedupedByCode.get(entry.catalogItem.code);
-    if (!existing) {
-      dedupedByCode.set(entry.catalogItem.code, entry);
-      continue;
-    }
-    const existingDate = existing.priceRow.quote_date || '';
-    const nextDate = entry.priceRow.quote_date || '';
-    if (nextDate >= existingDate) {
-      duplicates.push({
-        code: entry.catalogItem.code,
-        keptRow: `${entry.sheetName}:${entry.rowNumber}`,
-        replacedRow: `${existing.sheetName}:${existing.rowNumber}`,
-      });
-      dedupedByCode.set(entry.catalogItem.code, entry);
-    } else {
-      duplicates.push({
-        code: entry.catalogItem.code,
-        keptRow: `${existing.sheetName}:${existing.rowNumber}`,
-        replacedRow: `${entry.sheetName}:${entry.rowNumber}`,
-      });
-    }
-  }
+  const { items, duplicates } = dedupeParsedWireEntries(parsedEntries);
 
   return {
     sourceName,
     totalParsed: parsedEntries.length,
-    items: [...dedupedByCode.values()],
+    items,
     duplicates,
     warnings,
     errors,
