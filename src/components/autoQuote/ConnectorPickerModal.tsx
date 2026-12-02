@@ -1,6 +1,13 @@
 import { useMemo, useState } from 'react';
-import { Check, Filter, Search, X } from 'lucide-react';
+import { Check, Filter, RotateCcw, Search, X } from 'lucide-react';
 import { isSupportedConnector } from '@/lib/autoQuote';
+import {
+  DEFAULT_CONNECTOR_PICKER_FILTERS,
+  filterPickerConnectors,
+  getConnectorPickerOptions,
+  hasActivePickerFilters,
+  type ConnectorPickerFilters,
+} from '@/components/autoQuote/connectorPickerFilters';
 import type { Connector } from '@/types/harness';
 
 interface ConnectorPickerModalProps {
@@ -20,27 +27,42 @@ export function ConnectorPickerModal({
   onSelect,
   onClose,
 }: ConnectorPickerModalProps) {
-  const [keyword, setKeyword] = useState('');
-  const [onlySupported, setOnlySupported] = useState(true);
+  const [filters, setFilters] = useState<ConnectorPickerFilters>(DEFAULT_CONNECTOR_PICKER_FILTERS);
 
-  const filteredConnectors = useMemo(() => {
-    let list = connectors;
-    if (onlySupported) {
-      list = list.filter(isSupportedConnector);
-    }
-    const q = keyword.trim().toLowerCase();
-    if (q) {
-      list = list.filter((c) => (
-        c.name.toLowerCase().includes(q)
-        || (c.model?.toLowerCase().includes(q) ?? false)
-        || (c.series?.toLowerCase().includes(q) ?? false)
-        || (c.supplierNo?.toLowerCase().includes(q) ?? false)
-      ));
-    }
-    return list;
-  }, [connectors, keyword, onlySupported]);
+  const options = useMemo(
+    () => getConnectorPickerOptions(connectors, {
+      onlySupported: filters.onlySupported,
+      family: filters.family,
+    }),
+    [connectors, filters.onlySupported, filters.family],
+  );
+
+  const filteredConnectors = useMemo(
+    () => filterPickerConnectors(connectors, filters),
+    [connectors, filters],
+  );
+
+  const handleScopeChange = (patch: Partial<Pick<ConnectorPickerFilters, 'onlySupported' | 'family'>>) => {
+    setFilters((prev) => {
+      const nextScope = {
+        onlySupported: patch.onlySupported ?? prev.onlySupported,
+        family: patch.family ?? prev.family,
+      };
+      const nextOptions = getConnectorPickerOptions(connectors, nextScope);
+      return {
+        ...prev,
+        ...patch,
+        series: prev.series !== 'all' && !nextOptions.seriesList.includes(prev.series) ? 'all' : prev.series,
+        pinCount: prev.pinCount !== 'all' && !nextOptions.pinCounts.includes(Number(prev.pinCount)) ? 'all' : prev.pinCount,
+        supplierNo: prev.supplierNo !== 'all' && !nextOptions.supplierNos.includes(prev.supplierNo) ? 'all' : prev.supplierNo,
+        type: prev.type === 'receptacle' && !nextOptions.hasReceptacle ? 'all' : prev.type,
+      };
+    });
+  };
 
   if (!isOpen) return null;
+
+  const isFiltered = hasActivePickerFilters(filters);
 
   return (
     <div
@@ -50,7 +72,7 @@ export function ConnectorPickerModal({
       }}
     >
       <div
-        className="relative flex max-h-[85vh] w-full max-w-2xl flex-col rounded-xl bg-white shadow-2xl border border-slate-200 overflow-hidden"
+        className="relative flex max-h-[85vh] w-full max-w-3xl flex-col rounded-xl bg-white shadow-2xl border border-slate-200 overflow-hidden"
         role="dialog"
         aria-modal="true"
         aria-label={title}
@@ -71,36 +93,134 @@ export function ConnectorPickerModal({
           </button>
         </div>
 
-        {/* 搜索与过滤栏 */}
-        <div className="border-b border-slate-100 p-3 bg-white space-y-2">
-          <div className="relative">
-            <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
-            <input
-              type="text"
-              value={keyword}
-              onChange={(e) => setKeyword(e.target.value)}
-              placeholder="搜索连接器名称、型号、系列或供应商..."
-              className="w-full rounded-lg border border-slate-300 pl-9 pr-3 py-2 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500 outline-none"
-            />
+        {/* 搜索与多维筛选栏 */}
+        <div className="border-b border-slate-100 p-3 bg-white space-y-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative flex-1 min-w-[220px]">
+              <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
+              <input
+                type="search"
+                value={filters.keyword}
+                onChange={(e) => setFilters((prev) => ({ ...prev, keyword: e.target.value }))}
+                placeholder="搜索连接器名称、料号、产品编号、编码或供应商..."
+                className="w-full rounded-lg border border-slate-300 pl-9 pr-3 py-1.5 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500 outline-none"
+              />
+            </div>
+
+            <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs">
+              {([
+                { value: 'all', label: '全部' },
+                { value: 'M12', label: 'M12' },
+                { value: 'M8', label: 'M8' },
+              ] as const).map((item) => (
+                <button
+                  key={item.value}
+                  type="button"
+                  onClick={() => handleScopeChange({ family: item.value })}
+                  className={`cursor-pointer rounded-md px-2.5 py-1 font-medium transition ${
+                    filters.family === item.value
+                      ? 'bg-white text-blue-600 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
           </div>
-          <div className="flex items-center justify-between text-xs text-slate-600 px-1">
+
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+            <select
+              aria-label="按编码系列筛选"
+              value={filters.series}
+              onChange={(e) => setFilters((prev) => ({ ...prev, series: e.target.value }))}
+              className="h-8 rounded-md border border-slate-200 bg-white px-2 text-xs text-slate-700 outline-none transition hover:border-slate-300 focus:border-blue-400"
+            >
+              <option value="all">全部编码系列</option>
+              {options.seriesList.map((s) => (
+                <option key={s} value={s}>{s}</option>
+              ))}
+            </select>
+
+            <select
+              aria-label="按公母头筛选"
+              value={filters.type}
+              onChange={(e) => setFilters((prev) => ({ ...prev, type: e.target.value as ConnectorPickerFilters['type'] }))}
+              className="h-8 rounded-md border border-slate-200 bg-white px-2 text-xs text-slate-700 outline-none transition hover:border-slate-300 focus:border-blue-400"
+            >
+              <option value="all">全部公母头</option>
+              <option value="male">公头</option>
+              <option value="female">母头</option>
+              {options.hasReceptacle && <option value="receptacle">插座</option>}
+            </select>
+
+            <select
+              aria-label="按芯数筛选"
+              value={filters.pinCount}
+              onChange={(e) => setFilters((prev) => ({ ...prev, pinCount: e.target.value }))}
+              className="h-8 rounded-md border border-slate-200 bg-white px-2 text-xs text-slate-700 outline-none transition hover:border-slate-300 focus:border-blue-400"
+            >
+              <option value="all">全部芯数</option>
+              {options.pinCounts.map((pin) => (
+                <option key={pin} value={pin}>{pin} Pin</option>
+              ))}
+            </select>
+
+            <select
+              aria-label="按屏蔽属性筛选"
+              value={filters.shielded}
+              onChange={(e) => setFilters((prev) => ({ ...prev, shielded: e.target.value as ConnectorPickerFilters['shielded'] }))}
+              className="h-8 rounded-md border border-slate-200 bg-white px-2 text-xs text-slate-700 outline-none transition hover:border-slate-300 focus:border-blue-400"
+            >
+              <option value="all">全部屏蔽</option>
+              <option value="shielded">屏蔽</option>
+              <option value="unshielded">非屏蔽</option>
+            </select>
+
+            <select
+              aria-label="按供应商筛选"
+              value={filters.supplierNo}
+              onChange={(e) => setFilters((prev) => ({ ...prev, supplierNo: e.target.value }))}
+              className="h-8 rounded-md border border-slate-200 bg-white px-2 text-xs text-slate-700 outline-none transition hover:border-slate-300 focus:border-blue-400 col-span-2 sm:col-span-1"
+            >
+              <option value="all">全部供应商</option>
+              {options.supplierNos.map((sup) => (
+                <option key={sup} value={sup}>{sup}</option>
+              ))}
+            </select>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 px-0.5">
             <label className="flex items-center gap-1.5 cursor-pointer">
               <input
                 type="checkbox"
-                checked={onlySupported}
-                onChange={(e) => setOnlySupported(e.target.checked)}
+                checked={filters.onlySupported}
+                onChange={(e) => handleScopeChange({ onlySupported: e.target.checked })}
                 className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
               />
               <span className="font-medium">仅显示公式支持的 M8 / M12 系列</span>
             </label>
-            <span className="text-slate-400">
-              共 {filteredConnectors.length} 个候选物料
-            </span>
+
+            <div className="flex items-center gap-3">
+              {isFiltered && (
+                <button
+                  type="button"
+                  onClick={() => setFilters(DEFAULT_CONNECTOR_PICKER_FILTERS)}
+                  className="inline-flex cursor-pointer items-center gap-1 text-blue-600 hover:text-blue-700 hover:underline font-medium"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span>重置筛选</span>
+                </button>
+              )}
+              <span className="text-slate-400">
+                匹配 {filteredConnectors.length} / 共 {options.scopedCount} 个候选物料
+              </span>
+            </div>
           </div>
         </div>
 
         {/* 物料列表 */}
-        <div className="flex-1 overflow-y-auto p-3 space-y-2 max-h-[50vh]">
+        <div className="flex-1 overflow-y-auto p-3 space-y-2 max-h-[52vh]">
           {filteredConnectors.length === 0 ? (
             <div className="py-12 text-center text-sm text-slate-400">
               <Filter className="mx-auto h-8 w-8 text-slate-300 mb-2" />
@@ -131,7 +251,7 @@ export function ConnectorPickerModal({
                         className="h-12 w-12 shrink-0 rounded-md border border-slate-200 bg-white object-contain p-1"
                       />
                     ) : (
-                      <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-md bg-slate-100 text-xs font-semibold text-slate-500">
+                      <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-md bg-slate-100 px-1 text-center text-[11px] font-semibold text-slate-500">
                         {connector.series || 'CONN'}
                       </div>
                     )}
@@ -141,20 +261,27 @@ export function ConnectorPickerModal({
                           {connector.name}
                         </span>
                         {supported ? (
-                          <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
+                          <span className="shrink-0 rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
                             支持在线报价
                           </span>
                         ) : (
-                          <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700">
+                          <span className="shrink-0 rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700">
                             非 M8/M12 需核价
                           </span>
                         )}
                       </div>
                       <div className="mt-0.5 text-xs text-slate-500 flex flex-wrap gap-x-2">
-                        <span>型号: {connector.model || connector.id}</span>
+                        <span className="font-mono text-slate-700">{connector.model || connector.id}</span>
+                        {connector.series && (
+                          <>
+                            <span>·</span>
+                            <span>{connector.series}</span>
+                          </>
+                        )}
                         <span>·</span>
                         <span>{connector.pinCount} Pin</span>
-                        <span>· {connector.shielded === undefined ? '屏蔽属性未维护' : connector.shielded ? '屏蔽' : '非屏蔽'}</span>
+                        <span>·</span>
+                        <span>{connector.shielded === undefined ? '屏蔽属性未维护' : connector.shielded ? '屏蔽' : '非屏蔽'}</span>
                         <span>·</span>
                         <span>{connector.type === 'male' ? '公头' : connector.type === 'female' ? '母头' : '插座'}</span>
                         {connector.supplierNo && (

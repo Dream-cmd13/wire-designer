@@ -1,3 +1,9 @@
+## M8/M12 连接器批量导入（2026-12-02）
+
+现有库执行 [`supabase/updates/20261202_import_m8_m12_connectors.sql`](../updates/20261202_import_m8_m12_connectors.sql) 后接 [`supabase/updates/20261202_dedupe_connector_prices.sql`](../updates/20261202_dedupe_connector_prices.sql)；全新库在执行基础表与种子后也可按需执行该迁移。迁移会幂等补齐供应商 `嘉艺 (A580)`，按 `wanlian_shop` 上架完整连接器（`M12XXX-07/08`、`M08XXX-07/08`，排除缺价与 `-ZT` 等半成品/散件料号）增量写入 `public.catalog_items`（共 330 条，净新增 318 条）与 `public.material_prices`（采购价按 `最低售价 × 0.8` 写入），通过 `on conflict do nothing` 及去重清理完整保留既有 12 款连接器的 UUID、名称、图片绑定与原价记录（`specification` 语义一致的重复导入行将被清理，避免报价时出现多条同料号价格冲突）。
+
+执行前备份 `public.suppliers`、`public.catalog_items`（`kind = 'connector'`）与 `public.material_prices`（`kind = 'connector'`）至 `backups/connectors-backup-20261202.json` 并记录计数（24 家供应商、12 条连接器、12 条连接器价格）；执行后核对原有 12 条完整保留、总连接器与价格数均达到 330 且每条均可与自动报价价格键一一匹配。回退时仅删除本次新增的 `code`（不在备份中的 318 条，价格会随 `catalog_items` 级联删除）及新增供应商 `A580`，保留原有 12 款及历史数据。
+
 ## 线材报价元数据列扩展（2026-12-02）
 
 现有库执行 [`supabase/updates/20261202_wire_quote_metadata.sql`](../updates/20261202_wire_quote_metadata.sql)；全新库直接使用已更新的 `10_schema/03_material_prices.sql`。迁移仅为 `public.material_prices` 新增 3 个可空列（`copper_price_range`、`quote_date`、`moq_note`），不修改或删除任何既有价格、审计或目录数据，可重复幂等执行。
