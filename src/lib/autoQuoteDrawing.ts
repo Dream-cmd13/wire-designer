@@ -45,10 +45,12 @@ export function generateAutoQuoteDrawingSvg(
     const s = wire.spec;
     if (s.kind === 'jacketed') {
       const parts: string[] = [];
+      if (s.cableStandard) parts.push(s.cableStandard);
       if (s.ulNumber) parts.push(s.ulNumber);
       if (s.jacketMaterial) parts.push(s.jacketMaterial);
       parts.push(`${s.coreCount}芯`);
       if (s.awg) parts.push(`${s.awg}AWG`);
+      else if (s.conductorAreaMm2) parts.push(`${s.conductorAreaMm2}mm²`);
       if (s.shielded) parts.push('屏蔽');
       if (s.outerDiameterMm) parts.push(`OD ${s.outerDiameterMm}mm`);
       wireSpecText = parts.join(' ');

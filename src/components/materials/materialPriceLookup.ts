@@ -79,7 +79,7 @@ export function getWirePriceFromIndex(
           s.coreCount,
           s.shielded,
           s.jacketMaterial,
-          s.jacketColor,
+          s.jacketColor ?? '',
           s.odMm,
           s.ulNumber || '',
           s.coreColors,

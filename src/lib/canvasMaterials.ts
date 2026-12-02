@@ -4,6 +4,7 @@ import type {
   CanvasWireSpec,
   CorrugatedMaterial,
   JacketCoreCount,
+  JacketMaterial,
   JacketUlNumber,
   ProtectiveSleeve,
   WireEndProcessing,
@@ -17,11 +18,25 @@ import type {
 import { syncConnectorLabels } from '@/lib/connectorDesignation';
 
 export const JACKET_CORE_COUNTS: JacketCoreCount[] = [
-  1, 2, 3, 4, 5, 6, 8, 12, 17, 20, 24, 30, 32, 40, 50,
+  1, 2, 3, 4, 5, 6, 8, 9, 10, 12, 17, 20, 24, 30, 32, 40, 50,
 ];
 
-/** Allowed UL numbers for jacketed wires (single-select, may be absent). */
-export const JACKET_UL_NUMBERS: JacketUlNumber[] = ['UL2464', 'UL20276'];
+export const JACKET_MATERIALS: JacketMaterial[] = ['PVC', 'PUR', 'TPU'];
+
+/** Common UL numbers for jacketed wires (single-select presets; custom valid UL numbers are also allowed). */
+export const JACKET_UL_NUMBERS: JacketUlNumber[] = ['UL2464', 'UL20276', 'UL20549', 'UL2517'];
+
+export const JACKET_UL_PATTERN = /^UL\d{3,6}$/;
+
+export function isValidJacketUlNumber(value: string): boolean {
+  return JACKET_UL_PATTERN.test(value);
+}
+
+export function formatWireUlNumber(ulNumber: string | undefined): string {
+  const trimmed = ulNumber?.trim();
+  if (!trimmed) return '';
+  return /^ul/i.test(trimmed) ? trimmed.toUpperCase() : `UL${trimmed}`;
+}
 
 export const CORE_COLOR_OPTIONS = [
   '红色',

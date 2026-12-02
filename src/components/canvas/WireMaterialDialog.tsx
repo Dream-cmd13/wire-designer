@@ -9,6 +9,7 @@ import {
   createDefaultWireSpec,
   getCoreColors,
   JACKET_CORE_COUNTS,
+  JACKET_MATERIALS,
   JACKET_UL_NUMBERS,
   lengthMmToCanvasWidth,
   resolveColor,
@@ -16,7 +17,9 @@ import {
 import type {
   CanvasWireMaterial,
   CanvasWireSpec,
+  JacketColor,
   JacketCoreCount,
+  JacketMaterial,
   JacketUlNumber,
   WireEndProcessing,
   WireEndTreatment,
@@ -64,7 +67,7 @@ function validateEnd(end: WireEndProcessing, label: string): string | null {
 function validateSpec(spec: CanvasWireSpec): string | null {
   if (!isValidWireGauge(spec)) return '线号或截面积必须大于 0，且只能填写一种';
   if (!Number.isFinite(spec.lengthMm) || spec.lengthMm <= 0) return '长度必须大于 0';
-  if (spec.kind === 'jacketed' && spec.coreColors.length !== spec.coreCount) {
+  if (spec.kind === 'jacketed' && spec.coreColors.length > 0 && spec.coreColors.length !== spec.coreCount) {
     return '芯线颜色数量必须和芯数一致';
   }
 
@@ -425,19 +428,27 @@ export function WireMaterialDialog({ material, onCancel, onConfirm }: WireMateri
               <Field label="外被材质">
                 <select
                   value={spec.jacketMaterial}
-                  onChange={(event) => updateSpec({ ...spec, jacketMaterial: event.target.value as 'PVC' | 'PUR' })}
+                  onChange={(event) => updateSpec({ ...spec, jacketMaterial: event.target.value as JacketMaterial })}
                   className={fieldClass}
                 >
-                  <option value="PVC">PVC</option>
-                  <option value="PUR">PUR</option>
+                  {JACKET_MATERIALS.map((mat) => (
+                    <option key={mat} value={mat}>{mat}</option>
+                  ))}
                 </select>
               </Field>
               <Field label="外被颜色">
                 <select
-                  value={spec.jacketColor}
-                  onChange={(event) => updateSpec({ ...spec, jacketColor: event.target.value as 'black' | 'green' })}
+                  value={spec.jacketColor ?? ''}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    updateSpec({
+                      ...spec,
+                      jacketColor: value ? (value as JacketColor) : undefined,
+                    });
+                  }}
                   className={fieldClass}
                 >
+                  <option value="">未指定</option>
                   <option value="black">黑色</option>
                   <option value="green">绿色</option>
                 </select>
@@ -483,7 +494,10 @@ export function WireMaterialDialog({ material, onCancel, onConfirm }: WireMateri
                   }}
                   className={fieldClass}
                 >
-                  {JACKET_CORE_COUNTS.map((count) => (
+                  {(JACKET_CORE_COUNTS.includes(spec.coreCount)
+                    ? JACKET_CORE_COUNTS
+                    : [...JACKET_CORE_COUNTS, spec.coreCount].sort((a, b) => a - b)
+                  ).map((count) => (
                     <option key={count} value={count}>{count} 芯</option>
                   ))}
                 </select>
@@ -518,7 +532,10 @@ export function WireMaterialDialog({ material, onCancel, onConfirm }: WireMateri
                   className={fieldClass}
                 >
                   <option value="">无</option>
-                  {JACKET_UL_NUMBERS.map((ul) => (
+                  {(spec.ulNumber && !JACKET_UL_NUMBERS.includes(spec.ulNumber)
+                    ? [...JACKET_UL_NUMBERS, spec.ulNumber]
+                    : JACKET_UL_NUMBERS
+                  ).map((ul) => (
                     <option key={ul} value={ul}>{ul}</option>
                   ))}
                 </select>
@@ -530,16 +547,22 @@ export function WireMaterialDialog({ material, onCancel, onConfirm }: WireMateri
               </Field>
               <div className="col-span-2">
                 <span className="mb-1.5 block text-xs font-medium text-slate-600">芯线颜色（自动分配）</span>
-                <div className="grid grid-cols-2 gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3 md:grid-cols-3">
-                  {spec.coreColors.map((color, index) => (
-                    <div key={`${index + 1}`} className="block">
-                      <span className="mb-1 block text-[11px] font-medium text-slate-500">芯线 {index + 1}</span>
-                      <div className="flex h-[38px] items-center rounded-lg border border-slate-300 bg-slate-50 px-3 text-sm text-slate-500">
-                        {resolveColor(color).name}
+                {spec.coreColors.length === 0 ? (
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs text-slate-500">
+                    未指定芯线颜色（留空）
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3 md:grid-cols-3">
+                    {spec.coreColors.map((color, index) => (
+                      <div key={`${index + 1}`} className="block">
+                        <span className="mb-1 block text-[11px] font-medium text-slate-500">芯线 {index + 1}</span>
+                        <div className="flex h-[38px] items-center rounded-lg border border-slate-300 bg-slate-50 px-3 text-sm text-slate-500">
+                          {resolveColor(color).name}
+                        </div>
                       </div>
-                    </div>
-                  ))}
-                </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           )}

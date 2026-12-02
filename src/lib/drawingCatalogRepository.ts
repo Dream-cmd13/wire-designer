@@ -96,6 +96,7 @@ function wireSpecification(item: Extract<CatalogItemRow, { kind: 'wire' }>): str
   }
   return [
     item.model,
+    spec.cableStandard ?? '',
     spec.conductorAreaMm2 === undefined ? `${spec.awg}AWG` : `${spec.conductorAreaMm2}mm²`,
     `${spec.coreCount}C`,
     spec.shielded ? 'shielded' : 'unshielded',
@@ -168,6 +169,11 @@ function mapCatalogItem(item: CatalogItemRow): CatalogResourceWithStoragePath | 
         conductorResistanceOhmPerKmAt20C: item.spec.conductorResistanceOhmPerKmAt20C,
         insulationResistanceMOhmKm: item.spec.insulationResistanceMOhmKm,
         coreColorDescription: item.spec.coreColorDescription,
+        cableStandard: item.spec.cableStandard,
+        dragChainCycles: item.spec.dragChainCycles,
+        certificationNote: item.spec.certificationNote,
+        referencePartNos: item.spec.referencePartNos ? [...item.spec.referencePartNos] : undefined,
+        compositeSpec: item.spec.compositeSpec,
       },
     };
   }

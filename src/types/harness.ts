@@ -87,18 +87,18 @@ export interface ElectronicWireSpec {
   endTreatment: WireEndTreatment;
 }
 
-export type JacketMaterial = 'PVC' | 'PUR';
+export type JacketMaterial = 'PVC' | 'PUR' | 'TPU';
 export type JacketColor = 'black' | 'green';
 /** Jacketed cable core count. Runtime validation constrains this to 1-100. */
 export type JacketCoreCount = number;
 
-/** Allowed UL numbers for jacketed wires (single-select, may be absent). */
-export type JacketUlNumber = 'UL2464' | 'UL20276';
+/** Allowed UL numbers for jacketed wires (`UL\d{3,6}`, e.g. UL2464, UL20276, UL20549, UL2517; may be absent). */
+export type JacketUlNumber = string;
 
 export interface JacketedWireSpec {
   kind: 'jacketed';
   jacketMaterial: JacketMaterial;
-  jacketColor: JacketColor;
+  jacketColor?: JacketColor;
   awg?: number;
   conductorAreaMm2?: number;
   coreCount: JacketCoreCount;

@@ -344,6 +344,11 @@ export type DrawingCatalogResource = {
     conductorResistanceOhmPerKmAt20C?: number;
     insulationResistanceMOhmKm?: number;
     coreColorDescription?: string;
+    cableStandard?: string;
+    dragChainCycles?: string;
+    certificationNote?: string;
+    referencePartNos?: string[];
+    compositeSpec?: string;
   };
   specification?: string;
   unit?: string;

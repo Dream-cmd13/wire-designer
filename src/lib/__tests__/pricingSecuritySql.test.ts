@@ -405,4 +405,30 @@ describe('real PostgreSQL pricing permissions', () => {
       values ('${wireWithout1000Id}','wire','缺1米价线材','[]',1000,'元/米',2,'bad')`)).rejects.toThrow();
   });
 
+  it('adds nullable quote metadata columns idempotently without modifying existing prices', async () => {
+    await db.exec('reset role');
+    const migration = readFileSync('supabase/updates/20261202_wire_quote_metadata.sql', 'utf8');
+    expect(/^(?:[\t \n]|--[^\n]*\n)*begin[\t ]*;([\s\S]+)\bcommit[\t ]*;\s*$/i.test(migration.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n'))).toBe(true);
+
+    const before = await db.query('select id, tax_included_price, source_name from public.material_prices order by id');
+    await db.exec(migration);
+    await db.exec(migration);
+    expect(await db.query('select id, tax_included_price, source_name from public.material_prices order by id')).toEqual(before);
+
+    const tpuWireId = '00000000-0000-4000-8000-000000000199';
+    await db.exec(`
+      insert into public.catalog_items(id,kind,code,name,model,spec) values
+        ('${tpuWireId}','wire','test-tpu-meta','CAT.5E TPU 测试线','TEST-TPU','{"kind":"jacketed","conductorAreaMm2":0.14,"coreCount":8,"shielded":true,"jacketMaterial":"TPU","outerDiameterMm":6.5,"coreColors":[],"cableStandard":"CAT.5E","dragChainCycles":"拖链1000万次","certificationNote":"注意：我们没有CCC认证","referencePartNos":["GT80.26.08.BKV.004"]}');
+      insert into public.material_prices(resource_id,kind,name,specification,length_mm,unit,tax_included_price,source_name,copper_price_range,quote_date,moq_note)
+        values ('${tpuWireId}','wire','CAT.5E TPU 测试线','["jacketed",null,8,true,"TPU","",6.5,"",[],0.14]',0,'元/米',5.16,'supplier.xlsx','108001-110000','2025-11-06','MOQ3000米');
+    `);
+
+    const stored = await scalar(`select copper_price_range, quote_date::text, moq_note from public.material_prices where resource_id = '${tpuWireId}'`);
+    expect(stored).toEqual({
+      copper_price_range: '108001-110000',
+      quote_date: '2025-11-06',
+      moq_note: 'MOQ3000米',
+    });
+  });
+
 });

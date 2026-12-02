@@ -51,6 +51,7 @@ test-results/
 playwright-report/
 excel/
 catalog-source/
+参考资料/
 
 # Generated OCCT runtime assets
 public/model-engine/

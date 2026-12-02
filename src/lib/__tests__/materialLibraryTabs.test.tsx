@@ -255,7 +255,7 @@ describe('MaterialLibraryPage 标签页切换状态保留', () => {
 
     // 2. 线材 Tab：设置搜索、线种筛选并翻到第 2 页
     fireEvent.click(screen.getByRole('button', { name: /^线材/ }));
-    const wireSearch = screen.getByPlaceholderText('搜索线缆名称、型号、UL标号、AWG') as HTMLInputElement;
+    const wireSearch = screen.getByPlaceholderText('搜索线缆名称、型号、料号、UL/CAT标准、AWG/mm²、铜价区间') as HTMLInputElement;
     fireEvent.change(wireSearch, { target: { value: '铜芯' } });
     fireEvent.change(getSelectByDefaultOption('全部线种类型'), { target: { value: 'electronic' } });
     fireEvent.click(screen.getByRole('button', { name: '下一页' }));
@@ -290,7 +290,7 @@ describe('MaterialLibraryPage 标签页切换状态保留', () => {
 
     // 6. 切回线材 Tab，验证搜索词、线种和页码完整保留
     fireEvent.click(screen.getByRole('button', { name: /^线材/ }));
-    expect((screen.getByPlaceholderText('搜索线缆名称、型号、UL标号、AWG') as HTMLInputElement).value).toBe('铜芯');
+    expect((screen.getByPlaceholderText('搜索线缆名称、型号、料号、UL/CAT标准、AWG/mm²、铜价区间') as HTMLInputElement).value).toBe('铜芯');
     expect(getSelectByDefaultOption('全部线种类型').value).toBe('electronic');
     expect(screen.getByText('2 / 2')).toBeTruthy();
     expect(screen.getByText('铜芯电子线-21')).toBeTruthy();

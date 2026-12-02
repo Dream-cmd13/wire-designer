@@ -1,5 +1,8 @@
 import { parseCatalogWireSpec } from '@/lib/wireCatalog';
 import type {
+  JacketColor,
+  JacketMaterial,
+  JacketUlNumber,
   OvermoldForm,
   OvermoldHardness,
   OvermoldInnerMaterial,
@@ -49,9 +52,9 @@ export interface CatalogItemSpecByKind {
         kind: 'jacketed';
         awg?: number;
         conductorAreaMm2?: number;
-        ulNumber?: 'UL2464' | 'UL20276';
-        jacketMaterial: 'PVC' | 'PUR';
-        jacketColor: 'black' | 'green';
+        ulNumber?: JacketUlNumber;
+        jacketMaterial: JacketMaterial;
+        jacketColor?: JacketColor;
         coreCount: number;
         shielded: boolean;
         coreColors: string[];
@@ -251,10 +254,10 @@ function parseSpec(kind: CatalogItemKind, value: unknown): CatalogItemSpecByKind
         ul_number: spec.ulNumber ?? null,
         conductor_color: spec.kind === 'electronic' ? spec.conductorColor : null,
         jacket_material: spec.kind === 'jacketed' ? spec.jacketMaterial : null,
-        jacket_color: spec.kind === 'jacketed' ? spec.jacketColor : null,
+        jacket_color: spec.kind === 'jacketed' ? (spec.jacketColor ?? null) : null,
         core_count: spec.kind === 'jacketed' ? spec.coreCount : null,
         is_shielded: spec.kind === 'jacketed' ? spec.shielded : false,
-        core_colors: spec.kind === 'jacketed' ? spec.coreColors : [],
+        core_colors: spec.kind === 'jacketed' ? (spec.coreColors ?? []) : [],
         rated_voltage_v: spec.ratedVoltageV,
         temperature_range_c: spec.temperatureRangeC,
         flame_test: spec.flameTest,
@@ -277,6 +280,11 @@ function parseSpec(kind: CatalogItemKind, value: unknown): CatalogItemSpecByKind
         insulation_resistance_mohm_km: spec.insulationResistanceMOhmKm,
         core_color_description: spec.coreColorDescription,
         ingress_protection: spec.ingressProtection,
+        cable_standard: spec.cableStandard,
+        drag_chain_cycles: spec.dragChainCycles,
+        certification_note: spec.certificationNote,
+        reference_part_nos: spec.referencePartNos,
+        composite_spec: spec.compositeSpec,
       });
       return parsed.kind === 'electronic'
         ? {
@@ -292,7 +300,7 @@ function parseSpec(kind: CatalogItemKind, value: unknown): CatalogItemSpecByKind
             ...(parsed.ulNumber ? { ulNumber: parsed.ulNumber } : {}),
             ...(parsed.conductorAreaMm2 === undefined ? {} : { conductorAreaMm2: parsed.conductorAreaMm2 }),
             jacketMaterial: parsed.jacketMaterial,
-            jacketColor: parsed.jacketColor,
+            ...(parsed.jacketColor === undefined ? {} : { jacketColor: parsed.jacketColor }),
             coreCount: parsed.coreCount,
             shielded: parsed.shielded,
             coreColors: [...parsed.coreColors],
@@ -399,6 +407,11 @@ function engineeringFields(spec: CatalogWireEngineeringSpec): CatalogWireEnginee
     ...(spec.insulationResistanceMOhmKm === undefined ? {} : { insulationResistanceMOhmKm: spec.insulationResistanceMOhmKm }),
     ...(spec.coreColorDescription === undefined ? {} : { coreColorDescription: spec.coreColorDescription }),
     ...(spec.ingressProtection === undefined ? {} : { ingressProtection: spec.ingressProtection }),
+    ...(spec.cableStandard === undefined ? {} : { cableStandard: spec.cableStandard }),
+    ...(spec.dragChainCycles === undefined ? {} : { dragChainCycles: spec.dragChainCycles }),
+    ...(spec.certificationNote === undefined ? {} : { certificationNote: spec.certificationNote }),
+    ...(spec.referencePartNos === undefined ? {} : { referencePartNos: [...spec.referencePartNos] }),
+    ...(spec.compositeSpec === undefined ? {} : { compositeSpec: spec.compositeSpec }),
   };
 }
 

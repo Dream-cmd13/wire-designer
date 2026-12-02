@@ -19,6 +19,7 @@ import type {
   TemperatureRangeC,
 } from '@/types/harness';
 import { DEFAULT_TECHNICAL_REQUIREMENTS } from '@/lib/drawingFrameDefaults';
+import { isValidJacketUlNumber } from '@/lib/canvasMaterials';
 import { isQuotePointCount } from '@/lib/quoteProcessing';
 
 export type HarnessConfigParseResult =
@@ -422,8 +423,8 @@ function readWireSpec(value: unknown, path: string, issues: string[]): CanvasWir
   const coreCount = value.coreCount as number;
   if (
     value.kind !== 'jacketed'
-    || (value.jacketMaterial !== 'PVC' && value.jacketMaterial !== 'PUR' && value.jacketMaterial !== 'PVR')
-    || (value.jacketColor !== 'black' && value.jacketColor !== 'green')
+    || (value.jacketMaterial !== 'PVC' && value.jacketMaterial !== 'PUR' && value.jacketMaterial !== 'TPU' && value.jacketMaterial !== 'PVR')
+    || (value.jacketColor !== undefined && value.jacketColor !== 'black' && value.jacketColor !== 'green')
     || !Number.isInteger(coreCount)
     || coreCount < 1
     || coreCount > 100
@@ -431,8 +432,8 @@ function readWireSpec(value: unknown, path: string, issues: string[]): CanvasWir
     || !isPositiveNumber(value.odMm)
     || (value.outerDiameterToleranceMm !== undefined && !isPositiveNumber(value.outerDiameterToleranceMm))
     || !coreColors
-    || coreColors.length !== coreCount
-    || (value.ulNumber !== undefined && value.ulNumber !== 'UL2464' && value.ulNumber !== 'UL20276')
+    || (coreColors.length !== 0 && coreColors.length !== coreCount)
+    || (value.ulNumber !== undefined && (typeof value.ulNumber !== 'string' || !isValidJacketUlNumber(value.ulNumber)))
   ) {
     issues.push(`${path} is not a valid jacketed wire spec`);
     return null;
@@ -441,7 +442,7 @@ function readWireSpec(value: unknown, path: string, issues: string[]): CanvasWir
   return {
     kind: 'jacketed',
     jacketMaterial: value.jacketMaterial === 'PVR' ? 'PUR' : value.jacketMaterial,
-    jacketColor: value.jacketColor,
+    ...(value.jacketColor === undefined ? {} : { jacketColor: value.jacketColor }),
     ...(value.awg === undefined ? {} : { awg: value.awg as number }),
     ...(value.conductorAreaMm2 === undefined ? {} : { conductorAreaMm2: value.conductorAreaMm2 as number }),
     coreCount,

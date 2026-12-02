@@ -128,6 +128,49 @@ describe('parseCatalogItemRow', () => {
     });
   });
 
+  it('accepts TPU wires with blank jacketColor/coreColors and extended quote specs', () => {
+    const parsed = parseCatalogItemRow({
+      id: 'wire-tpu',
+      kind: 'wire',
+      code: 'wq-cat6a-tpu',
+      name: 'CAT.6A TPU 拖链网线',
+      model: 'GT65.014.08.GNU.003',
+      resource_group: '护套线',
+      description: 'CAT.6A ...',
+      image_path: null,
+      image_variants: {},
+      sort_order: 2,
+      spec: {
+        kind: 'jacketed',
+        conductorAreaMm2: 0.14,
+        coreCount: 10,
+        shielded: true,
+        jacketMaterial: 'TPU',
+        coreColors: [],
+        ulNumber: 'UL2517',
+        outerDiameterMm: 6.8,
+        cableStandard: 'CAT.6A',
+        dragChainCycles: '拖链1000万次',
+        certificationNote: '注意：我们没有CCC认证',
+        referencePartNos: ['GT65.014.08.GNU.003'],
+        compositeSpec: '3C*0.14mm² + 2C*0.5mm²',
+      },
+    });
+
+    expect(parsed.spec).toMatchObject({
+      kind: 'jacketed',
+      jacketMaterial: 'TPU',
+      coreCount: 10,
+      coreColors: [],
+      ulNumber: 'UL2517',
+      cableStandard: 'CAT.6A',
+      dragChainCycles: '拖链1000万次',
+      certificationNote: '注意：我们没有CCC认证',
+      referencePartNos: ['GT65.014.08.GNU.003'],
+      compositeSpec: '3C*0.14mm² + 2C*0.5mm²',
+    });
+  });
+
   it('accepts an overmold with outerForm and optional innerMold spec', () => {
     const parsed = parseCatalogItemRow({
       id: 'om-1',

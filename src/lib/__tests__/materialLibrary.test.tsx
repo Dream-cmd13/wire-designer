@@ -236,12 +236,81 @@ describe('MaterialLibraryPage', () => {
     expect(html).toContain('¥ 2.60');
     expect(html).toContain('元/米');
     expect(html).toContain('>含税单价</th>');
+    expect(html).toContain('>铜价区间 / 报价 / MOQ</th>');
     expect(html).toContain('>价格更新时间</th>');
     expect(html).toContain('>价格更新人</th>');
 
     // 统一分页组件
     expect(html).toContain('显示 1 - 1 条');
     expect(html).toContain('20 条/页');
+  });
+
+  it('renders extended wire metadata (TPU, CAT.6A, drag chain, no-CCC warning, copper range, quote date, MOQ) without ULUL prefix', () => {
+    const tpuSnapshot: CatalogSnapshot = {
+      ...mockSnapshot,
+      wires: [
+        {
+          id: 'wq-tpu-1',
+          resourceItemId: 'res-wire-tpu-1',
+          name: 'CAT.6A TPU 拖链线',
+          model: 'GT65.014.08.GNU.003',
+          spec: {
+            kind: 'jacketed',
+            jacketMaterial: 'TPU',
+            conductorAreaMm2: 0.14,
+            coreCount: 8,
+            shielded: true,
+            coreColors: [],
+            ulNumber: 'UL2517',
+            outerDiameterMm: 6.8,
+            cableStandard: 'CAT.6A',
+            dragChainCycles: '拖链1000万次',
+            certificationNote: '注意：我们没有CCC认证',
+            referencePartNos: ['GT65.014.08.GNU.003'],
+            compositeSpec: '3C*0.14mm² + 2C*0.5mm²',
+            shieldCoverageDescription: '85%',
+          },
+        },
+      ],
+    };
+    const tpuPrices: PriceBook = {
+      ...mockPriceBook,
+      prices: [
+        {
+          kind: 'wire',
+          resourceId: 'res-wire-tpu-1',
+          name: 'CAT.6A TPU 拖链线',
+          specification: JSON.stringify(['jacketed', null, 8, true, 'TPU', '', 6.8, 'UL2517', [], 0.14]),
+          lengthMm: 0,
+          unit: '元/米',
+          taxIncludedPrice: '5.71',
+          copperPriceRange: '96001-98000',
+          quoteDate: '2025-11-25',
+          moqNote: 'MOQ3000米',
+        },
+      ],
+    };
+    setCatalogSnapshot(tpuSnapshot);
+    useCatalogStore.setState({ status: 'ready', snapshot: tpuSnapshot });
+    useCatalogStore.getInitialState = () => useCatalogStore.getState();
+    usePriceStore.setState({ book: tpuPrices, loading: false, error: null });
+    usePriceStore.getInitialState = () => usePriceStore.getState();
+
+    const html = renderToStaticMarkup(<MaterialLibraryPage initialTab="wires" />);
+    expect(html).toContain('CAT.6A TPU 拖链线');
+    expect(html).toContain('UL2517');
+    expect(html).not.toContain('ULUL2517');
+    expect(html).toContain('CAT.6A');
+    expect(html).toContain('0.14 mm²');
+    expect(html).toContain('3C*0.14mm² + 2C*0.5mm²');
+    expect(html).toContain('TPU');
+    expect(html).toContain('拖链1000万次');
+    expect(html).toContain('注意：我们没有CCC认证');
+    expect(html).toContain('料号: GT65.014.08.GNU.003');
+    expect(html).toContain('铜价 96001-98000');
+    expect(html).toContain('2025-11-25');
+    expect(html).toContain('MOQ3000米');
+    expect(html).toContain('¥ 5.71');
   });
 
   it('renders molds tab without sleeve rows', () => {

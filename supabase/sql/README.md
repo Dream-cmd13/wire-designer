@@ -1,3 +1,9 @@
+## 线材报价元数据列扩展（2026-12-02）
+
+现有库执行 [`supabase/updates/20261202_wire_quote_metadata.sql`](../updates/20261202_wire_quote_metadata.sql)；全新库直接使用已更新的 `10_schema/03_material_prices.sql`。迁移仅为 `public.material_prices` 新增 3 个可空列（`copper_price_range`、`quote_date`、`moq_note`），不修改或删除任何既有价格、审计或目录数据，可重复幂等执行。
+
+执行前备份：`select count(*), kind, unit from public.material_prices group by kind, unit order by kind, unit;` 与 `create table if not exists public.material_prices_backup_20261202_meta as table public.material_prices;`；执行后核对原记录与单价不变；回退时在确认无新依赖后删除新增三列并保留原有数据。
+
 ## 线材改为按米单价（2026-12-02）
 
 现有库执行 [`supabase/updates/20261202_wire_price_per_meter.sql`](../updates/20261202_wire_price_per_meter.sql)，并同步构建部署 `quote` Edge Function（`npm run quote:build`）与前端；全新库直接使用已更新的 `10_schema/03_material_prices.sql` 与 `40_seed/04_material_prices.sql`。迁移保留每款线材原有 1 米（`length_mm = 1000`）的含税单价并原地转为 `length_mm = 0, unit = '元/米'`，清理其余长度档位行，并收紧约束 `material_prices_kind_length_unit_check`；执行前需确保不存在缺少 1000mm 基准价的线材。

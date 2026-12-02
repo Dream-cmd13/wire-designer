@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import { Cable, Check, Search, X } from 'lucide-react';
+import { formatWireUlNumber } from '@/lib/canvasMaterials';
 import type { CatalogWire } from '@/types/catalog';
 
 interface WirePickerModalProps {
@@ -25,10 +26,17 @@ export function WirePickerModal({
     return wires.filter((w) => (
       w.name.toLowerCase().includes(q)
       || (w.model?.toLowerCase().includes(q) ?? false)
+      || (w.description?.toLowerCase().includes(q) ?? false)
+      || (w.spec.ulNumber ? formatWireUlNumber(w.spec.ulNumber).toLowerCase().includes(q) : false)
+      || (w.spec.cableStandard?.toLowerCase().includes(q) ?? false)
+      || (w.spec.dragChainCycles?.toLowerCase().includes(q) ?? false)
+      || (w.spec.compositeSpec?.toLowerCase().includes(q) ?? false)
+      || (w.spec.referencePartNos?.some((partNo) => partNo.toLowerCase().includes(q)) ?? false)
       || (w.spec.kind === 'jacketed' && (
         w.spec.jacketMaterial.toLowerCase().includes(q)
         || `${w.spec.coreCount}`.includes(q)
         || (w.spec.awg ? `${w.spec.awg}`.includes(q) : false)
+        || (w.spec.conductorAreaMm2 !== undefined ? `${w.spec.conductorAreaMm2}`.includes(q) : false)
       ))
     ));
   }, [keyword, wires]);
@@ -89,8 +97,21 @@ export function WirePickerModal({
             filteredWires.map((wire) => {
               const selected = wire.resourceItemId === selectedResourceId;
               const s = wire.spec;
+              const jacketColorLabel = s.kind === 'jacketed'
+                ? (s.jacketColor === 'black' ? '黑色' : s.jacketColor === 'green' ? '绿色' : '')
+                : '';
               const specSummary = s.kind === 'jacketed'
-                ? `${s.ulNumber ?? ''} ${s.jacketMaterial} ${s.coreCount}芯 ${s.awg ? `${s.awg}AWG` : `${s.conductorAreaMm2 ?? ''}mm²`} ${s.shielded ? '屏蔽' : '非屏蔽'} ${s.jacketColor === 'black' ? '黑色' : '绿色'} OD${s.outerDiameterMm ?? '-'}mm`
+                ? [
+                    s.cableStandard,
+                    formatWireUlNumber(s.ulNumber),
+                    s.jacketMaterial,
+                    `${s.coreCount}芯`,
+                    s.awg ? `${s.awg}AWG` : s.conductorAreaMm2 ? `${s.conductorAreaMm2}mm²` : '',
+                    s.compositeSpec,
+                    s.shielded ? '屏蔽' : '非屏蔽',
+                    jacketColorLabel,
+                    s.outerDiameterMm !== undefined ? `OD${s.outerDiameterMm}mm` : '',
+                  ].filter(Boolean).join(' ')
                 : `UL1007 电子线 ${s.awg}AWG ${s.color}`;
 
               return (
@@ -119,13 +140,23 @@ export function WirePickerModal({
                       </div>
                     )}
                     <div className="min-w-0">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <span className="text-sm font-semibold text-slate-800 truncate">
                           {wire.name}
                         </span>
                         {s.kind === 'jacketed' && s.shielded && (
                           <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700">
                             屏蔽
+                          </span>
+                        )}
+                        {s.dragChainCycles && (
+                          <span className="rounded bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-700">
+                            {s.dragChainCycles}
+                          </span>
+                        )}
+                        {s.certificationNote && (
+                          <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
+                            {s.certificationNote}
                           </span>
                         )}
                       </div>

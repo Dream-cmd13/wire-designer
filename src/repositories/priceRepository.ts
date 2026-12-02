@@ -5,6 +5,9 @@ import { supabase } from '@/lib/supabaseClient';
 
 export interface MaterialPrice extends Omit<QuoteMaterial, 'quantity'> {
   taxIncludedPrice: string;
+  copperPriceRange?: string | null;
+  quoteDate?: string | null;
+  moqNote?: string | null;
   updatedAt?: string;
   updatedBy?: string | null;
   updatedByName?: string | null;
@@ -53,10 +56,21 @@ export function createDatabasePriceRepository(client: SupabaseClient | null): Pr
         .order('id').range(offset, offset + 499);
       if (error) throw new Error(`读取共享价格失败：${error.message}`);
       for (const row of data ?? []) {
-        prices.push({ kind: row.kind, resourceId: row.resource_id, name: row.name,
-          specification: row.specification, lengthMm: Number(row.length_mm), unit: row.unit,
-          taxIncludedPrice: String(row.tax_included_price), updatedAt: row.updated_at,
-          updatedBy: row.updated_by ?? null, updatedByName: row.updated_by_name ?? null });
+        prices.push({
+          kind: row.kind,
+          resourceId: row.resource_id,
+          name: row.name,
+          specification: row.specification,
+          lengthMm: Number(row.length_mm),
+          unit: row.unit,
+          taxIncludedPrice: String(row.tax_included_price),
+          ...(row.copper_price_range ? { copperPriceRange: String(row.copper_price_range) } : {}),
+          ...(row.quote_date ? { quoteDate: String(row.quote_date) } : {}),
+          ...(row.moq_note ? { moqNote: String(row.moq_note) } : {}),
+          updatedAt: row.updated_at,
+          updatedBy: row.updated_by ?? null,
+          updatedByName: row.updated_by_name ?? null,
+        });
         if (row.updated_at > importedAt) { importedAt = row.updated_at; sourceName = row.source_name; }
       }
       if ((data?.length ?? 0) < 500) break;

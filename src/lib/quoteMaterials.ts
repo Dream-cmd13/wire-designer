@@ -40,7 +40,7 @@ export function formatMaterialSpecification(row: Omit<QuoteMaterial, 'quantity'>
   } else if (fields[0] === 'jacketed') {
     const [, awg, cores, shielded, jacket, color, od, ul, colors, area] = fields;
     tokens = [ul, jacket, `${cores}芯`, area == null ? `${awg}AWG` : `${area}mm²`, shielded ? '屏蔽' : '非屏蔽',
-      color === 'black' ? '黑色' : '绿色', `OD${od}mm`,
+      color === 'black' ? '黑色' : color === 'green' ? '绿色' : '', `OD${od}mm`,
       ...(colors as string[]).map((value) => resolveColor(value).name)];
   } else {
     tokens = [`UL${fields[3]}`, '电子线', `${fields[1]}AWG`, resolveColor(String(fields[2])).name];
@@ -76,7 +76,7 @@ export function getQuoteMaterials(config: HarnessConfig, catalog: CatalogSnapsho
   for (const material of config.materials) {
     const s = material.spec;
     const specification = s.kind === 'jacketed'
-      ? [s.kind, s.awg ?? null, s.coreCount, s.shielded, s.jacketMaterial, s.jacketColor, s.odMm, s.ulNumber || '', s.coreColors, ...(s.conductorAreaMm2 === undefined ? [] : [s.conductorAreaMm2])]
+      ? [s.kind, s.awg ?? null, s.coreCount, s.shielded, s.jacketMaterial, s.jacketColor ?? '', s.odMm, s.ulNumber || '', s.coreColors, ...(s.conductorAreaMm2 === undefined ? [] : [s.conductorAreaMm2])]
       : [s.kind, s.awg, s.color, s.ulNumber];
     rows.push({ kind: 'wire', resourceId: material.resourceItemId || '', name: material.name,
       specification: JSON.stringify(specification), lengthMm: s.lengthMm, unit: '元/米', quantity: 1 });
@@ -135,7 +135,7 @@ export function getCatalogPriceCandidates(catalog: CatalogSnapshot | null): Quot
   for (const wire of catalog.wires ?? []) {
     const s = applyCatalogWireSpec(baseSpec, wire.spec);
     const specification = s.kind === 'jacketed'
-      ? [s.kind, s.awg ?? null, s.coreCount, s.shielded, s.jacketMaterial, s.jacketColor, s.odMm, s.ulNumber || '', s.coreColors, ...(s.conductorAreaMm2 === undefined ? [] : [s.conductorAreaMm2])]
+      ? [s.kind, s.awg ?? null, s.coreCount, s.shielded, s.jacketMaterial, s.jacketColor ?? '', s.odMm, s.ulNumber || '', s.coreColors, ...(s.conductorAreaMm2 === undefined ? [] : [s.conductorAreaMm2])]
       : [s.kind, s.awg, s.color, s.ulNumber];
     rows.push({
       kind: 'wire',

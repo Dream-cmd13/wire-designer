@@ -7,7 +7,7 @@ import type { ConnectorPinRef, HarnessConfig, ValidationIssue } from '@/types/ha
 import { getCatalogSnapshot } from '@/lib/catalogRuntime';
 import type { CatalogSnapshot } from '@/types/catalog';
 import { getActiveConnectorSide } from '@/lib/commands';
-import { JACKET_UL_NUMBERS } from '@/lib/canvasMaterials';
+import { isValidJacketUlNumber } from '@/lib/canvasMaterials';
 
 export function validateHarness(config: HarnessConfig, catalog: CatalogSnapshot | null = getCatalogSnapshot()): ValidationIssue[] {
   const issues: ValidationIssue[] = [];
@@ -140,7 +140,7 @@ function validateMaterialCircuits(config: HarnessConfig, issues: ValidationIssue
 
     // Jacketed wire UL validation
     if (material.spec.kind === 'jacketed' && material.spec.ulNumber) {
-      if (!JACKET_UL_NUMBERS.includes(material.spec.ulNumber)) {
+      if (!isValidJacketUlNumber(material.spec.ulNumber)) {
         issues.push({
           id: '',
           severity: 'warning',

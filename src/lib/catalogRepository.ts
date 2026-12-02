@@ -51,7 +51,7 @@ function wireSpec(item: CatalogItemOf<'wire'>): CatalogWireSpec {
     : {
         kind: spec.kind,
         jacketMaterial: spec.jacketMaterial,
-        jacketColor: spec.jacketColor,
+        ...(spec.jacketColor === undefined ? {} : { jacketColor: spec.jacketColor }),
         awg: spec.awg,
         coreCount: spec.coreCount,
         ...(spec.conductorAreaMm2 === undefined ? {} : { conductorAreaMm2: spec.conductorAreaMm2 }),
@@ -86,6 +86,11 @@ function engineeringWireFields(spec: CatalogItemOf<'wire'>['spec']): CatalogWire
     ...(spec.insulationResistanceMOhmKm === undefined ? {} : { insulationResistanceMOhmKm: spec.insulationResistanceMOhmKm }),
     ...(spec.coreColorDescription === undefined ? {} : { coreColorDescription: spec.coreColorDescription }),
     ...(spec.ingressProtection === undefined ? {} : { ingressProtection: spec.ingressProtection }),
+    ...(spec.cableStandard === undefined ? {} : { cableStandard: spec.cableStandard }),
+    ...(spec.dragChainCycles === undefined ? {} : { dragChainCycles: spec.dragChainCycles }),
+    ...(spec.certificationNote === undefined ? {} : { certificationNote: spec.certificationNote }),
+    ...(spec.referencePartNos === undefined ? {} : { referencePartNos: [...spec.referencePartNos] }),
+    ...(spec.compositeSpec === undefined ? {} : { compositeSpec: spec.compositeSpec }),
   };
 }
 

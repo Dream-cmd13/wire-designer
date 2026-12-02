@@ -51,10 +51,8 @@ export function parseQuickInput(query: string, kind: 'electronic' | 'jacketed'):
   const coreMatch = text.match(/\b(\d+)\s*(芯|core|cores|c|p)\b/i);
   if (coreMatch) {
     const val = parseInt(coreMatch[1], 10);
-    if (!isNaN(val)) {
-      if (JACKET_CORE_COUNTS.includes(val as JacketCoreCount)) {
-        result.coreCount = val as JacketCoreCount;
-      }
+    if (!isNaN(val) && val >= 1 && val <= 100) {
+      result.coreCount = val as JacketCoreCount;
       text = text.replace(coreMatch[0], ' ');
     }
   }
@@ -72,15 +70,16 @@ export function parseQuickInput(query: string, kind: 'electronic' | 'jacketed'):
     }
   }
 
-  // Jacket material: "pvc", "pur"
-  const matMatch = text.match(/\b(pvc|pur)\b/i);
+  // Jacket material: "pvc", "pur", "tpu"
+  const matMatch = text.match(/\b(pvc|pur|tpu)\b/i);
   if (matMatch) {
     result.jacketMaterial = matMatch[1].toUpperCase() as JacketMaterial;
     text = text.replace(matMatch[0], ' ');
   }
 
-  // UL Number: "1007", "2464", "20276"
-  const ulMatch = text.match(/\b(?:ul)?\s*(1007|2464|20276)\b/i);
+  // UL Number: "1007" or "UL2464", "UL20276", "UL20549", "UL2517", etc.
+  const ulMatch = text.match(/\b(?:ul)?\s*(1007|2464|20276|20549|2517)\b/i)
+    || text.match(/\bul\s*(\d{3,6})\b/i);
   if (ulMatch) {
     const val = ulMatch[1];
     if (val === '1007') {

@@ -177,4 +177,74 @@ describe('wire catalog adapters', () => {
     });
     expect(unmatched).toBeUndefined();
   });
+
+  it('supports TPU jacket, 9/10 cores, UL20549/UL2517, blank colors, and extra engineering specs', () => {
+    const tpuSpec = parseCatalogWireSpec({
+      wire_kind: 'jacketed',
+      conductor_area_mm2: 0.14,
+      ul_number: 'UL20549',
+      conductor_color: null,
+      jacket_material: 'TPU',
+      jacket_color: null,
+      core_count: 9,
+      is_shielded: true,
+      core_colors: [],
+      cable_standard: 'CAT.6A',
+      drag_chain_cycles: '拖链1000万次',
+      certification_note: '注意：我们没有CCC认证',
+      reference_part_nos: ['GT65.014.08.GNU.003'],
+      composite_spec: '3C*0.14mm² + 2C*0.5mm²',
+    });
+
+    expect(tpuSpec).toMatchObject({
+      kind: 'jacketed',
+      jacketMaterial: 'TPU',
+      conductorAreaMm2: 0.14,
+      coreCount: 9,
+      ulNumber: 'UL20549',
+      shielded: true,
+      coreColors: [],
+      cableStandard: 'CAT.6A',
+      dragChainCycles: '拖链1000万次',
+      certificationNote: '注意：我们没有CCC认证',
+      referencePartNos: ['GT65.014.08.GNU.003'],
+      compositeSpec: '3C*0.14mm² + 2C*0.5mm²',
+    });
+    expect((tpuSpec as { jacketColor?: string }).jacketColor).toBeUndefined();
+
+    const tenCoreSpec = parseCatalogWireSpec({
+      wire_kind: 'jacketed',
+      conductor_area_mm2: 0.3,
+      ul_number: 'UL2517',
+      conductor_color: null,
+      jacket_material: 'PVC',
+      jacket_color: null,
+      core_count: 10,
+      is_shielded: false,
+      core_colors: [],
+    });
+    expect(tenCoreSpec).toMatchObject({
+      kind: 'jacketed',
+      coreCount: 10,
+      ulNumber: 'UL2517',
+      coreColors: [],
+    });
+
+    const applied = applyCatalogWireSpec({
+      kind: 'electronic',
+      color: 'red',
+      awg: 24,
+      ulNumber: '1007',
+      lengthMm: 1000,
+      endTreatment,
+    }, tpuSpec);
+    expect(applied).toMatchObject({
+      kind: 'jacketed',
+      jacketMaterial: 'TPU',
+      coreCount: 9,
+      coreColors: [],
+    });
+    expect((applied as { jacketColor?: string }).jacketColor).toBeUndefined();
+    expect(generateWireDefaultName(applied)).toBe('UL20549 TPU 0.14mm² 9芯 屏蔽护套线');
+  });
 });

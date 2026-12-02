@@ -1,8 +1,7 @@
-import { calculateCableOd, resolveColor } from '@/lib/canvasMaterials';
+import { calculateCableOd, isValidJacketUlNumber, JACKET_MATERIALS, resolveColor } from '@/lib/canvasMaterials';
 import { formatWireGauge, geometryAwg, isValidWireGauge } from './wireGauge';
 import type {
   CanvasWireSpec,
-  JacketCoreCount,
   JacketMaterial,
   JacketColor,
   JacketUlNumber,
@@ -12,12 +11,7 @@ import type { CatalogWire, CatalogWireEngineeringSpec, CatalogWireSpec } from '@
 
 export type CatalogWireRow = Record<string, unknown>;
 
-const JACKET_CORE_COUNTS: JacketCoreCount[] = [
-  1, 2, 3, 4, 5, 6, 8, 12, 17, 20, 24, 30, 32, 40, 50,
-];
-const JACKET_MATERIALS: JacketMaterial[] = ['PVC', 'PUR'];
 const JACKET_COLORS: JacketColor[] = ['black', 'green'];
-const JACKET_UL_NUMBERS: JacketUlNumber[] = ['UL2464', 'UL20276'];
 
 export class WireCatalogError extends Error {
   constructor(message: string) {
@@ -124,6 +118,13 @@ function engineeringSpec(row: CatalogWireRow): CatalogWireEngineeringSpec {
   const conductorResistanceOhmPerKmAt20C = optionalPositiveNumber(row.conductor_resistance_ohm_per_km_at_20c, 'conductor resistance');
   const insulationResistanceMOhmKm = optionalPositiveNumber(row.insulation_resistance_mohm_km, 'insulation resistance');
   const coreColorDescription = text(row.core_color_description, 'core color description');
+  const cableStandard = text(row.cable_standard, 'cable standard');
+  const dragChainCycles = text(row.drag_chain_cycles, 'drag chain cycles');
+  const certificationNote = text(row.certification_note, 'certification note');
+  const referencePartNos = row.reference_part_nos === undefined || row.reference_part_nos === null
+    ? undefined
+    : stringArray(row.reference_part_nos, 'reference part numbers');
+  const compositeSpec = text(row.composite_spec, 'composite spec');
 
   return {
     ...(ingressProtection === undefined ? {} : { ingressProtection }),
@@ -148,6 +149,11 @@ function engineeringSpec(row: CatalogWireRow): CatalogWireEngineeringSpec {
     ...(conductorResistanceOhmPerKmAt20C === undefined ? {} : { conductorResistanceOhmPerKmAt20C }),
     ...(insulationResistanceMOhmKm === undefined ? {} : { insulationResistanceMOhmKm }),
     ...(coreColorDescription === undefined ? {} : { coreColorDescription }),
+    ...(cableStandard === undefined ? {} : { cableStandard }),
+    ...(dragChainCycles === undefined ? {} : { dragChainCycles }),
+    ...(certificationNote === undefined ? {} : { certificationNote }),
+    ...(referencePartNos === undefined || referencePartNos.length === 0 ? {} : { referencePartNos: [...referencePartNos] }),
+    ...(compositeSpec === undefined ? {} : { compositeSpec }),
   };
 }
 
@@ -194,27 +200,31 @@ export function parseCatalogWireSpec(row: CatalogWireRow): CatalogWireSpec {
     if (!jacketMaterial || !JACKET_MATERIALS.includes(jacketMaterial as JacketMaterial)) {
       throw new WireCatalogError('invalid jacket material');
     }
-    if (!jacketColor || !JACKET_COLORS.includes(jacketColor as JacketColor)) {
+    if (jacketColor !== undefined && !JACKET_COLORS.includes(jacketColor as JacketColor)) {
       throw new WireCatalogError('invalid jacket color');
     }
-    if (!JACKET_CORE_COUNTS.includes(coreCount as JacketCoreCount)) {
+    if (!Number.isInteger(coreCount) || coreCount < 1 || coreCount > 100) {
       throw new WireCatalogError('invalid core count');
     }
-    if (ulNumber !== undefined && !JACKET_UL_NUMBERS.includes(ulNumber as JacketUlNumber)) {
+    if (ulNumber !== undefined && !isValidJacketUlNumber(ulNumber)) {
       throw new WireCatalogError('invalid jacketed UL number');
     }
     if (row.conductor_color !== null && row.conductor_color !== undefined) {
       throw new WireCatalogError('invalid jacketed conductor color');
     }
     if (typeof row.is_shielded !== 'boolean') throw new WireCatalogError('invalid shielded flag');
-    const coreColors = stringArray(row.core_colors, 'core colors');
-    if (coreColors.length !== coreCount) throw new WireCatalogError('core colors do not match core count');
+    const coreColors = row.core_colors === null || row.core_colors === undefined
+      ? []
+      : stringArray(row.core_colors, 'core colors');
+    if (coreColors.length !== 0 && coreColors.length !== coreCount) {
+      throw new WireCatalogError('core colors do not match core count');
+    }
     return {
       kind,
       jacketMaterial: jacketMaterial as JacketMaterial,
-      jacketColor: jacketColor as JacketColor,
+      ...(jacketColor === undefined ? {} : { jacketColor: jacketColor as JacketColor }),
       awg,
-      coreCount: coreCount as JacketCoreCount,
+      coreCount,
       ...(conductorAreaMm2 === undefined ? {} : { conductorAreaMm2 }),
       shielded: row.is_shielded,
       coreColors,
@@ -241,7 +251,7 @@ export function applyCatalogWireSpec(current: CanvasWireSpec, catalog: CatalogWi
   return {
     kind: 'jacketed',
     jacketMaterial: catalog.jacketMaterial,
-    jacketColor: catalog.jacketColor,
+    ...(catalog.jacketColor === undefined ? {} : { jacketColor: catalog.jacketColor }),
     awg: catalog.awg,
     coreCount: catalog.coreCount,
     ...(catalog.conductorAreaMm2 === undefined ? {} : { conductorAreaMm2: catalog.conductorAreaMm2 }),
@@ -264,7 +274,7 @@ export function generateWireDefaultName(spec: CanvasWireSpec): string {
     const ul = spec.ulNumber ? `UL${spec.ulNumber} ` : '';
     return `${ul}${spec.awg}AWG ${colorName}电子线`;
   }
-  const jacketColorName = spec.jacketColor === 'black' ? '黑色' : spec.jacketColor === 'green' ? '绿色' : spec.jacketColor;
+  const jacketColorName = spec.jacketColor === 'black' ? '黑色' : spec.jacketColor === 'green' ? '绿色' : '';
   const shieldedText = spec.shielded ? '屏蔽' : '';
   const ul = spec.ulNumber ? `${spec.ulNumber} ` : '';
   return `${ul}${spec.jacketMaterial} ${formatWireGauge(spec)} ${spec.coreCount}芯 ${jacketColorName}${shieldedText}护套线`.replace(/\s+/g, ' ').trim();
@@ -289,7 +299,7 @@ export function findMatchingCatalogWire(
     return catalogWires.find((wire) => {
       if (wire.spec.kind !== 'jacketed') return false;
       if (wire.spec.jacketMaterial !== spec.jacketMaterial) return false;
-      if (wire.spec.jacketColor !== spec.jacketColor) return false;
+      if ((wire.spec.jacketColor || undefined) !== (spec.jacketColor || undefined)) return false;
       if (wire.spec.conductorAreaMm2 !== spec.conductorAreaMm2) return false;
       if (wire.spec.outerDiameterMm !== undefined && wire.spec.outerDiameterMm !== spec.odMm) return false;
       if (wire.spec.awg !== spec.awg) return false;

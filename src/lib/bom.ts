@@ -48,11 +48,11 @@ export function formatWireBomSpecification(
   const colorDesc = eng?.coreColorDescription || colorsClean;
 
   const shielding = spec.shielded ? '屏蔽' : '非屏蔽';
-  const jColor = spec.jacketColor === 'black' ? '黑色' : spec.jacketColor === 'green' ? '绿色' : spec.jacketColor;
+  const jColor = spec.jacketColor === 'black' ? '黑色' : spec.jacketColor === 'green' ? '绿色' : '';
   const ul = spec.ulNumber ? `${spec.ulNumber} ` : '';
 
   const line1 = `${ul}${spec.coreCount}C*${sq}${structureText}${odText}`.trim();
-  const line2 = `${colorDesc} ${shielding}${jColor}雾面${spec.jacketMaterial}外被`.trim();
+  const line2 = `${colorDesc ? `${colorDesc} ` : ''}${shielding}${jColor}雾面${spec.jacketMaterial}外被`.trim();
   return `${line1}\n${line2}`;
 }
 
@@ -86,7 +86,7 @@ function getMaterialGroupKey(material: CanvasWireMaterial): string {
     return `elec|${resourceKey}|${spec.awg}|${spec.color}|${spec.lengthMm}|${spec.ulNumber}|${getEndTreatmentKey(material)}`;
   }
 
-  return `jack|${resourceKey}|${spec.jacketMaterial}|${spec.jacketColor}|${formatWireGauge(spec)}|${spec.coreCount}|${spec.shielded}|${spec.odMm}|${spec.outerDiameterToleranceMm ?? 'default'}|${spec.lengthMm}|${spec.ulNumber ?? 'none'}|${spec.coreColors.join(',')}|${getEndTreatmentKey(material)}`;
+  return `jack|${resourceKey}|${spec.jacketMaterial}|${spec.jacketColor ?? ''}|${formatWireGauge(spec)}|${spec.coreCount}|${spec.shielded}|${spec.odMm}|${spec.outerDiameterToleranceMm ?? 'default'}|${spec.lengthMm}|${spec.ulNumber ?? 'none'}|${spec.coreColors.join(',')}|${getEndTreatmentKey(material)}`;
 }
 
 export function generateBOM(config: HarnessConfig): BOMItem[] {

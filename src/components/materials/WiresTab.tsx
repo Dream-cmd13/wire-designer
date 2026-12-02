@@ -7,6 +7,7 @@ import {
   getWirePriceFromIndex,
   type MaterialPriceIndex,
 } from '@/components/materials/materialPriceLookup';
+import { formatWireUlNumber } from '@/lib/canvasMaterials';
 import { formatMaterialPrice } from '@/lib/materialPriceEdit';
 import type { QuoteMaterial } from '@/lib/quoteMaterials';
 import type { CatalogWire } from '@/types/catalog';
@@ -76,26 +77,40 @@ export function WiresTab({
   const filteredWires = useMemo(() => {
     const q = wireQuery.trim().toLowerCase();
     return wires.filter((w) => {
+      const s = w.spec;
+      const price = getWirePriceFromIndex(priceIndex, w);
+      const areaText = s.kind === 'jacketed' && s.conductorAreaMm2 != null ? `${s.conductorAreaMm2}` : '';
       const matchQ =
         !q ||
         w.name.toLowerCase().includes(q) ||
         w.id.toLowerCase().includes(q) ||
-        w.model?.toLowerCase().includes(q) ||
+        (w.model?.toLowerCase().includes(q) ?? false) ||
+        (w.description?.toLowerCase().includes(q) ?? false) ||
         (w.supplierNo ? w.supplierNo.toLowerCase().includes(q) : false) ||
-        (w.spec.ulNumber ? String(w.spec.ulNumber).toLowerCase().includes(q) : false) ||
-        (w.spec.awg != null &&
-          (String(w.spec.awg).includes(q) ||
-            `${w.spec.awg}awg`.includes(q) ||
-            `${w.spec.awg} awg`.includes(q)));
+        (s.ulNumber ? formatWireUlNumber(s.ulNumber).toLowerCase().includes(q) : false) ||
+        (s.cableStandard ? s.cableStandard.toLowerCase().includes(q) : false) ||
+        (s.conductorStructure ? s.conductorStructure.toLowerCase().includes(q) : false) ||
+        (s.dragChainCycles ? s.dragChainCycles.toLowerCase().includes(q) : false) ||
+        (s.certificationNote ? s.certificationNote.toLowerCase().includes(q) : false) ||
+        (s.compositeSpec ? s.compositeSpec.toLowerCase().includes(q) : false) ||
+        (s.referencePartNos?.some((partNo) => partNo.toLowerCase().includes(q)) ?? false) ||
+        (areaText !== '' && (areaText.includes(q) || `${areaText}mm2`.includes(q) || `${areaText}mm²`.includes(q) || `${areaText}平方`.includes(q))) ||
+        (price?.copperPriceRange ? price.copperPriceRange.toLowerCase().includes(q) : false) ||
+        (price?.moqNote ? price.moqNote.toLowerCase().includes(q) : false) ||
+        (price?.quoteDate ? price.quoteDate.toLowerCase().includes(q) : false) ||
+        (s.awg != null &&
+          (String(s.awg).includes(q) ||
+            `${s.awg}awg`.includes(q) ||
+            `${s.awg} awg`.includes(q)));
 
       const matchK =
         wireKind === 'all' ||
-        (wireKind === 'electronic' && w.spec.kind === 'electronic') ||
-        (wireKind === 'jacketed' && w.spec.kind === 'jacketed');
+        (wireKind === 'electronic' && s.kind === 'electronic') ||
+        (wireKind === 'jacketed' && s.kind === 'jacketed');
 
-      const matchA = wireAwg === 'all' || w.spec.awg === Number(wireAwg);
+      const matchA = wireAwg === 'all' || s.awg === Number(wireAwg);
 
-      const isShielded = w.spec.kind === 'jacketed' && Boolean(w.spec.shielded);
+      const isShielded = s.kind === 'jacketed' && Boolean(s.shielded);
       const matchSh =
         wireShielded === 'all' ||
         (wireShielded === 'shielded' && isShielded) ||
@@ -103,7 +118,7 @@ export function WiresTab({
 
       if (!(matchQ && matchK && matchA && matchSh)) return false;
       if (wirePriceStatus === 'all') return true;
-      const hasPrice = Boolean(getWirePriceFromIndex(priceIndex, w));
+      const hasPrice = Boolean(price);
       return wirePriceStatus === 'priced' ? hasPrice : !hasPrice;
     });
   }, [wires, wireQuery, wireKind, wireAwg, wireShielded, wirePriceStatus, priceIndex]);
@@ -126,7 +141,7 @@ export function WiresTab({
               onChange={(e) => {
                 setState((prev) => ({ ...prev, query: e.target.value, page: 1 }));
               }}
-              placeholder="搜索线缆名称、型号、UL标号、AWG"
+              placeholder="搜索线缆名称、型号、料号、UL/CAT标准、AWG/mm²、铜价区间"
               className="h-8.5 w-full rounded-md border border-slate-200 bg-white pr-3 pl-9 text-xs outline-none transition focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
             />
           </label>
@@ -218,18 +233,19 @@ export function WiresTab({
           </div>
         )}
         <div ref={wireTableRef} className="flex-1 min-h-0 overflow-auto">
-          <table className="min-w-[1060px] w-full border-collapse text-left text-xs">
+          <table className="min-w-[1220px] w-full border-collapse text-left text-xs">
             <thead className="sticky top-0 z-10 bg-slate-50 uppercase text-slate-500 shadow-2xs">
               <tr>
-                <th className="min-w-[180px] px-4 py-3 font-semibold">线缆名称与型号</th>
-                <th className="w-[100px] min-w-[90px] px-4 py-3 font-semibold">线种 / UL标号</th>
-                <th className="w-[110px] min-w-[100px] px-4 py-3 font-semibold">线规 / 导体</th>
-                <th className="w-[90px] min-w-[80px] px-4 py-3 font-semibold">芯数 / 屏蔽</th>
-                <th className="w-[110px] min-w-[100px] px-4 py-3 font-semibold">绝缘与外径 OD</th>
+                <th className="min-w-[210px] px-4 py-3 font-semibold">线缆名称与型号</th>
+                <th className="w-[105px] min-w-[95px] px-4 py-3 font-semibold">线种 / 标准</th>
+                <th className="w-[130px] min-w-[115px] px-4 py-3 font-semibold">线规 / 导体</th>
+                <th className="w-[95px] min-w-[85px] px-4 py-3 font-semibold">芯数 / 屏蔽</th>
+                <th className="w-[115px] min-w-[105px] px-4 py-3 font-semibold">绝缘与外径 OD</th>
                 <th className="w-[110px] min-w-[100px] px-4 py-3 font-semibold">耐温与电气</th>
                 <th className="w-[120px] min-w-[110px] px-4 py-3 font-semibold text-right">含税单价</th>
                 <th className="w-[80px] min-w-[80px] px-4 py-3 font-semibold text-center">计价单位</th>
-                <th className="min-w-[160px] px-4 py-3 font-semibold">价格更新时间</th>
+                <th className="min-w-[155px] px-4 py-3 font-semibold">铜价区间 / 报价 / MOQ</th>
+                <th className="min-w-[150px] px-4 py-3 font-semibold">价格更新时间</th>
                 <th className="min-w-[105px] px-4 py-3 font-semibold">价格更新人</th>
               </tr>
             </thead>
@@ -237,6 +253,12 @@ export function WiresTab({
               {paginatedWires.map((w) => {
                 const price = getWirePriceFromIndex(priceIndex, w);
                 const s = w.spec;
+                const ulLabel = formatWireUlNumber(s.ulNumber);
+                const standardLabels = [ulLabel, s.cableStandard].filter(Boolean);
+                const jacketColorLabel = s.kind === 'jacketed'
+                  ? (s.jacketColor === 'black' ? '黑色' : s.jacketColor === 'green' ? '绿色' : '')
+                  : '';
+                const hasQuoteMeta = Boolean(price?.copperPriceRange || price?.quoteDate || price?.moqNote);
                 return (
                   <tr key={w.id} className="hover:bg-slate-50 transition-colors">
                     <td className="px-4 py-3">
@@ -244,10 +266,29 @@ export function WiresTab({
                       <p className="mt-0.5 font-mono text-[11px] text-blue-600">
                         {w.model || w.id}
                       </p>
+                      {s.referencePartNos && s.referencePartNos.length > 0 && (
+                        <p className="mt-0.5 font-mono text-[11px] text-slate-500">
+                          料号: {s.referencePartNos.join(' / ')}
+                        </p>
+                      )}
                       {w.supplierNo && (
                         <p className="text-[11px] text-slate-400">
                           {w.supplierNo}
                         </p>
+                      )}
+                      {(s.dragChainCycles || s.certificationNote) && (
+                        <div className="mt-1 flex flex-wrap gap-1">
+                          {s.dragChainCycles && (
+                            <span className="inline-flex items-center rounded border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-700">
+                              {s.dragChainCycles}
+                            </span>
+                          )}
+                          {s.certificationNote && (
+                            <span className="inline-flex items-center rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
+                              {s.certificationNote}
+                            </span>
+                          )}
+                        </div>
                       )}
                     </td>
                     <td className="px-4 py-3 text-slate-600">
@@ -255,20 +296,35 @@ export function WiresTab({
                         {s.kind === 'electronic' ? '电子线' : '护套线'}
                       </p>
                       <p className="text-[11px] text-slate-400">
-                        {s.ulNumber ? `UL${s.ulNumber}` : '-'}
+                        {standardLabels.length > 0 ? standardLabels.join(' · ') : '-'}
                       </p>
                     </td>
                     <td className="px-4 py-3 text-slate-600">
-                      <span className="rounded bg-slate-100 px-2 py-0.5 text-xs font-semibold text-slate-700">
-                        {s.awg != null ? `${s.awg} AWG` : '-'}
-                      </span>
-                      {s.kind === 'jacketed' && s.conductorAreaMm2 && (
-                        <span className="ml-1 text-[11px] text-slate-500">
+                      {s.awg != null ? (
+                        <>
+                          <span className="rounded bg-slate-100 px-2 py-0.5 text-xs font-semibold text-slate-700">
+                            {s.awg} AWG
+                          </span>
+                          {s.kind === 'jacketed' && s.conductorAreaMm2 != null && (
+                            <span className="ml-1 text-[11px] text-slate-500">
+                              {s.conductorAreaMm2} mm²
+                            </span>
+                          )}
+                        </>
+                      ) : s.kind === 'jacketed' && s.conductorAreaMm2 != null ? (
+                        <span className="rounded bg-slate-100 px-2 py-0.5 text-xs font-semibold text-slate-700">
                           {s.conductorAreaMm2} mm²
                         </span>
+                      ) : (
+                        <span className="rounded bg-slate-100 px-2 py-0.5 text-xs font-semibold text-slate-700">-</span>
                       )}
-                      {s.conductorMaterial && (
-                        <p className="mt-1 text-[11px] text-slate-400">{s.conductorMaterial}</p>
+                      {s.compositeSpec && (
+                        <p className="mt-1 text-[11px] font-medium text-slate-600">{s.compositeSpec}</p>
+                      )}
+                      {(s.conductorStructure || s.conductorMaterial) && (
+                        <p className="mt-1 text-[11px] text-slate-400">
+                          {[s.conductorMaterial, s.conductorStructure].filter(Boolean).join(' · ')}
+                        </p>
                       )}
                     </td>
                     <td className="px-4 py-3 text-slate-600">
@@ -276,7 +332,9 @@ export function WiresTab({
                         {s.kind === 'jacketed' ? `${s.coreCount} 芯` : '单芯'}
                       </p>
                       <p className="text-[11px] text-slate-400">
-                        {s.kind === 'jacketed' ? (s.shielded ? '屏蔽' : '非屏蔽') : '无屏蔽'}
+                        {s.kind === 'jacketed'
+                          ? `${s.shielded ? '屏蔽' : '非屏蔽'}${s.shieldCoverageDescription ? ` (${s.shieldCoverageDescription})` : ''}`
+                          : '无屏蔽'}
                       </p>
                     </td>
                     <td className="px-4 py-3 text-slate-600">
@@ -289,7 +347,7 @@ export function WiresTab({
                       </p>
                       <p className="text-[11px] text-slate-400">
                         {s.kind === 'jacketed'
-                          ? s.jacketMaterial || '-'
+                          ? [s.jacketMaterial, jacketColorLabel].filter(Boolean).join(' · ') || '-'
                           : s.insulationMaterial || '-'}
                       </p>
                     </td>
@@ -299,6 +357,7 @@ export function WiresTab({
                         {s.temperatureRangeC
                           ? ` · ${s.temperatureRangeC.min ?? ''}~${s.temperatureRangeC.max ?? ''}℃`
                           : ''}
+                        {!s.ratedVoltageV && !s.temperatureRangeC ? '-' : ''}
                       </p>
                       <p className="text-[11px] text-slate-400">
                         {s.flameTest || s.ingressProtection || '-'}
@@ -318,6 +377,22 @@ export function WiresTab({
                     </td>
                     <td className="w-[80px] min-w-[80px] px-4 py-3 text-center text-slate-500 whitespace-nowrap">
                       {price?.unit ?? '元/米'}
+                    </td>
+                    <td className="px-4 py-3 text-slate-600 whitespace-nowrap">
+                      {hasQuoteMeta ? (
+                        <div className="space-y-0.5 text-[11px]">
+                          {price?.copperPriceRange && (
+                            <p className="font-medium text-slate-700 tabular-nums">铜价 {price.copperPriceRange}</p>
+                          )}
+                          {(price?.quoteDate || price?.moqNote) && (
+                            <p className="text-slate-500">
+                              {[price?.quoteDate, price?.moqNote].filter(Boolean).join(' · ')}
+                            </p>
+                          )}
+                        </div>
+                      ) : (
+                        <span className="text-slate-400">-</span>
+                      )}
                     </td>
                     <td className="px-4 py-3 whitespace-nowrap"><PriceUpdateInfo price={price} field="time" /></td>
                     <td className="px-4 py-3"><PriceUpdateInfo price={price} field="user" /></td>
