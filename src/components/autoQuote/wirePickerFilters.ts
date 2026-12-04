@@ -4,7 +4,7 @@ import type { Connector, JacketMaterial } from '@/types/harness';
 
 export type WireJacketMaterialFilter = 'all' | JacketMaterial;
 export type WireShieldedFilter = 'all' | 'shielded' | 'unshielded';
-export type WireFeatureFilter = 'all' | 'drag-chain' | 'cat' | 'ul';
+export type WireFeatureFilter = 'all' | 'drag-chain' | 'cat' | 'ul' | 'non-ul';
 
 export interface WirePickerFilters {
   keyword: string;
@@ -136,6 +136,9 @@ function matchesWireKeyword(wire: CatalogWire, query: string): boolean {
   if (query === '非屏蔽' || query === '不屏蔽') {
     return spec.kind === 'jacketed' && spec.shielded === false;
   }
+  if (query === '非ul' || query === '非 ul') {
+    return !spec.ulNumber;
+  }
 
   if (
     wire.name.toLowerCase().includes(query)
@@ -235,6 +238,7 @@ export function filterPickerWires(
       return false;
     }
     if (filters.feature === 'ul' && !spec.ulNumber) return false;
+    if (filters.feature === 'non-ul' && Boolean(spec.ulNumber)) return false;
     if (!query) return true;
     return matchesWireKeyword(wire, query);
   });

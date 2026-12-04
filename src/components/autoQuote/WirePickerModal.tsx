@@ -224,6 +224,7 @@ export function WirePickerModal({
               <option value="drag-chain">拖链线</option>
               <option value="cat">工业网线 (CAT)</option>
               <option value="ul">UL 标准线</option>
+              <option value="non-ul">非 UL 线</option>
             </select>
           </div>
 

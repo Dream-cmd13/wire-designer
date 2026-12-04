@@ -219,6 +219,20 @@ describe('WirePickerModal filtering, ranking & rendering', () => {
     expect(
       filterPickerWires(sampleWires, {
         ...DEFAULT_WIRE_PICKER_FILTERS,
+        feature: 'non-ul',
+      }).map((w) => w.id),
+    ).toEqual(['w-8c-ns', 'w-8c-sh-cat', 'w-4c-sh-cat-pur', 'w-5c-ns-pvc']);
+
+    expect(
+      filterPickerWires(sampleWires, {
+        ...DEFAULT_WIRE_PICKER_FILTERS,
+        keyword: '非UL',
+      }).map((w) => w.id),
+    ).toEqual(['w-8c-ns', 'w-8c-sh-cat', 'w-4c-sh-cat-pur', 'w-5c-ns-pvc']);
+
+    expect(
+      filterPickerWires(sampleWires, {
+        ...DEFAULT_WIRE_PICKER_FILTERS,
         keyword: '屏蔽',
       }).map((w) => w.id),
     ).toEqual(['w-5c-sh-drag', 'w-8c-sh-cat', 'w-4c-sh-cat-pur', 'w-4c-sh-pvc']);
@@ -317,6 +331,7 @@ describe('WirePickerModal filtering, ranking & rendering', () => {
     expect(html).toContain('按屏蔽属性筛选');
     expect(html).toContain('按线规筛选');
     expect(html).toContain('按线缆特性筛选');
+    expect(html).toContain('非 UL 线');
     expect(html).toContain('已按当前连接器（4芯 · 屏蔽）优先排序');
     expect(html).toContain('仅看 4芯屏蔽');
     expect(html).toContain('完全匹配');
