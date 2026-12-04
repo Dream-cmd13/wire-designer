@@ -6,6 +6,7 @@ import {
   filterPickerConnectors,
   getConnectorFamily,
   getConnectorPickerOptions,
+  rankPickerConnectors,
 } from '@/components/autoQuote/connectorPickerFilters';
 import type { Connector } from '@/types/harness';
 
@@ -154,5 +155,105 @@ describe('ConnectorPickerModal filtering & rendering', () => {
     expect(html).toContain('按屏蔽属性筛选');
     expect(html).toContain('按供应商筛选');
     expect(html).toContain('匹配 4 / 共 4 个候选物料');
+  });
+
+  it('ranks B connectors by pin count, series, shield, and mating gender when A connector is provided', () => {
+    const refA: Connector = {
+      id: 'm12a04-07-068',
+      name: 'M12 A编码 4芯公头 屏蔽',
+      series: 'M12 A-Coded',
+      pinCount: 4,
+      type: 'male',
+      shielded: true,
+      pinLabels: ['1', '2', '3', '4'],
+    };
+    const candidates: Connector[] = [
+      {
+        id: 'm08a03-female-sh',
+        name: 'M8 A编码 3芯母头 屏蔽',
+        series: 'M8 A-Coded',
+        pinCount: 3,
+        type: 'female',
+        shielded: true,
+        pinLabels: ['1', '2', '3'],
+      },
+      {
+        id: 'm12d04-female-sh',
+        name: 'M12 D编码 4芯母头 屏蔽',
+        series: 'M12 D-Coded',
+        pinCount: 4,
+        type: 'female',
+        shielded: true,
+        pinLabels: ['1', '2', '3', '4'],
+      },
+      {
+        id: 'm12a04-male-sh',
+        name: 'M12 A编码 4芯公头 屏蔽',
+        series: 'M12 A-Coded',
+        pinCount: 4,
+        type: 'male',
+        shielded: true,
+        pinLabels: ['1', '2', '3', '4'],
+      },
+      {
+        id: 'm12a05-female-sh',
+        name: 'M12 A编码 5芯母头 屏蔽',
+        series: 'M12 A-Coded',
+        pinCount: 5,
+        type: 'female',
+        shielded: true,
+        pinLabels: ['1', '2', '3', '4', '5'],
+      },
+      {
+        id: 'm12a04-female-ns',
+        name: 'M12 A编码 4芯母头 非屏蔽',
+        series: 'M12 A-Coded',
+        pinCount: 4,
+        type: 'female',
+        shielded: false,
+        pinLabels: ['1', '2', '3', '4'],
+      },
+      {
+        id: 'm12a04-female-sh',
+        name: 'M12 A编码 4芯母头 屏蔽',
+        series: 'M12 A-Coded',
+        pinCount: 4,
+        type: 'female',
+        shielded: true,
+        pinLabels: ['1', '2', '3', '4'],
+      },
+    ];
+
+    const ranked = rankPickerConnectors(candidates, refA);
+    expect(ranked.map((item) => item.connector.id)).toEqual([
+      'm12a04-female-sh', // 4P + M12 A-Coded + 屏蔽 + 对插母头
+      'm12a04-male-sh',   // 4P + M12 A-Coded + 屏蔽 + 同性公头
+      'm12a04-female-ns', // 4P + M12 A-Coded + 非屏蔽
+      'm12d04-female-sh', // 4P + 同M12家族不同编码 + 屏蔽
+      'm12a05-female-sh', // 非4P + 同series
+      'm08a03-female-sh', // 非4P + 异series
+    ]);
+    expect(ranked[0].match?.badge?.label).toBe('对插推荐');
+    expect(ranked[1].match?.badge?.label).toBe('同规格匹配');
+    expect(ranked[2].match?.badge?.label).toBe('同编码同芯');
+    expect(ranked[3].match?.badge?.label).toBe('4芯匹配');
+    expect(ranked[4].match?.badge?.label).toBe('同系列');
+    expect(ranked[5].match?.badge).toBeNull();
+
+    const html = renderToStaticMarkup(
+      <ConnectorPickerModal
+        isOpen
+        title="选择 B 端连接器"
+        connectors={candidates}
+        selectedId="m12a04-female-sh"
+        referenceConnector={refA}
+        onSelect={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(html).toContain('已按A端（M12 A-Coded · 4P · 屏蔽）优先排序');
+    expect(html).toContain('仅看 M12 A-Coded 4P 屏蔽');
+    expect(html).toContain('对插推荐');
+    expect(html).toContain('title="M12 A编码 4芯母头 屏蔽"');
   });
 });

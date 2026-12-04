@@ -1,11 +1,14 @@
-import { useMemo, useState } from 'react';
-import { Check, Filter, RotateCcw, Search, X } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { Check, Filter, RotateCcw, Search, Sparkles, X } from 'lucide-react';
 import { isSupportedConnector } from '@/lib/autoQuote';
 import {
   DEFAULT_CONNECTOR_PICKER_FILTERS,
+  deriveConnectorRecommendationTarget,
   filterPickerConnectors,
   getConnectorPickerOptions,
   hasActivePickerFilters,
+  rankPickerConnectors,
+  type ConnectorMatchBadge,
   type ConnectorPickerFilters,
 } from '@/components/autoQuote/connectorPickerFilters';
 import type { Connector } from '@/types/harness';
@@ -15,19 +18,38 @@ interface ConnectorPickerModalProps {
   title: string;
   connectors: Connector[];
   selectedId: string;
+  referenceConnector?: Connector;
   onSelect: (connector: Connector) => void;
   onClose: () => void;
 }
+
+const BADGE_TONE_CLASSES: Record<ConnectorMatchBadge['tone'], string> = {
+  emerald: 'bg-emerald-50 text-emerald-700 border border-emerald-200/80',
+  blue: 'bg-blue-50 text-blue-700 border border-blue-200/80',
+  slate: 'bg-slate-100 text-slate-600 border border-slate-200',
+};
 
 export function ConnectorPickerModal({
   isOpen,
   title,
   connectors,
   selectedId,
+  referenceConnector,
   onSelect,
   onClose,
 }: ConnectorPickerModalProps) {
   const [filters, setFilters] = useState<ConnectorPickerFilters>(DEFAULT_CONNECTOR_PICKER_FILTERS);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
 
   const options = useMemo(
     () => getConnectorPickerOptions(connectors, {
@@ -37,9 +59,19 @@ export function ConnectorPickerModal({
     [connectors, filters.onlySupported, filters.family],
   );
 
+  const recommendationTarget = useMemo(
+    () => deriveConnectorRecommendationTarget(referenceConnector),
+    [referenceConnector],
+  );
+
   const filteredConnectors = useMemo(
     () => filterPickerConnectors(connectors, filters),
     [connectors, filters],
+  );
+
+  const rankedConnectors = useMemo(
+    () => rankPickerConnectors(filteredConnectors, referenceConnector),
+    [filteredConnectors, referenceConnector],
   );
 
   const handleScopeChange = (patch: Partial<Pick<ConnectorPickerFilters, 'onlySupported' | 'family'>>) => {
@@ -55,6 +87,54 @@ export function ConnectorPickerModal({
         series: prev.series !== 'all' && !nextOptions.seriesList.includes(prev.series) ? 'all' : prev.series,
         pinCount: prev.pinCount !== 'all' && !nextOptions.pinCounts.includes(Number(prev.pinCount)) ? 'all' : prev.pinCount,
         supplierNo: prev.supplierNo !== 'all' && !nextOptions.supplierNos.includes(prev.supplierNo) ? 'all' : prev.supplierNo,
+        type: prev.type === 'receptacle' && !nextOptions.hasReceptacle ? 'all' : prev.type,
+      };
+    });
+  };
+
+  const quickFilter = recommendationTarget?.quickFilter ?? null;
+  const isQuickFilterActive = Boolean(
+    quickFilter
+    && filters.family === quickFilter.family
+    && filters.series === quickFilter.series
+    && filters.pinCount === quickFilter.pinCount
+    && filters.shielded === quickFilter.shielded,
+  );
+
+  const handleToggleQuickFilter = () => {
+    if (!quickFilter) return;
+    setFilters((prev) => {
+      if (
+        prev.family === quickFilter.family
+        && prev.series === quickFilter.series
+        && prev.pinCount === quickFilter.pinCount
+        && prev.shielded === quickFilter.shielded
+      ) {
+        return {
+          ...prev,
+          family: 'all',
+          series: 'all',
+          pinCount: 'all',
+          shielded: 'all',
+        };
+      }
+      const nextOptions = getConnectorPickerOptions(connectors, {
+        onlySupported: prev.onlySupported,
+        family: quickFilter.family,
+      });
+      return {
+        ...prev,
+        family: quickFilter.family,
+        series: quickFilter.series !== 'all' && nextOptions.seriesList.includes(quickFilter.series)
+          ? quickFilter.series
+          : 'all',
+        pinCount: quickFilter.pinCount !== 'all' && nextOptions.pinCounts.includes(Number(quickFilter.pinCount))
+          ? quickFilter.pinCount
+          : 'all',
+        shielded: quickFilter.shielded,
+        supplierNo: prev.supplierNo !== 'all' && !nextOptions.supplierNos.includes(prev.supplierNo)
+          ? 'all'
+          : prev.supplierNo,
         type: prev.type === 'receptacle' && !nextOptions.hasReceptacle ? 'all' : prev.type,
       };
     });
@@ -100,6 +180,7 @@ export function ConnectorPickerModal({
               <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
               <input
                 type="search"
+                autoFocus
                 value={filters.keyword}
                 onChange={(e) => setFilters((prev) => ({ ...prev, keyword: e.target.value }))}
                 placeholder="搜索连接器名称、料号、产品编号、编码或供应商..."
@@ -213,21 +294,43 @@ export function ConnectorPickerModal({
                 </button>
               )}
               <span className="text-slate-400">
-                匹配 {filteredConnectors.length} / 共 {options.scopedCount} 个候选物料
+                匹配 {rankedConnectors.length} / 共 {options.scopedCount} 个候选物料
               </span>
             </div>
           </div>
+
+          {recommendationTarget && (
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 px-0.5 pt-0.5">
+              <span className="inline-flex items-center gap-1">
+                <Sparkles className="h-3.5 w-3.5 text-blue-600 shrink-0" />
+                <span>已按{recommendationTarget.label}优先排序</span>
+              </span>
+              {quickFilter && (
+                <button
+                  type="button"
+                  onClick={handleToggleQuickFilter}
+                  className={`cursor-pointer rounded-md border px-2 py-0.5 text-[11px] font-medium transition ${
+                    isQuickFilterActive
+                      ? 'border-blue-600 bg-blue-50 text-blue-700'
+                      : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-blue-300 hover:text-blue-600'
+                  }`}
+                >
+                  {quickFilter.label}
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         {/* 物料列表 */}
         <div className="flex-1 overflow-y-auto p-3 space-y-2 max-h-[52vh]">
-          {filteredConnectors.length === 0 ? (
+          {rankedConnectors.length === 0 ? (
             <div className="py-12 text-center text-sm text-slate-400">
               <Filter className="mx-auto h-8 w-8 text-slate-300 mb-2" />
               未找到符合条件的连接器物料
             </div>
           ) : (
-            filteredConnectors.map((connector) => {
+            rankedConnectors.map(({ connector, match }) => {
               const selected = connector.id === selectedId;
               const supported = isSupportedConnector(connector);
               return (
@@ -256,10 +359,18 @@ export function ConnectorPickerModal({
                       </div>
                     )}
                     <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="text-sm font-semibold text-slate-800 truncate">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          title={connector.name}
+                          className="text-sm font-semibold text-slate-800 truncate"
+                        >
                           {connector.name}
                         </span>
+                        {match?.badge && (
+                          <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${BADGE_TONE_CLASSES[match.badge.tone]}`}>
+                            {match.badge.label}
+                          </span>
+                        )}
                         {supported ? (
                           <span className="shrink-0 rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
                             支持在线报价

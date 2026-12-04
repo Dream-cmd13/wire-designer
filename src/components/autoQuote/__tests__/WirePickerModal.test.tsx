@@ -335,6 +335,7 @@ describe('WirePickerModal filtering, ranking & rendering', () => {
     expect(html).toContain('已按当前连接器（4芯 · 屏蔽）优先排序');
     expect(html).toContain('仅看 4芯屏蔽');
     expect(html).toContain('完全匹配');
+    expect(html).toContain('title="UL2464 4芯屏蔽线"');
     expect(html).toContain('匹配 7 / 共 7 款线材');
   });
 });

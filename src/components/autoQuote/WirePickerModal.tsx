@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Cable, Check, RotateCcw, Search, Sparkles, X } from 'lucide-react';
 import { formatWireUlNumber } from '@/lib/canvasMaterials';
 import {
@@ -43,6 +43,17 @@ export function WirePickerModal({
   onClose,
 }: WirePickerModalProps) {
   const [filters, setFilters] = useState<WirePickerFilters>(DEFAULT_WIRE_PICKER_FILTERS);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
 
   const options = useMemo(
     () => getWirePickerOptions(wires, { jacketMaterial: filters.jacketMaterial }),
@@ -148,6 +159,7 @@ export function WirePickerModal({
               <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
               <input
                 type="search"
+                autoFocus
                 value={filters.keyword}
                 onChange={(e) => setFilters((prev) => ({ ...prev, keyword: e.target.value }))}
                 placeholder="搜索线材名称、型号、料号、芯数、AWG/mm²、屏蔽或标准..."
@@ -328,7 +340,10 @@ export function WirePickerModal({
                     )}
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-sm font-semibold text-slate-800 truncate">
+                        <span
+                          title={wire.name}
+                          className="text-sm font-semibold text-slate-800 truncate"
+                        >
                           {wire.name}
                         </span>
                         {match?.badge && (
@@ -352,7 +367,7 @@ export function WirePickerModal({
                           </span>
                         )}
                       </div>
-                      <p className="mt-0.5 text-xs text-slate-500 truncate">
+                      <p title={specSummary} className="mt-0.5 text-xs text-slate-500 truncate">
                         {specSummary}
                       </p>
                       {wire.model && (

@@ -44,6 +44,16 @@ interface AutoQuoteConfigFormProps {
   onOpenPicker: (type: 'connA' | 'connB' | 'wire') => void;
 }
 
+function formatConnectorCardSummary(conn: Connector): string {
+  return [
+    conn.model || conn.id,
+    conn.series,
+    `${conn.pinCount}P`,
+    conn.shielded === undefined ? '屏蔽未维护' : conn.shielded ? '屏蔽' : '非屏蔽',
+    conn.type === 'male' ? '公头' : conn.type === 'female' ? '母头' : '插座',
+  ].filter(Boolean).join(' · ');
+}
+
 function AutoQuoteConfigForm({
   form,
   effectiveForm,
@@ -62,6 +72,18 @@ function AutoQuoteConfigForm({
     connectorA: connA,
     connectorB: effectiveForm.endpointBType === 'connector' ? connB : undefined,
   });
+  const canCopyConnAToB = Boolean(
+    connA
+    && connA.id !== effectiveForm.connectorBId
+    && selection.connectorsB.some((item) => item.id === connA.id),
+  );
+  const connASummary = connA ? formatConnectorCardSummary(connA) : '';
+  const connBSummary = connB ? formatConnectorCardSummary(connB) : '';
+  const wireSummary = selectedWire
+    ? selectedWire.spec.kind === 'jacketed'
+      ? `${selectedWire.spec.coreCount}芯 · ${selectedWire.spec.awg ? `${selectedWire.spec.awg}AWG` : `${selectedWire.spec.conductorAreaMm2}mm²`} · ${selectedWire.spec.shielded ? '屏蔽' : '非屏蔽'} · OD${selectedWire.spec.outerDiameterMm ?? '-'}mm`
+      : `电子线 ${selectedWire.spec.awg}AWG`
+    : '';
 
   return (
     <>
@@ -90,9 +112,9 @@ function AutoQuoteConfigForm({
                 </div>
               )}
               <div className="min-w-0">
-                <p className="font-semibold text-slate-800 truncate">{connA.name}</p>
-                <p className="text-[11px] text-slate-500 truncate">
-                  {connA.model || connA.id} · {connA.pinCount}P · {connA.type === 'male' ? '公头' : connA.type === 'female' ? '母头' : '插座'}
+                <p title={connA.name} className="font-semibold text-slate-800 truncate">{connA.name}</p>
+                <p title={connASummary} className="text-[11px] text-slate-500 truncate">
+                  {connASummary}
                 </p>
               </div>
             </div>
@@ -158,7 +180,7 @@ function AutoQuoteConfigForm({
         {form.endpointBType === 'connector' && (
           <div className="mt-2 space-y-1.5">
             {connB ? (
-              <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50/80 p-2.5">
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/80 p-2.5">
                 <div className="flex items-center gap-2.5 min-w-0">
                   {connB.image ? (
                     <img
@@ -172,29 +194,51 @@ function AutoQuoteConfigForm({
                     </div>
                   )}
                   <div className="min-w-0">
-                    <p className="font-semibold text-slate-800 truncate">{connB.name}</p>
-                    <p className="text-[11px] text-slate-500 truncate">
-                      {connB.model || connB.id} · {connB.pinCount}P · {connB.type === 'male' ? '公头' : connB.type === 'female' ? '母头' : '插座'}
+                    <p title={connB.name} className="font-semibold text-slate-800 truncate">{connB.name}</p>
+                    <p title={connBSummary} className="text-[11px] text-slate-500 truncate">
+                      {connBSummary}
                     </p>
                   </div>
                 </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {canCopyConnAToB && connA && (
+                    <button
+                      type="button"
+                      onClick={() => onUpdate('connectorBId', connA.id)}
+                      className="cursor-pointer rounded-md bg-white border border-slate-200 px-2 py-1 text-xs font-medium text-slate-700 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-600"
+                    >
+                      同 A 端
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onOpenPicker('connB')}
+                    className="cursor-pointer rounded-md bg-white border border-slate-200 px-2 py-1 text-xs font-medium text-blue-600 hover:bg-blue-50"
+                  >
+                    更换
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2">
                 <button
                   type="button"
                   onClick={() => onOpenPicker('connB')}
-                  className="shrink-0 cursor-pointer rounded-md bg-white border border-slate-200 px-2 py-1 text-xs font-medium text-blue-600 hover:bg-blue-50"
+                  className="flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-dashed border-slate-300 py-3 text-slate-600 hover:border-blue-400 hover:bg-blue-50/50 hover:text-blue-600"
                 >
-                  更换
+                  <Database className="h-4 w-4" />
+                  <span>点击选择 B 端连接器物料</span>
                 </button>
+                {canCopyConnAToB && connA && (
+                  <button
+                    type="button"
+                    onClick={() => onUpdate('connectorBId', connA.id)}
+                    className="shrink-0 cursor-pointer rounded-lg border border-slate-200 bg-white px-3 py-3 text-xs font-medium text-slate-700 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-600"
+                  >
+                    同 A 端
+                  </button>
+                )}
               </div>
-            ) : (
-              <button
-                type="button"
-                onClick={() => onOpenPicker('connB')}
-                className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-dashed border-slate-300 py-3 text-slate-600 hover:border-blue-400 hover:bg-blue-50/50 hover:text-blue-600"
-              >
-                <Database className="h-4 w-4" />
-                <span>点击选择 B 端连接器物料</span>
-              </button>
             )}
           </div>
         )}
@@ -243,11 +287,9 @@ function AutoQuoteConfigForm({
                 </div>
               )}
               <div className="min-w-0">
-                <p className="font-semibold text-slate-800 truncate">{selectedWire.name}</p>
-                <p className="text-[11px] text-slate-500 truncate">
-                  {selectedWire.spec.kind === 'jacketed'
-                    ? `${selectedWire.spec.coreCount}芯 · ${selectedWire.spec.awg ? `${selectedWire.spec.awg}AWG` : `${selectedWire.spec.conductorAreaMm2}mm²`} · ${selectedWire.spec.shielded ? '屏蔽' : '非屏蔽'} · OD${selectedWire.spec.outerDiameterMm ?? '-'}mm`
-                    : `电子线 ${selectedWire.spec.awg}AWG`}
+                <p title={selectedWire.name} className="font-semibold text-slate-800 truncate">{selectedWire.name}</p>
+                <p title={wireSummary} className="text-[11px] text-slate-500 truncate">
+                  {wireSummary}
                 </p>
               </div>
             </div>
@@ -270,9 +312,18 @@ function AutoQuoteConfigForm({
           </button>
         )}
         {wireMismatchHint && (
-          <div className="rounded-lg bg-amber-50/80 px-2.5 py-2 text-[11px] text-amber-800 flex items-start gap-1.5 border border-amber-200/70">
-            <Info className="h-3.5 w-3.5 text-amber-600 shrink-0 mt-0.5" />
-            <span>{wireMismatchHint}</span>
+          <div className="rounded-lg bg-amber-50/80 px-2.5 py-2 text-[11px] text-amber-800 flex items-center justify-between gap-2 border border-amber-200/70">
+            <div className="flex items-start gap-1.5 min-w-0">
+              <Info className="h-3.5 w-3.5 text-amber-600 shrink-0 mt-0.5" />
+              <span>{wireMismatchHint}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => onOpenPicker('wire')}
+              className="shrink-0 cursor-pointer rounded bg-white border border-amber-200 px-2 py-0.5 text-[11px] font-medium text-amber-800 hover:bg-amber-100/70"
+            >
+              立即更换
+            </button>
           </div>
         )}
       </div>
@@ -637,6 +688,7 @@ export function AutoQuotePage() {
         title={pickerModal === 'connA' ? '选择 A 端连接器' : '选择 B 端连接器'}
         connectors={pickerModal === 'connA' ? catalog?.connectors || [] : selection.connectorsB}
         selectedId={pickerModal === 'connA' ? effectiveForm.connectorAId : effectiveForm.connectorBId}
+        referenceConnector={pickerModal === 'connB' ? connA : undefined}
         onSelect={(conn) => {
           if (pickerModal === 'connA') {
             handleUpdate('connectorAId', conn.id);

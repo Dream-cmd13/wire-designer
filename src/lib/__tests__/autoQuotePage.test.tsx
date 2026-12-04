@@ -636,6 +636,8 @@ describe('AutoQuotePage', () => {
     });
     const mismatchHtml = renderToStaticMarkup(<AutoQuotePage />);
     expect(mismatchHtml).toContain('当前线材为 8 芯非屏蔽，与连接器（4 芯 · 屏蔽）规格不同，可按需点击“更换”调整。');
+    expect(mismatchHtml).toContain('立即更换');
+    expect(mismatchHtml).toContain('M12-A-04P-M · M12 · 4P · 屏蔽 · 公头');
 
     useCatalogStore.setState({
       snapshot: {
@@ -646,5 +648,30 @@ describe('AutoQuotePage', () => {
     });
     const matchedHtml = renderToStaticMarkup(<AutoQuotePage />);
     expect(matchedHtml).not.toContain('规格不同，可按需点击“更换”调整');
+    expect(matchedHtml).not.toContain('同 A 端');
+  });
+
+  it('shows the copy-from-A shortcut button when B connector differs from A connector', () => {
+    hookHarness.states = [{
+      connectorAId: 'conn-m12',
+      endpointBType: 'connector',
+      connectorBId: 'conn-m8',
+      outerMoldSpecId: '',
+      innerMoldType: 'none',
+      wireResourceId: 'res-wire-1',
+      lengthMm: 1000,
+      quantity: 1000,
+    }];
+    hookHarness.index = 0;
+    hookHarness.active = true;
+    let tree: ReactNode;
+    try {
+      tree = AutoQuotePage();
+    } finally {
+      hookHarness.active = false;
+    }
+    const html = renderToStaticMarkup(tree);
+    expect(html).toContain('同 A 端');
+    expect(html).toContain('M8-A-03P-F · M8 · 3P · 非屏蔽 · 母头');
   });
 });

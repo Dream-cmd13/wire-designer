@@ -91,3 +91,136 @@ export function hasActivePickerFilters(filters: ConnectorPickerFilters): boolean
     || filters.supplierNo !== 'all'
   );
 }
+
+export interface ConnectorRecommendationQuickFilter {
+  label: string;
+  family: ConnectorFamilyFilter;
+  series: string;
+  pinCount: string;
+  shielded: ConnectorPickerFilters['shielded'];
+}
+
+export interface ConnectorRecommendationTarget {
+  label: string;
+  quickFilter: ConnectorRecommendationQuickFilter | null;
+}
+
+export interface ConnectorMatchBadge {
+  label: string;
+  tone: 'emerald' | 'blue' | 'slate';
+}
+
+export interface RankedPickerConnector {
+  connector: Connector;
+  match: { badge: ConnectorMatchBadge | null } | null;
+}
+
+export function deriveConnectorRecommendationTarget(
+  referenceConnector?: Connector,
+): ConnectorRecommendationTarget | null {
+  if (!referenceConnector) return null;
+
+  const family = getConnectorFamily(referenceConnector);
+  const seriesLabel = referenceConnector.series || family || '';
+  const pinLabel = Number.isInteger(referenceConnector.pinCount) && referenceConnector.pinCount > 0
+    ? `${referenceConnector.pinCount}P`
+    : '';
+  const shieldLabel = typeof referenceConnector.shielded === 'boolean'
+    ? (referenceConnector.shielded ? '屏蔽' : '非屏蔽')
+    : '';
+
+  const summaryParts = [seriesLabel, pinLabel, shieldLabel].filter(Boolean);
+  if (summaryParts.length === 0) return null;
+
+  const quickParts = [seriesLabel, pinLabel, shieldLabel].filter(Boolean);
+  const quickFilter: ConnectorRecommendationQuickFilter | null = quickParts.length > 0
+    ? {
+        label: `仅看 ${quickParts.join(' ')}`,
+        family: family ?? 'all',
+        series: referenceConnector.series || 'all',
+        pinCount: pinLabel ? String(referenceConnector.pinCount) : 'all',
+        shielded: typeof referenceConnector.shielded === 'boolean'
+          ? (referenceConnector.shielded ? 'shielded' : 'unshielded')
+          : 'all',
+      }
+    : null;
+
+  return {
+    label: `A端（${summaryParts.join(' · ')}）`,
+    quickFilter,
+  };
+}
+
+export function rankPickerConnectors(
+  connectors: Connector[],
+  referenceConnector?: Connector,
+): RankedPickerConnector[] {
+  if (!referenceConnector) {
+    return connectors.map((connector) => ({ connector, match: null }));
+  }
+
+  const refFamily = getConnectorFamily(referenceConnector);
+  const preferredType: Connector['type'] | null = referenceConnector.type === 'male'
+    ? 'female'
+    : referenceConnector.type === 'female'
+      ? 'male'
+      : null;
+
+  const scored = connectors.map((connector, index) => {
+    const pinTier = connector.pinCount === referenceConnector.pinCount ? 0 : 1;
+    const seriesTier = referenceConnector.series && connector.series === referenceConnector.series
+      ? 0
+      : refFamily && getConnectorFamily(connector) === refFamily
+        ? 1
+        : 2;
+    const shieldTier = typeof referenceConnector.shielded === 'boolean'
+      ? (connector.shielded === referenceConnector.shielded ? 0 : 1)
+      : 0;
+    const genderTier = !preferredType
+      ? 0
+      : connector.type === preferredType
+        ? 0
+        : connector.type === referenceConnector.type
+          ? 1
+          : 2;
+    const pinDistance = Math.abs(connector.pinCount - referenceConnector.pinCount);
+
+    let badge: ConnectorMatchBadge | null = null;
+    if (pinTier === 0 && seriesTier === 0 && shieldTier === 0) {
+      badge = preferredType && genderTier === 0
+        ? { label: '对插推荐', tone: 'emerald' }
+        : { label: '同规格匹配', tone: 'emerald' };
+    } else if (pinTier === 0 && seriesTier === 0) {
+      badge = { label: '同编码同芯', tone: 'blue' };
+    } else if (pinTier === 0) {
+      badge = { label: `${referenceConnector.pinCount}芯匹配`, tone: 'blue' };
+    } else if (seriesTier === 0) {
+      badge = { label: '同系列', tone: 'slate' };
+    }
+
+    return {
+      connector,
+      index,
+      pinTier,
+      seriesTier,
+      shieldTier,
+      genderTier,
+      pinDistance,
+      badge,
+    };
+  });
+
+  scored.sort((a, b) => (
+    a.pinTier - b.pinTier
+    || a.seriesTier - b.seriesTier
+    || a.shieldTier - b.shieldTier
+    || a.genderTier - b.genderTier
+    || a.pinDistance - b.pinDistance
+    || a.index - b.index
+  ));
+
+  return scored.map(({ connector, badge }) => ({
+    connector,
+    match: { badge },
+  }));
+}
