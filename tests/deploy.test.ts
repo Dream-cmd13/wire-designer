@@ -28,7 +28,8 @@ function fixture(mode: 'success' | 'health-failure' | 'bad-hash' | 'well-known')
   writeFileSync(join(base, 'bin/curl'), mode === 'health-failure' ? '#!/bin/bash\nexit 22\n' :
     '#!/bin/bash\nwhile [[ "$1" != "-o" ]]; do shift; done\nprintf "new page" > "$2"\n', { mode: 0o755 })
   const archive = join(base, `.deploy-${id}.tar.gz`)
-  const packed = spawnSync('tar', ['-czf', archive, '-C', join(base, 'payload'), '.'])
+  // 归档参数使用相对 cwd 的文件名：Git 自带的 GNU tar 会把 -f 中的 "C:" 当成远程主机名
+  const packed = spawnSync('tar', ['-czf', `.deploy-${id}.tar.gz`, '-C', join(base, 'payload'), '.'], { cwd: base })
   expect(packed.status).toBe(0)
   const hash = mode === 'bad-hash' ? '0'.repeat(64) : createHash('sha256').update(readFileSync(archive)).digest('hex')
   const result = spawnSync(bash, ['-c', 'export PATH="$1/bin:$PATH"; bash "$2" "$1" "$3" "$4"', '--',

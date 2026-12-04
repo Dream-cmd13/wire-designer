@@ -2,7 +2,7 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { loadEnv } from 'vite'
@@ -117,7 +117,8 @@ function prepareRelease(dryRun) {
     mkdirSync(dirname(directory), { recursive: true })
     mkdirSync(directory)
     const archive = join(directory, 'dist.tar.gz')
-    run('tar', ['-czf', archive, '-C', join(root, 'dist'), '.'])
+    // 归档参数使用相对 root 的路径：Git 自带的 GNU tar 会把 -f 中的 "C:"/"D:" 当成远程主机名
+    run('tar', ['-czf', relative(root, archive), '-C', join(root, 'dist'), '.'])
     if (environment !== buildEnvironment()) throw new Error('构建环境在检查期间发生变化，请重新构建')
     const finalSource = JSON.stringify(source) === JSON.stringify(releaseSource()) ? source : null
     const manifest = writeRelease(directory, { id, source: finalSource, environment })
