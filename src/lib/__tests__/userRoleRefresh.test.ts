@@ -15,6 +15,8 @@ vi.mock('@/lib/supabaseClient', () => ({ supabase: {
   },
 } }));
 import { useUserStore } from '@/stores/userStore';
+import { ANONYMOUS_REQUEST_QUOTE_SCOPE, clearTabDrafts, loadAutoQuoteDraft, loadRequestQuoteDraft, saveAutoQuoteDraft } from '@/lib/tabDraftStorage';
+import { DEFAULT_AUTO_QUOTE_FORM } from '@/lib/autoQuote';
 
 let cleanup: (() => void) | undefined;
 beforeEach(() => {
@@ -65,6 +67,32 @@ it('clears a forced change only when the server confirms it', async () => {
 it('reads the server-owned first-login flag from the authenticated user', () => {
   mocks.callback?.('SIGNED_IN', { user: { id: 'new', email: 'new@test', user_metadata: {}, app_metadata: { must_change_password: true }, created_at: '2026-01-01' } });
   expect(useUserStore.getState().currentUser?.mustChangePassword).toBe(true);
+});
+
+it('keeps the anonymous request-quote draft when auth initializes without a session after refresh', () => {
+  const map = new Map<string, string>();
+  const storage = {
+    getItem: (key: string) => map.get(key) ?? null,
+    setItem: (key: string, value: string) => { map.set(key, value); },
+    removeItem: (key: string) => { map.delete(key); },
+  };
+  vi.stubGlobal('sessionStorage', storage);
+  vi.stubGlobal('window', { addEventListener: vi.fn(), removeEventListener: vi.fn(), sessionStorage: storage });
+  clearTabDrafts();
+  saveAutoQuoteDraft('engineer', { ...DEFAULT_AUTO_QUOTE_FORM, lengthMm: 1800 });
+  // 刷新后内存为空，仅 sessionStorage 中保留匿名询价草稿
+  map.set('whd_request_quote_draft_v1', JSON.stringify({
+    v: 1,
+    scopeKey: ANONYMOUS_REQUEST_QUOTE_SCOPE,
+    fields: { name: '访客', phone: '', email: '', company: '', demand: '匿名询价 20 条 M8 线', kind: '' },
+  }));
+
+  mocks.callback?.('INITIAL_SESSION', null);
+
+  expect(useUserStore.getState().currentUser).toBeNull();
+  expect(loadRequestQuoteDraft(ANONYMOUS_REQUEST_QUOTE_SCOPE)?.fields.demand).toBe('匿名询价 20 条 M8 线');
+  expect(loadAutoQuoteDraft('engineer')).toBeNull();
+  clearTabDrafts();
 });
 
 it('does not release the password gate on an unrecognized server response', async () => {

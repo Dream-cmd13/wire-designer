@@ -2,6 +2,7 @@ import { useRef, useState, type ChangeEvent, type DragEvent, type FormEvent } fr
 import { ArrowRight, CheckCircle2, Loader2, RotateCcw, Upload, X } from 'lucide-react';
 import { QuoteSubmissionError, sendQuoteRequest } from '@/lib/quoteRequests';
 import {
+  ANONYMOUS_REQUEST_QUOTE_SCOPE,
   EMPTY_REQUEST_QUOTE_FIELDS,
   clearRequestQuoteDraft,
   loadRequestQuoteDraft,
@@ -26,7 +27,7 @@ const fieldErrorClass = 'mt-1 text-xs leading-5 text-red-700';
 const buttonClass = 'inline-flex items-center justify-center gap-2 rounded-md px-4 py-2.5 text-sm font-semibold disabled:opacity-60';
 
 export default function RequestQuotePage() {
-  const scopeKey = useUserStore((state) => state.currentUser?.id) ?? 'anonymous';
+  const scopeKey = useUserStore((state) => state.currentUser?.id) ?? ANONYMOUS_REQUEST_QUOTE_SCOPE;
   const initialDraft = loadRequestQuoteDraft(scopeKey);
   const [fields, setFields] = useState<RequestQuoteDraftFields>(
     initialDraft?.fields ?? EMPTY_REQUEST_QUOTE_FIELDS,

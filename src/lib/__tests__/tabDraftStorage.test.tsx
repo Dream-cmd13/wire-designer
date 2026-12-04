@@ -3,7 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_AUTO_QUOTE_FORM } from '@/lib/autoQuote';
 import {
   clearAutoQuoteDraft,
+  ANONYMOUS_REQUEST_QUOTE_SCOPE,
   clearRequestQuoteDraft,
+  clearSignedInTabDrafts,
   clearTabDrafts,
   EMPTY_REQUEST_QUOTE_FIELDS,
   loadAutoQuoteDraft,
@@ -207,5 +209,36 @@ describe('tabDraftStorage & page draft restoration', () => {
     useUserStore.setState({ currentUser: null, authReady: true });
     const anonHtml = renderToStaticMarkup(<RequestQuotePage />);
     expect(anonHtml).not.toContain('清空草稿');
+  });
+
+  it('keeps the anonymous request-quote draft on auth reset while clearing signed-in drafts', () => {
+    const storage = createMemoryStorage();
+    vi.stubGlobal('sessionStorage', storage);
+
+    saveRequestQuoteDraft(ANONYMOUS_REQUEST_QUOTE_SCOPE, {
+      fields: { ...EMPTY_REQUEST_QUOTE_FIELDS, name: '访客', demand: '匿名询价 20 条 M8 线' },
+      files: [],
+    });
+    saveAutoQuoteDraft('user-a', { ...DEFAULT_AUTO_QUOTE_FORM, lengthMm: 1800 });
+
+    // 模拟刷新：内存清空，仅 sessionStorage 中保留匿名草稿
+    const rawAnon = storage.getItem('whd_request_quote_draft_v1');
+    expect(rawAnon).toBeTruthy();
+    clearRequestQuoteDraft(ANONYMOUS_REQUEST_QUOTE_SCOPE);
+    storage.setItem('whd_request_quote_draft_v1', rawAnon!);
+
+    // 认证初始化无会话时触发的清理不应抹掉匿名草稿
+    clearSignedInTabDrafts();
+    expect(loadAutoQuoteDraft('user-a')).toBeNull();
+    expect(loadRequestQuoteDraft(ANONYMOUS_REQUEST_QUOTE_SCOPE)?.fields.demand).toBe('匿名询价 20 条 M8 线');
+
+    // 登录用户的询价草稿在身份变化时仍被清除
+    saveRequestQuoteDraft('user-a', {
+      fields: { ...EMPTY_REQUEST_QUOTE_FIELDS, demand: 'A 的询价' },
+      files: [],
+    });
+    clearSignedInTabDrafts();
+    expect(loadRequestQuoteDraft('user-a')).toBeNull();
+    expect(storage.getItem('whd_request_quote_draft_v1')).toBeNull();
   });
 });

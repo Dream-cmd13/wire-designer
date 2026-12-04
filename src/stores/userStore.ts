@@ -4,7 +4,7 @@ import { supabase } from '@/lib/supabaseClient';
 import { clearCatalogCache } from '@/lib/catalogCache';
 import { clearCatalogImageCache } from '@/lib/catalogImageUrl';
 import { clearStorageSignedUrlCache } from '@/lib/storageSignedUrl';
-import { clearTabDrafts } from '@/lib/tabDraftStorage';
+import { clearSignedInTabDrafts } from '@/lib/tabDraftStorage';
 import type { User } from '@/types/user';
 import { usePriceStore } from './priceStore';
 import { useFinishedHarnessStore } from './finishedHarnessStore';
@@ -22,7 +22,7 @@ interface UserState {
 const LOCAL_EMAIL_DOMAIN = '@local.app';
 
 function clearSignedAssetCaches(): void {
-  clearTabDrafts();
+  clearSignedInTabDrafts();
   clearCatalogCache();
   clearCatalogImageCache();
   if (supabase) {

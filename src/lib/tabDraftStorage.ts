@@ -282,3 +282,33 @@ export function clearTabDrafts(): void {
   clearAutoQuoteDraft();
   clearRequestQuoteDraft();
 }
+
+export const ANONYMOUS_REQUEST_QUOTE_SCOPE = 'anonymous';
+
+/**
+ * 账号身份变化（初始化无会话、退出、换号、角色变化）时调用。
+ * 只清除登录用户的草稿，保留匿名询价草稿：草稿读取时按 scopeKey/userId 隔离，
+ * 匿名草稿不会被其他账号读到；若一并清除，匿名访客刷新时认证初始化会抹掉刚写入的草稿。
+ */
+export function clearSignedInTabDrafts(): void {
+  clearAutoQuoteDraft();
+  for (const key of [...requestQuoteMemory.keys()]) {
+    if (key !== ANONYMOUS_REQUEST_QUOTE_SCOPE) requestQuoteMemory.delete(key);
+  }
+  const storage = getSessionStorage();
+  if (!storage) return;
+  try {
+    const raw = storage.getItem(REQUEST_QUOTE_DRAFT_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Partial<StoredRequestQuoteDraft>;
+    if (parsed.scopeKey !== ANONYMOUS_REQUEST_QUOTE_SCOPE) {
+      storage.removeItem(REQUEST_QUOTE_DRAFT_KEY);
+    }
+  } catch {
+    try {
+      storage.removeItem(REQUEST_QUOTE_DRAFT_KEY);
+    } catch {
+      // ignore
+    }
+  }
+}
