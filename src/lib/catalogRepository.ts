@@ -19,7 +19,71 @@ import type { Connector, OvermoldSpec } from '@/types/harness';
 
 export type { CatalogWire } from '@/types/catalog';
 
+export interface LoadCatalogSnapshotOptions {
+  deferImages?: boolean;
+  onImagesReady?: (snapshot: CatalogSnapshot) => void;
+}
+
 type CatalogItemOf<K extends CatalogItemKind> = Extract<CatalogItemRow, { kind: K }>;
+
+const SNAPSHOT_KINDS = ['connector', 'wire', 'overmold'] as const;
+
+function mapConnectorBase(item: CatalogItemOf<'connector'>): Connector {
+  return {
+    id: item.code,
+    resourceItemId: item.id,
+    name: item.name,
+    model: item.model,
+    supplierNo: item.supplier_no ?? undefined,
+    resourceGroup: item.resource_group,
+    description: item.description,
+    series: item.spec.series,
+    pinCount: item.spec.pinCount,
+    rowCount: item.spec.rowCount,
+    pitch: item.spec.pitchMm,
+    type: item.spec.connectorType,
+    pinLabels: [...item.spec.pinLabels],
+    imageVariants: {},
+    housingMaterial: item.spec.housingMaterial,
+    contactMaterial: item.spec.contactMaterial,
+    nutMaterial: item.spec.nutMaterial,
+    shielded: item.spec.shielded,
+    ratedVoltageV: item.spec.ratedVoltageV,
+    ratedCurrentA: item.spec.ratedCurrentA,
+    temperatureRangeC: item.spec.temperatureRangeC
+      ? { ...item.spec.temperatureRangeC }
+      : undefined,
+    ingressProtection: item.spec.ingressProtection,
+    flammabilityRating: item.spec.flammabilityRating,
+    matingCyclesMin: item.spec.matingCyclesMin,
+  };
+}
+
+function mapWireBase(item: CatalogItemOf<'wire'>): CatalogWire {
+  return {
+    id: item.code,
+    resourceItemId: item.id,
+    name: item.name,
+    model: item.model,
+    supplierNo: item.supplier_no ?? undefined,
+    resourceGroup: item.resource_group,
+    description: item.description,
+    spec: wireSpec(item),
+  };
+}
+
+function mapOvermoldBase(item: CatalogItemOf<'overmold'>): OvermoldSpec {
+  return {
+    id: item.code,
+    resourceItemId: item.id,
+    name: item.name,
+    outerMaterial: item.spec.outerMaterial,
+    outerHardness: item.spec.outerHardness,
+    outerForm: item.spec.outerForm,
+    innerMaterial: item.spec.innerMaterial,
+    innerForm: item.spec.innerForm,
+  };
+}
 
 export class CatalogRepositoryError extends Error {
   constructor(message: string) {
@@ -113,6 +177,20 @@ export class CatalogRepository {
     return this.client;
   }
 
+  private parseCatalogRow(value: unknown, fallbackLabel: string): CatalogItemRow {
+    try {
+      return parseCatalogItemRow(value);
+    } catch (cause) {
+      if (cause instanceof CatalogItemError) {
+        const label = value && typeof value === 'object' && 'name' in value
+          ? String(value.name)
+          : fallbackLabel;
+        throw new CatalogRepositoryError(`目录数据无效: ${label}`);
+      }
+      throw cause;
+    }
+  }
+
   private async items<K extends CatalogItemKind>(kind: K): Promise<Array<CatalogItemOf<K>>> {
     await this.requireSession();
     const { data, error } = await this.requireClient()
@@ -124,20 +202,34 @@ export class CatalogRepository {
     if (error) throw new CatalogRepositoryError(error.message);
 
     return (data ?? []).map((value) => {
-      try {
-        const item = parseCatalogItemRow(value);
-        if (item.kind !== kind) throw new CatalogItemError('目录类型与查询条件不一致。');
-        return item as CatalogItemOf<K>;
-      } catch (cause) {
-        if (cause instanceof CatalogItemError) {
-          const label = value && typeof value === 'object' && 'name' in value
-            ? String(value.name)
-            : kind;
-          throw new CatalogRepositoryError(`目录数据无效: ${label}`);
-        }
-        throw cause;
-      }
+      const item = this.parseCatalogRow(value, kind);
+      if (item.kind !== kind) throw new CatalogRepositoryError('目录类型与查询条件不一致。');
+      return item as CatalogItemOf<K>;
     });
+  }
+
+  private async snapshotItems() {
+    await this.requireSession();
+    const { data, error } = await this.requireClient()
+      .from('catalog_items')
+      .select(CATALOG_ITEM_COLUMNS)
+      .in('kind', [...SNAPSHOT_KINDS])
+      .order('sort_order')
+      .order('name');
+    if (error) throw new CatalogRepositoryError(error.message);
+
+    const connectors: Array<CatalogItemOf<'connector'>> = [];
+    const wires: Array<CatalogItemOf<'wire'>> = [];
+    const overmolds: Array<CatalogItemOf<'overmold'>> = [];
+
+    for (const value of data ?? []) {
+      const item = this.parseCatalogRow(value, 'snapshot');
+      if (item.kind === 'connector') connectors.push(item);
+      else if (item.kind === 'wire') wires.push(item);
+      else if (item.kind === 'overmold') overmolds.push(item);
+    }
+
+    return { connectors, wires, overmolds };
   }
 
   private async imageUrl(path: string | null): Promise<string | undefined> {
@@ -157,82 +249,111 @@ export class CatalogRepository {
     return Object.fromEntries(entries.filter((entry): entry is readonly [string, string] => entry !== null));
   }
 
+  private async hydrateConnectors(
+    baseList: Connector[],
+    rawItems: Array<CatalogItemOf<'connector'>>,
+  ): Promise<{ items: Connector[]; hasImages: boolean }> {
+    let hasImages = false;
+    const items = await Promise.all(baseList.map(async (base, index) => {
+      const raw = rawItems[index];
+      const [image, imageVariants] = await Promise.all([
+        this.imageUrl(raw.image_path),
+        this.imageVariants(raw.image_variants),
+      ]);
+      if (image || Object.keys(imageVariants).length > 0) hasImages = true;
+      return { ...base, imageVariants, image };
+    }));
+    return { items, hasImages };
+  }
+
+  private async hydrateWires(
+    baseList: CatalogWire[],
+    rawItems: Array<CatalogItemOf<'wire'>>,
+  ): Promise<{ items: CatalogWire[]; hasImages: boolean }> {
+    let hasImages = false;
+    const items = await Promise.all(baseList.map(async (base, index) => {
+      const image = await this.imageUrl(rawItems[index].image_path);
+      if (image) hasImages = true;
+      return { ...base, image };
+    }));
+    return { items, hasImages };
+  }
+
+  private async hydrateOvermolds(
+    baseList: OvermoldSpec[],
+    rawItems: Array<CatalogItemOf<'overmold'>>,
+  ): Promise<{ items: OvermoldSpec[]; hasImages: boolean }> {
+    let hasImages = false;
+    const items = await Promise.all(baseList.map(async (base, index) => {
+      const image = await this.imageUrl(rawItems[index].image_path);
+      if (image) hasImages = true;
+      return { ...base, image };
+    }));
+    return { items, hasImages };
+  }
+
+  private async hydrateSnapshotImages(
+    baseSnapshot: CatalogSnapshot,
+    grouped: {
+      connectors: Array<CatalogItemOf<'connector'>>;
+      wires: Array<CatalogItemOf<'wire'>>;
+      overmolds: Array<CatalogItemOf<'overmold'>>;
+    },
+  ): Promise<{ snapshot: CatalogSnapshot; hasImages: boolean }> {
+    const [connectors, wires, overmolds] = await Promise.all([
+      this.hydrateConnectors(baseSnapshot.connectors, grouped.connectors),
+      this.hydrateWires(baseSnapshot.wires, grouped.wires),
+      this.hydrateOvermolds(baseSnapshot.overmolds, grouped.overmolds),
+    ]);
+    return {
+      hasImages: connectors.hasImages || wires.hasImages || overmolds.hasImages,
+      snapshot: {
+        ...baseSnapshot,
+        connectors: connectors.items,
+        wires: wires.items,
+        overmolds: overmolds.items,
+      },
+    };
+  }
+
   async listConnectors(): Promise<Connector[]> {
     const items = await this.items('connector');
-    return Promise.all(items.map(async (item) => ({
-      id: item.code,
-      resourceItemId: item.id,
-      name: item.name,
-      model: item.model,
-      supplierNo: item.supplier_no ?? undefined,
-      resourceGroup: item.resource_group,
-      description: item.description,
-      series: item.spec.series,
-      pinCount: item.spec.pinCount,
-      rowCount: item.spec.rowCount,
-      pitch: item.spec.pitchMm,
-      type: item.spec.connectorType,
-      pinLabels: [...item.spec.pinLabels],
-      imageVariants: await this.imageVariants(item.image_variants),
-      housingMaterial: item.spec.housingMaterial,
-      contactMaterial: item.spec.contactMaterial,
-      nutMaterial: item.spec.nutMaterial,
-      shielded: item.spec.shielded,
-      ratedVoltageV: item.spec.ratedVoltageV,
-      ratedCurrentA: item.spec.ratedCurrentA,
-      temperatureRangeC: item.spec.temperatureRangeC
-        ? { ...item.spec.temperatureRangeC }
-        : undefined,
-      ingressProtection: item.spec.ingressProtection,
-      flammabilityRating: item.spec.flammabilityRating,
-      matingCyclesMin: item.spec.matingCyclesMin,
-      image: await this.imageUrl(item.image_path),
-    } satisfies Connector)));
+    return (await this.hydrateConnectors(items.map(mapConnectorBase), items)).items;
   }
 
   async listWires(): Promise<CatalogWire[]> {
     const items = await this.items('wire');
-    return Promise.all(items.map(async (item) => ({
-      id: item.code,
-      resourceItemId: item.id,
-      name: item.name,
-      model: item.model,
-      supplierNo: item.supplier_no ?? undefined,
-      resourceGroup: item.resource_group,
-      description: item.description,
-      spec: wireSpec(item),
-      image: await this.imageUrl(item.image_path),
-    })));
+    return (await this.hydrateWires(items.map(mapWireBase), items)).items;
   }
 
   async listOvermolds(): Promise<OvermoldSpec[]> {
     const items = await this.items('overmold');
-    return Promise.all(items.map(async (item) => ({
-      id: item.code,
-      resourceItemId: item.id,
-      name: item.name,
-      outerMaterial: item.spec.outerMaterial,
-      outerHardness: item.spec.outerHardness,
-      outerForm: item.spec.outerForm,
-      innerMaterial: item.spec.innerMaterial,
-      innerForm: item.spec.innerForm,
-      image: await this.imageUrl(item.image_path),
-    } satisfies OvermoldSpec)));
+    return (await this.hydrateOvermolds(items.map(mapOvermoldBase), items)).items;
   }
 
-  async loadSnapshot(): Promise<CatalogSnapshot> {
-    const [connectors, wires, overmolds] = await Promise.all([
-      this.listConnectors(),
-      this.listWires(),
-      this.listOvermolds(),
-    ]);
-    return {
-      connectors,
-      wires,
-      overmolds,
+  async loadSnapshot(options?: LoadCatalogSnapshotOptions): Promise<CatalogSnapshot> {
+    const grouped = await this.snapshotItems();
+    const baseSnapshot: CatalogSnapshot = {
+      connectors: grouped.connectors.map(mapConnectorBase),
+      wires: grouped.wires.map(mapWireBase),
+      overmolds: grouped.overmolds.map(mapOvermoldBase),
       ...staticCatalogOptions(),
       loadedAt: Date.now(),
     };
+
+    if (options?.deferImages) {
+      void this.hydrateSnapshotImages(baseSnapshot, grouped)
+        .then(({ snapshot: hydrated, hasImages }) => {
+          if (hasImages) {
+            options.onImagesReady?.(hydrated);
+          }
+        })
+        .catch(() => undefined);
+      return baseSnapshot;
+    }
+
+    const { snapshot: hydrated } = await this.hydrateSnapshotImages(baseSnapshot, grouped);
+    return hydrated;
   }
 }
 

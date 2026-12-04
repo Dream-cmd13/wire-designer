@@ -17,6 +17,10 @@ function fakeClient(
           rows = rows.filter((item) => item[column] === value);
           return query;
         },
+        in: (column: string, values: unknown[]) => {
+          rows = rows.filter((item) => values.includes(item[column]));
+          return query;
+        },
         order: () => query,
         then: (resolve: (value: { data: unknown[]; error: null }) => unknown) =>
           Promise.resolve({ data: rows, error: null }).then(resolve),
@@ -49,7 +53,7 @@ describe('CatalogRepository', () => {
 
     const snapshot = await repository.loadSnapshot();
 
-    expect(queries).toEqual(['catalog_items', 'catalog_items', 'catalog_items']);
+    expect(queries).toEqual(['catalog_items']);
     expect(snapshot.wireColors).toHaveLength(14);
     expect(snapshot.leadTimeOptions.map((option) => option.id))
       .toEqual(['standard']);
@@ -225,5 +229,60 @@ describe('CatalogRepository', () => {
       innerMaterial: '低密度透明PE',
       innerForm: 'straight',
     })]);
+  });
+
+  it('returns text catalog immediately when deferImages is enabled and hydrates images asynchronously', async () => {
+    let resolveImage!: (value: { data: { signedUrl: string } | null; error: null }) => void;
+    const pendingImage = new Promise<{ data: { signedUrl: string } | null; error: null }>((resolve) => {
+      resolveImage = resolve;
+    });
+    const client = {
+      from: () => {
+        const rows = [{
+          id: 'connector-deferred',
+          kind: 'connector',
+          code: 'm12-deferred',
+          name: 'M12 异步图',
+          model: 'M12-DEF',
+          ...common,
+          image_path: 'connector/deferred.png',
+          spec: { connectorType: 'male', pinCount: 4, pinLabels: ['1', '2', '3', '4'] },
+        }];
+        const query = {
+          select: () => query,
+          in: () => query,
+          order: () => query,
+          then: (resolve: (value: { data: unknown[]; error: null }) => unknown) =>
+            Promise.resolve({ data: rows, error: null }).then(resolve),
+        };
+        return query;
+      },
+      storage: {
+        from: () => ({
+          createSignedUrl: () => pendingImage,
+        }),
+      },
+    } as unknown as SupabaseClient;
+
+    const repository = new CatalogRepository(client);
+    let hydratedSnapshot: Awaited<ReturnType<CatalogRepository['loadSnapshot']>> | null = null;
+    const baseSnapshot = await repository.loadSnapshot({
+      deferImages: true,
+      onImagesReady: (hydrated) => {
+        hydratedSnapshot = hydrated;
+      },
+    });
+
+    expect(baseSnapshot.connectors[0].name).toBe('M12 异步图');
+    expect(baseSnapshot.connectors[0].image).toBeUndefined();
+    expect(hydratedSnapshot).toBeNull();
+
+    resolveImage({ data: { signedUrl: 'https://assets.example/deferred.png' }, error: null });
+    await Promise.resolve();
+    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(hydratedSnapshot).not.toBeNull();
+    expect(hydratedSnapshot!.connectors[0].image).toBe('https://assets.example/deferred.png');
   });
 });

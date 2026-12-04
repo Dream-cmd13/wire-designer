@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import type { User as SupabaseAuthUser } from '@supabase/supabase-js';
 import { supabase } from '@/lib/supabaseClient';
+import { clearCatalogCache } from '@/lib/catalogCache';
 import { clearCatalogImageCache } from '@/lib/catalogImageUrl';
 import { clearStorageSignedUrlCache } from '@/lib/storageSignedUrl';
 import type { User } from '@/types/user';
@@ -20,6 +21,7 @@ interface UserState {
 const LOCAL_EMAIL_DOMAIN = '@local.app';
 
 function clearSignedAssetCaches(): void {
+  clearCatalogCache();
   clearCatalogImageCache();
   if (supabase) {
     // 清掉成品图纸与 DWG 图纸的签名 URL 缓存

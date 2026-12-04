@@ -1,5 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getCatalogSnapshot } from '@/lib/catalogRuntime';
+import { readCatalogCache, writeCatalogCache } from '@/lib/catalogCache';
 
 const mocks = vi.hoisted(() => ({
   loadSnapshot: vi.fn(),
@@ -132,6 +133,10 @@ describe('session data reset', () => {
     expect(usePriceStore.getState().loading).toBe(false);
   });
 
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
   it('drops an in-flight finished harness response that resolves after reset', async () => {
     const pending = deferred<unknown>();
     mocks.finishedList.mockReturnValue(pending.promise);
@@ -143,5 +148,78 @@ describe('session data reset', () => {
 
     expect(useFinishedHarnessStore.getState().items).toEqual([]);
     expect(useFinishedHarnessStore.getState().loading).toBe(false);
+  });
+
+  it('hydrates immediately from cached catalog for eligible user, refreshes in background, and clears on reset', async () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => { store.set(key, value); },
+      removeItem: (key: string) => { store.delete(key); },
+    });
+
+    const cachedSnapshot = {
+      connectors: [{ id: 'c1', name: '缓存连接器', pinCount: 4, type: 'male' as const, pinLabels: ['1', '2', '3', '4'], image: 'blob:stale' }],
+      wires: [],
+      overmolds: [],
+      wireColors: [],
+      leadTimeOptions: [],
+      protectionOptions: [],
+      pricingRules: [],
+      quantityDiscountRules: [],
+      loadedAt: Date.now(),
+    };
+    writeCatalogCache('engineer', cachedSnapshot);
+    expect(readCatalogCache('engineer')?.connectors[0].image).toBeUndefined();
+
+    // 强制改密用户不允许命中缓存
+    useUserStore.setState({
+      currentUser: { id: 'engineer', name: '工程师', email: 'engineer@test', createdAt: 1, role: 'engineer', mustChangePassword: true },
+    });
+    const pendingBlocked = deferred<unknown>();
+    mocks.loadSnapshot.mockReturnValue(pendingBlocked.promise);
+    const blockedTask = useCatalogStore.getState().initialize();
+    expect(useCatalogStore.getState().status).toBe('loading');
+    useCatalogStore.getState().reset();
+    pendingBlocked.resolve(cachedSnapshot);
+    await blockedTask;
+
+    // 正常登录用户命中缓存秒开，并在后台刷新完成后替换快照
+    writeCatalogCache('engineer', cachedSnapshot);
+    useUserStore.setState({
+      currentUser: { id: 'engineer', name: '工程师', email: 'engineer@test', createdAt: 1, role: 'engineer', mustChangePassword: false },
+    });
+    const pendingRefresh = deferred<unknown>();
+    let capturedOnImagesReady: ((hydrated: unknown) => void) | undefined;
+    mocks.loadSnapshot.mockImplementation((opts?: { onImagesReady?: (hydrated: unknown) => void }) => {
+      capturedOnImagesReady = opts?.onImagesReady;
+      return pendingRefresh.promise;
+    });
+
+    await useCatalogStore.getState().initialize();
+    expect(useCatalogStore.getState().status).toBe('ready');
+    expect(useCatalogStore.getState().refreshing).toBe(true);
+    expect(useCatalogStore.getState().snapshot?.connectors[0].name).toBe('缓存连接器');
+
+    const freshSnapshot = {
+      ...cachedSnapshot,
+      connectors: [{ ...cachedSnapshot.connectors[0], name: '最新连接器', image: undefined }],
+      loadedAt: Date.now(),
+    };
+    pendingRefresh.resolve(freshSnapshot);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(useCatalogStore.getState().refreshing).toBe(false);
+    expect(useCatalogStore.getState().snapshot?.connectors[0].name).toBe('最新连接器');
+
+    // reset 后清理缓存且迟到的图片回调不回填
+    useCatalogStore.getState().reset();
+    expect(readCatalogCache('engineer')).toBeNull();
+    capturedOnImagesReady?.({
+      ...freshSnapshot,
+      connectors: [{ ...freshSnapshot.connectors[0], image: 'blob:late' }],
+    });
+    expect(useCatalogStore.getState().snapshot).toBeNull();
   });
 });
