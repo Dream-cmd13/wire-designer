@@ -5,6 +5,7 @@ import {
   Database,
   Info,
   Layers,
+  RotateCcw,
   Ruler,
   Scissors,
 } from 'lucide-react';
@@ -12,6 +13,11 @@ import { useCatalogStore } from '@/stores/catalogStore';
 import { useUserStore } from '@/stores/userStore';
 import { useServerQuote } from '@/lib/useServerQuote';
 import { canViewPricing } from '@/lib/permissions';
+import {
+  clearAutoQuoteDraft,
+  loadAutoQuoteDraft,
+  saveAutoQuoteDraft,
+} from '@/lib/tabDraftStorage';
 import {
   DEFAULT_AUTO_QUOTE_FORM,
   buildAutoQuoteConfig,
@@ -477,11 +483,15 @@ export function AutoQuotePage() {
   const catalogError = useCatalogStore((state) => state.error);
   const initializeCatalog = useCatalogStore((state) => state.initialize);
 
+  const userId = useUserStore((state) => state.currentUser?.id);
   const role = useUserStore((state) => state.currentUser?.role);
   const canViewDetails = canViewPricing(role);
 
-  const [form, setForm] = useState<AutoQuoteFormState>(DEFAULT_AUTO_QUOTE_FORM);
+  const [form, setForm] = useState<AutoQuoteFormState>(
+    loadAutoQuoteDraft(userId) ?? DEFAULT_AUTO_QUOTE_FORM,
+  );
   const [pickerModal, setPickerModal] = useState<'connA' | 'connB' | 'wire' | null>(null);
+  const [resetNonce, setResetNonce] = useState(0);
 
   // 初始化目录与价格
   useEffect(() => {
@@ -538,6 +548,11 @@ export function AutoQuotePage() {
     [catalog],
   );
 
+  const commitForm = (nextForm: AutoQuoteFormState) => {
+    setForm(nextForm);
+    saveAutoQuoteDraft(userId, nextForm);
+  };
+
   const handleUpdate = <K extends keyof AutoQuoteFormState>(field: K, value: AutoQuoteFormState[K]) => {
     const nextForm = { ...effectiveForm, [field]: value };
     if (field === 'outerMoldSpecId' && !value) nextForm.innerMoldType = 'none';
@@ -546,12 +561,51 @@ export function AutoQuotePage() {
       nextForm.strippingPoints = undefined;
       nextForm.crimpingPoints = undefined;
     }
-    setForm(deriveAutoQuoteSelection(nextForm, catalog).form);
+    commitForm(deriveAutoQuoteSelection(nextForm, catalog).form);
   };
 
   const handleEndpointBChange = (type: AutoQuoteEndpointBType) => {
     handleUpdate('endpointBType', type);
   };
+
+  const defaultForm = useMemo(() => deriveAutoQuoteSelection(DEFAULT_AUTO_QUOTE_FORM, catalog).form, [catalog]);
+  const isFormModified = (
+    effectiveForm.connectorAId !== defaultForm.connectorAId
+    || effectiveForm.endpointBType !== defaultForm.endpointBType
+    || (effectiveForm.endpointBType === 'connector' && effectiveForm.connectorBId !== defaultForm.connectorBId)
+    || effectiveForm.outerMoldSpecId !== defaultForm.outerMoldSpecId
+    || effectiveForm.innerMoldType !== defaultForm.innerMoldType
+    || effectiveForm.wireResourceId !== defaultForm.wireResourceId
+    || effectiveForm.lengthMm !== defaultForm.lengthMm
+    || effectiveForm.quantity !== defaultForm.quantity
+    || effectiveForm.weldingPoints !== undefined
+    || effectiveForm.strippingPoints !== undefined
+    || (effectiveForm.crimpingPoints !== undefined && effectiveForm.crimpingPoints > 0)
+  );
+
+  const handleReset = () => {
+    clearAutoQuoteDraft(userId);
+    setForm(DEFAULT_AUTO_QUOTE_FORM);
+    setResetNonce((n) => n + 1);
+  };
+
+  const configFormHeader = (
+    <div className="border-b border-slate-200 px-4 py-3 bg-slate-50/70 shrink-0 flex items-center justify-between gap-2">
+      <h2 className="text-xs font-bold text-slate-800 tracking-wide">
+        选配参数与端部工艺
+      </h2>
+      {isFormModified && (
+        <button
+          type="button"
+          onClick={handleReset}
+          className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-slate-500 transition hover:bg-slate-200/70 hover:text-slate-800"
+        >
+          <RotateCcw className="h-3 w-3" />
+          <span>重置配置</span>
+        </button>
+      )}
+    </div>
+  );
 
   const endpointSummary = effectiveForm.endpointBType === 'connector'
     ? '双头连接器'
@@ -580,14 +634,11 @@ export function AutoQuotePage() {
         <div data-testid="auto-quote-dual-column" className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-y-auto lg:overflow-hidden p-3 sm:p-4 gap-3 sm:gap-4">
           {/* 左侧：业务配置表单 */}
           <div className="lg:w-[480px] xl:w-[500px] shrink-0 flex flex-col bg-white rounded-xl border border-slate-200 shadow-xs lg:overflow-hidden">
-            <div className="border-b border-slate-200 px-4 py-3 bg-slate-50/70 shrink-0">
-              <h2 className="text-xs font-bold text-slate-800 tracking-wide">
-                选配参数与端部工艺
-              </h2>
-            </div>
+            {configFormHeader}
 
             <div className="flex-1 lg:overflow-y-auto p-4 space-y-4 text-xs">
               <AutoQuoteConfigForm
+                key={resetNonce}
                 form={form}
                 effectiveForm={effectiveForm}
                 selection={selection}
@@ -599,7 +650,7 @@ export function AutoQuotePage() {
                 onEndpointBChange={handleEndpointBChange}
                 onOpenPicker={setPickerModal}
               />
-              <QuoteProcessingFields config={built.config} onChange={counts => setForm({ ...effectiveForm, ...counts })} />
+              <QuoteProcessingFields config={built.config} onChange={counts => commitForm({ ...effectiveForm, ...counts })} />
             </div>
           </div>
 
@@ -640,13 +691,10 @@ export function AutoQuotePage() {
             <div className="max-w-3xl mx-auto">
               {/* 业务选配表单卡片 */}
               <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
-                <div className="border-b border-slate-200 px-4 py-3 bg-slate-50/70">
-                  <h2 className="text-xs font-bold text-slate-800 tracking-wide">
-                    选配参数与端部工艺
-                  </h2>
-                </div>
+                {configFormHeader}
                 <div className="p-4 sm:p-5 space-y-4 text-xs">
                   <AutoQuoteConfigForm
+                    key={resetNonce}
                     form={form}
                     effectiveForm={effectiveForm}
                     selection={selection}
@@ -658,7 +706,7 @@ export function AutoQuotePage() {
                     onEndpointBChange={handleEndpointBChange}
                     onOpenPicker={setPickerModal}
                   />
-                  <QuoteProcessingFields config={built.config} onChange={counts => setForm({ ...effectiveForm, ...counts })} />
+                  <QuoteProcessingFields config={built.config} onChange={counts => commitForm({ ...effectiveForm, ...counts })} />
                 </div>
               </div>
             </div>

@@ -1,7 +1,15 @@
 import { useRef, useState, type ChangeEvent, type DragEvent, type FormEvent } from 'react';
-import { ArrowRight, CheckCircle2, Loader2, Upload, X } from 'lucide-react';
+import { ArrowRight, CheckCircle2, Loader2, RotateCcw, Upload, X } from 'lucide-react';
 import { QuoteSubmissionError, sendQuoteRequest } from '@/lib/quoteRequests';
+import {
+  EMPTY_REQUEST_QUOTE_FIELDS,
+  clearRequestQuoteDraft,
+  loadRequestQuoteDraft,
+  saveRequestQuoteDraft,
+  type RequestQuoteDraftFields,
+} from '@/lib/tabDraftStorage';
 import { notify } from '@/stores/noticeStore';
+import { useUserStore } from '@/stores/userStore';
 import {
   getQuoteRequestFieldErrors, hasQuoteFileSignature, QUOTE_FILE_ACCEPT, QUOTE_FILE_MAX_COUNT, QUOTE_FILE_MAX_MIB, QUOTE_KINDS,
   quoteFileHash, validateQuoteFile, validateQuoteRequest,
@@ -13,14 +21,17 @@ const kindHints = {
   按样品评估: '可提供样品照片、尺寸和预计数量。',
 } satisfies Record<(typeof QUOTE_KINDS)[number], string>;
 
-const emptyFields = { name: '', phone: '', email: '', company: '', demand: '', kind: '' };
 const inputClass = 'mt-1.5 w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-100 aria-invalid:border-red-600 aria-invalid:focus:ring-red-100';
 const fieldErrorClass = 'mt-1 text-xs leading-5 text-red-700';
 const buttonClass = 'inline-flex items-center justify-center gap-2 rounded-md px-4 py-2.5 text-sm font-semibold disabled:opacity-60';
 
 export default function RequestQuotePage() {
-  const [fields, setFields] = useState(emptyFields);
-  const [files, setFiles] = useState<File[]>([]);
+  const scopeKey = useUserStore((state) => state.currentUser?.id) ?? 'anonymous';
+  const initialDraft = loadRequestQuoteDraft(scopeKey);
+  const [fields, setFields] = useState<RequestQuoteDraftFields>(
+    initialDraft?.fields ?? EMPTY_REQUEST_QUOTE_FIELDS,
+  );
+  const [files, setFiles] = useState<File[]>(initialDraft?.files ?? []);
   const [fileError, setFileError] = useState('');
   const [showFieldErrors, setShowFieldErrors] = useState(false);
   const [submitFailed, setSubmitFailed] = useState(false);
@@ -35,10 +46,13 @@ export default function RequestQuotePage() {
   const busy = Boolean(progress);
   const fieldErrors = showFieldErrors ? getQuoteRequestFieldErrors(fields, files.length > 0) : {};
   const kindHint = QUOTE_KINDS.find((kind) => kind === fields.kind);
+  const hasDraft = Object.values(fields).some((value) => value !== '') || files.length > 0;
 
   function changeField(event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) {
     const { name, value } = event.currentTarget;
-    setFields((current) => ({ ...current, [name]: value }));
+    const nextFields = { ...fields, [name]: value };
+    setFields(nextFields);
+    saveRequestQuoteDraft(scopeKey, { fields: nextFields, files });
     setUploaded([]);
     setSubmitFailed(false);
   }
@@ -60,6 +74,7 @@ export default function RequestQuotePage() {
     }
     if (next.length !== files.length) {
       setFiles(next);
+      saveRequestQuoteDraft(scopeKey, { fields, files: next });
       setUploaded([]);
       setSubmitFailed(false);
     }
@@ -72,6 +87,7 @@ export default function RequestQuotePage() {
   }
 
   function showReceipt(number: string) {
+    clearRequestQuoteDraft(scopeKey);
     setReceipt(number);
     notify({ tone: 'success', title: '询价提交成功', message: `询价编号 ${number}`, dedupeKey: 'quote-submission' });
   }
@@ -152,8 +168,9 @@ export default function RequestQuotePage() {
   }
 
   function reset() {
+    clearRequestQuoteDraft(scopeKey);
     attempt.current = null;
-    setFields(emptyFields);
+    setFields(EMPTY_REQUEST_QUOTE_FIELDS);
     setFiles([]);
     setReceipt('');
     setCopied(false);
@@ -180,7 +197,19 @@ export default function RequestQuotePage() {
 
   return (
     <div className="mx-auto max-w-3xl px-3 py-4 sm:px-6 sm:py-6">
-      <p className="mb-4 text-sm leading-6 text-slate-600">描述需求或上传图纸，专员确认后提供报价。无需登录。</p>
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+        <p className="text-sm leading-6 text-slate-600">描述需求或上传图纸，专员确认后提供报价。无需登录。</p>
+        {hasDraft && !busy && (
+          <button
+            type="button"
+            onClick={reset}
+            className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition hover:bg-slate-50 hover:text-slate-900"
+          >
+            <RotateCcw aria-hidden="true" className="h-3.5 w-3.5" />
+            <span>清空草稿</span>
+          </button>
+        )}
+      </div>
       <form noValidate onSubmit={(event) => void submit(event)} className="rounded-xl border border-slate-200 bg-white shadow-sm">
         <fieldset disabled={busy} className="min-w-0 space-y-4 px-4 py-4 sm:px-7">
           <section className="space-y-3" aria-labelledby="quote-demand-title">
@@ -192,7 +221,21 @@ export default function RequestQuotePage() {
               <p id="quote-kind-label" className="mb-1.5 text-sm text-slate-800">需求类型 <span className="text-slate-500">（选填）</span></p>
               <div className="flex flex-wrap gap-2" role="group" aria-labelledby="quote-kind-label">
                 {QUOTE_KINDS.map((kind) => (
-                  <button key={kind} type="button" aria-pressed={fields.kind === kind} onClick={() => { setFields((previous) => ({ ...previous, kind: previous.kind === kind ? '' : kind })); setUploaded([]); setSubmitFailed(false); }} className={`rounded-md border px-3 py-1.5 text-sm ${fields.kind === kind ? 'border-blue-600 bg-blue-50 font-semibold text-blue-800' : 'border-slate-200 text-slate-700 hover:bg-slate-50'}`}>{kind}</button>
+                  <button
+                    key={kind}
+                    type="button"
+                    aria-pressed={fields.kind === kind}
+                    onClick={() => {
+                      const nextFields = { ...fields, kind: fields.kind === kind ? '' : kind };
+                      setFields(nextFields);
+                      saveRequestQuoteDraft(scopeKey, { fields: nextFields, files });
+                      setUploaded([]);
+                      setSubmitFailed(false);
+                    }}
+                    className={`rounded-md border px-3 py-1.5 text-sm ${fields.kind === kind ? 'border-blue-600 bg-blue-50 font-semibold text-blue-800' : 'border-slate-200 text-slate-700 hover:bg-slate-50'}`}
+                  >
+                    {kind}
+                  </button>
                 ))}
               </div>
               {kindHint && <p role="status" className="mt-1.5 text-xs leading-5 text-slate-600">{kindHints[kindHint]}</p>}
@@ -217,7 +260,21 @@ export default function RequestQuotePage() {
                 {files.map((file, index) => <li key={`${file.name}:${file.size}:${file.lastModified}`} className="flex items-center gap-2 py-2 text-sm">
                   <span className="min-w-0 flex-1 break-all text-slate-800">{file.name}</span>
                   <span className="shrink-0 text-xs text-slate-500">{uploaded.includes(index) ? '已上传' : `${Math.max(1, Math.round(file.size / 1024))} KB`}</span>
-                  <button type="button" aria-label={`移除 ${file.name}`} title="移除文件" onClick={() => { setFiles(files.filter((_, item) => item !== index)); setUploaded([]); setFileError(''); }} className="rounded p-1.5 text-slate-500 hover:bg-slate-100 hover:text-red-700"><X aria-hidden="true" className="h-4 w-4" /></button>
+                  <button
+                    type="button"
+                    aria-label={`移除 ${file.name}`}
+                    title="移除文件"
+                    onClick={() => {
+                      const nextFiles = files.filter((_, item) => item !== index);
+                      setFiles(nextFiles);
+                      saveRequestQuoteDraft(scopeKey, { fields, files: nextFiles });
+                      setUploaded([]);
+                      setFileError('');
+                    }}
+                    className="rounded p-1.5 text-slate-500 hover:bg-slate-100 hover:text-red-700"
+                  >
+                    <X aria-hidden="true" className="h-4 w-4" />
+                  </button>
                 </li>)}
               </ul>}
               {fileError && <p id="quote-file-error" role="alert" className="mt-2 text-sm text-red-700">{fileError}</p>}

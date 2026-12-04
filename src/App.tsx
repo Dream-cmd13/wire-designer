@@ -670,7 +670,7 @@ export default function App() {
       return <ModelViewerPage key={`${currentUser?.id}:${currentUser?.role}`} />;
     }
 
-    if (route.id === 'request-quote') return <RequestQuotePage />;
+    if (route.id === 'request-quote') return <RequestQuotePage key={currentUser?.id ?? 'anonymous'} />;
     if (route.id === 'quote-requests' && currentUser) {
       return <QuoteRequestsPage key={`${currentUser.id}:${currentUser.role}`} user={currentUser} registerLeaveGuard={registerQuoteLeaveGuard} />;
     }
