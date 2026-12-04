@@ -4,6 +4,7 @@
 -- `npm run supabase:reset-project-assets` before this SQL when removing the obsolete bucket.
 
 drop view if exists public.finished_harness_materials_visible;
+drop function if exists public.quote_snapshot(uuid, uuid[], text[]);
 drop function if exists public.quote_snapshot(uuid);
 drop function if exists public.save_pricing_settings(integer,jsonb);
 drop function if exists public.import_material_prices(jsonb,text);

@@ -104,4 +104,26 @@ describe('quotation refresh', () => {
     await Promise.resolve();
     expect(renderQuote(other).result).toMatchObject({ price: { unitPrice: '20.00' } });
   });
+
+  it('invokes immediately on first quote and skips duplicate requests when only timestamps change', async () => {
+    const config = createFallbackConfig();
+    harness.invoke.mockResolvedValueOnce(ready('15.00'));
+    renderQuote(config);
+    expect(harness.invoke).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(harness.invoke).toHaveBeenCalledTimes(1);
+    const first = renderQuote(config);
+    expect(first.result).toMatchObject({ price: { unitPrice: '15.00' } });
+
+    const timestampChanged = {
+      ...config,
+      createdAt: config.createdAt + 5000,
+      updatedAt: config.updatedAt + 5000,
+    };
+    const stable = renderQuote(timestampChanged);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(harness.invoke).toHaveBeenCalledTimes(1);
+    expect(stable.result).toMatchObject({ price: { unitPrice: '15.00' } });
+  });
 });

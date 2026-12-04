@@ -38,6 +38,9 @@ $$;
 create trigger material_price_validate before insert or update on public.material_prices
 for each row execute function public.validate_material_price();
 
+create index if not exists idx_material_prices_resource_id
+  on public.material_prices(resource_id);
+
 alter table public.material_prices enable row level security;
 revoke all on public.material_prices from anon, authenticated;
 grant select, insert, update on public.material_prices to authenticated;

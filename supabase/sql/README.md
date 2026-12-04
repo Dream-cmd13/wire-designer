@@ -1,3 +1,9 @@
+## 自动报价按需快照查询优化（2026-12-04）
+
+现有库执行 [`supabase/updates/20261204_quote_snapshot_scoped.sql`](../updates/20261204_quote_snapshot_scoped.sql)，并同步构建部署 `quote` Edge Function（`npm run quote:build` + `supabase functions deploy quote`）与前端；全新库直接使用已更新的 `10_schema/03_material_prices.sql` 与 `10_schema/07_pricing_permissions.sql`。迁移为 `public.material_prices(resource_id)` 建立索引，并将 `public.quote_snapshot` 升级为支持 `item_ids uuid[]`、`overmold_codes text[]` 按需过滤（默认 `null` 时兼容全量快照），不改动或删除任何既有业务表、目录或价格数据。
+
+执行前备份：`select count(*)::int from public.catalog_items;`、`select count(*)::int from public.material_prices;` 与 `select pg_get_functiondef('public.quote_snapshot(uuid)'::regprocedure);`；执行后核对业务行数不变、新函数仅授权 `service_role`，并在远程核实实时核价返回体量与耗时显著下降。回退方案：先回退 `quote` Edge Function，再用迁移前保存的函数定义恢复 `public.quote_snapshot(uuid)`（索引保留不影响业务，也可按需 `drop index if exists public.idx_material_prices_resource_id;`）。
+
 ## M8/M12 连接器批量导入（2026-12-02）
 
 现有库执行 [`supabase/updates/20261202_import_m8_m12_connectors.sql`](../updates/20261202_import_m8_m12_connectors.sql) 后接 [`supabase/updates/20261202_dedupe_connector_prices.sql`](../updates/20261202_dedupe_connector_prices.sql)；全新库在执行基础表与种子后也可按需执行该迁移。迁移会幂等补齐供应商 `嘉艺 (A580)`，按 `wanlian_shop` 上架完整连接器（`M12XXX-07/08`、`M08XXX-07/08`，排除缺价与 `-ZT` 等半成品/散件料号）增量写入 `public.catalog_items`（共 330 条，净新增 318 条）与 `public.material_prices`（采购价按 `最低售价 × 0.8` 写入），通过 `on conflict do nothing` 及去重清理完整保留既有 12 款连接器的 UUID、名称、图片绑定与原价记录（`specification` 语义一致的重复导入行将被清理，避免报价时出现多条同料号价格冲突）。

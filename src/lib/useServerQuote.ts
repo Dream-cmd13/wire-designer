@@ -8,16 +8,21 @@ import { formatQuoteMoney } from './pricing';
 export function useServerQuote(config: HarnessConfig | null) {
   const user = useUserStore(s => s.currentUser);
   const [attempt, setAttempt] = useState(0);
-  const key = JSON.stringify([user?.id, user?.role, config, attempt]);
-  const identity = JSON.stringify([user?.id, user?.role, config]);
+  const stableConfig = config ? { ...config, createdAt: 0, updatedAt: 0 } : null;
+  const key = JSON.stringify([user?.id, user?.role, stableConfig, attempt]);
+  const identity = JSON.stringify([user?.id, user?.role, stableConfig]);
   const baseline = useRef<{ identity: string; unitPrice: string } | null>(null);
+  const requestHistory = useRef<{ hasRequested: boolean; attempt: number }>({ hasRequested: false, attempt: 0 });
   const [response, setResponse] = useState<{ key: string; result?: QuoteResult; error?: string; previousUnitPrice?: string } | null>(null);
   const enabled = Boolean(user?.role && config);
   useEffect(() => {
     if (baseline.current?.identity !== identity) baseline.current = null;
     if (!enabled || !supabase) return;
     let cancelled = false;
+    const immediate = !requestHistory.current.hasRequested || requestHistory.current.attempt !== attempt;
+    const delayMs = immediate ? 0 : 150;
     const timer = setTimeout(() => {
+      requestHistory.current = { hasRequested: true, attempt };
       void supabase!.functions.invoke('quote', { body: { config: JSON.parse(key)[2] } }).then(({ data, error }) => {
         if (cancelled) return;
         if (error || !data || !['ready', 'blocked', 'manual'].includes(data.status)) {
@@ -31,9 +36,9 @@ export function useServerQuote(config: HarnessConfig | null) {
       }).catch(() => {
         if (!cancelled) setResponse({ key, error: '服务端报价失败，请重试。' });
       });
-    }, 300);
+    }, delayMs);
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [key, enabled, identity]);
+  }, [key, enabled, identity, attempt]);
   const current = response?.key === key ? response : null;
   return {
     result: enabled ? current?.result : undefined,

@@ -431,4 +431,62 @@ describe('real PostgreSQL pricing permissions', () => {
     });
   });
 
+  it('scopes quote_snapshot to requested materials idempotently while keeping default full-snapshot fallback and sales denial', async () => {
+    await db.exec('reset role');
+    const migration = readFileSync('supabase/updates/20261204_quote_snapshot_scoped.sql', 'utf8');
+    expect(/^(?:[\t \n]|--[^\n]*\n)*begin[\t ]*;([\s\S]+)\bcommit[\t ]*;\s*$/i.test(migration.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n'))).toBe(true);
+
+    const extraConnId = '00000000-0000-4000-8000-000000000201';
+    const extraWireId = '00000000-0000-4000-8000-000000000202';
+    const extraMoldId = '00000000-0000-4000-8000-000000000203';
+    await db.exec(`
+      insert into public.catalog_items(id,kind,code,name,model,spec) values
+        ('${extraConnId}','connector','conn-extra','额外连接器','CONN-EXTRA','{"connectorType":"female","pinCount":4,"pinLabels":["1","2","3","4"],"series":"M12","shielded":true}'),
+        ('${extraWireId}','wire','wire-extra','额外线材','WIRE-EXTRA','{"kind":"jacketed","awg":24,"coreCount":4,"shielded":true,"jacketMaterial":"PVC","jacketColor":"black","outerDiameterMm":5,"coreColors":["棕色","白色","蓝色","黑色"]}'),
+        ('${extraMoldId}','overmold','mold-extra','额外外模','MOLD-EXTRA','{"innerForm":"straight","outerForm":"straight","innerMaterial":"低密度透明PE","outerHardness":"45P","outerMaterial":"黑色PVC"}');
+      insert into public.material_prices(resource_id,kind,name,specification,length_mm,unit,tax_included_price,source_name) values
+        ('${extraConnId}','connector','额外连接器','[]',0,'元/个',3.5,'test'),
+        ('${extraWireId}','wire','额外线材','[]',0,'元/米',4.2,'test'),
+        ('${extraMoldId}','outer-mold','额外外模','[]',0,'元/个',1.2,'test');
+    `);
+
+    const beforeItems = await db.query('select id, code from public.catalog_items order by id');
+    const beforePrices = await db.query('select id, resource_id, tax_included_price from public.material_prices order by id');
+
+    await db.exec(migration);
+    await db.exec(migration);
+
+    expect(await db.query('select id, code from public.catalog_items order by id')).toEqual(beforeItems);
+    expect(await db.query('select id, resource_id, tax_included_price from public.material_prices order by id')).toEqual(beforePrices);
+
+    await db.exec('set role service_role');
+    const scoped = await db.query<{ snap: { catalog: Array<{ id: string }>; prices: Array<{ resource_id: string }> } }>(
+      `select public.quote_snapshot($1::uuid, $2::uuid[], $3::text[]) as snap`,
+      [admin, [extraConnId, extraWireId], ['mold-extra']],
+    );
+    expect(scoped.rows[0].snap.catalog.map((row) => row.id).sort()).toEqual([
+      extraConnId,
+      extraWireId,
+      extraMoldId,
+    ].sort());
+    expect(scoped.rows[0].snap.prices.map((row) => row.resource_id).sort()).toEqual([
+      extraConnId,
+      extraWireId,
+      extraMoldId,
+    ].sort());
+
+    const full = await db.query<{ snap: { catalog: Array<{ id: string }>; prices: Array<{ resource_id: string }> } }>(
+      `select public.quote_snapshot($1::uuid) as snap`,
+      [admin],
+    );
+    expect(full.rows[0].snap.catalog.length).toBeGreaterThan(3);
+    expect(full.rows[0].snap.prices.length).toBeGreaterThan(3);
+
+    await asUser(sales);
+    await expect(db.query(`select public.quote_snapshot($1::uuid)`, [admin])).rejects.toThrow();
+    await expect(
+      db.query(`select public.quote_snapshot($1::uuid, $2::uuid[], $3::text[])`, [admin, [extraConnId], []]),
+    ).rejects.toThrow();
+  });
+
 });
