@@ -616,4 +616,35 @@ describe('AutoQuotePage', () => {
     expect(adminHtml).toContain('data-testid="auto-quote-dual-column"');
     expect(adminHtml).not.toContain('data-testid="auto-quote-single-column"');
   });
+
+  it('shows non-blocking wire mismatch hint when selected wire differs from connectors', () => {
+    const wire = mockCatalog.wires[0];
+    if (wire.spec.kind !== 'jacketed') throw new Error('Expected jacketed fixture');
+    useCatalogStore.setState({
+      snapshot: {
+        ...mockCatalog,
+        connectors: [mockCatalog.connectors[0], mockCatalog.connectors[0]],
+        wires: [
+          {
+            ...wire,
+            resourceItemId: 'res-wire-8c-ns',
+            name: '8芯非屏蔽线',
+            spec: { ...wire.spec, coreCount: 8, shielded: false },
+          },
+        ],
+      },
+    });
+    const mismatchHtml = renderToStaticMarkup(<AutoQuotePage />);
+    expect(mismatchHtml).toContain('当前线材为 8 芯非屏蔽，与连接器（4 芯 · 屏蔽）规格不同，可按需点击“更换”调整。');
+
+    useCatalogStore.setState({
+      snapshot: {
+        ...mockCatalog,
+        connectors: [mockCatalog.connectors[0]],
+        wires: [wire],
+      },
+    });
+    const matchedHtml = renderToStaticMarkup(<AutoQuotePage />);
+    expect(matchedHtml).not.toContain('规格不同，可按需点击“更换”调整');
+  });
 });

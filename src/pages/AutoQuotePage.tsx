@@ -24,6 +24,7 @@ import {
 } from '@/lib/autoQuote';
 import { ConnectorPickerModal } from '@/components/autoQuote/ConnectorPickerModal';
 import { WirePickerModal } from '@/components/autoQuote/WirePickerModal';
+import { getWireConnectorMismatchHint } from '@/components/autoQuote/wirePickerFilters';
 import { AutoQuotePriceCard } from '@/components/autoQuote/AutoQuotePriceCard';
 import { QuoteProcessingFields } from '@/components/autoQuote/QuoteProcessingFields';
 import { PageHeaderActions } from '@/components/layout/PageHeaderActions';
@@ -57,6 +58,10 @@ function AutoQuoteConfigForm({
 }: AutoQuoteConfigFormProps) {
   const [lengthDraft, setLengthDraft] = useState<string | null>(null);
   const lengthInputValue = lengthDraft ?? String(form.lengthMm);
+  const wireMismatchHint = getWireConnectorMismatchHint(selectedWire, {
+    connectorA: connA,
+    connectorB: effectiveForm.endpointBType === 'connector' ? connB : undefined,
+  });
 
   return (
     <>
@@ -264,6 +269,12 @@ function AutoQuoteConfigForm({
             <span>点击选择线材物料</span>
           </button>
         )}
+        {wireMismatchHint && (
+          <div className="rounded-lg bg-amber-50/80 px-2.5 py-2 text-[11px] text-amber-800 flex items-start gap-1.5 border border-amber-200/70">
+            <Info className="h-3.5 w-3.5 text-amber-600 shrink-0 mt-0.5" />
+            <span>{wireMismatchHint}</span>
+          </div>
+        )}
       </div>
 
       {/* 模具配置：外模与内模 */}
@@ -466,6 +477,7 @@ export function AutoQuotePage() {
     () => catalog?.connectors.find((c) => c.id === effectiveForm.connectorBId),
     [catalog, effectiveForm.connectorBId],
   );
+  const activeConnB = effectiveForm.endpointBType === 'connector' ? connB : undefined;
   const selectedWire = useMemo(
     () => catalog?.wires.find((w) => w.resourceItemId === effectiveForm.wireResourceId),
     [catalog, effectiveForm.wireResourceId],
@@ -637,10 +649,12 @@ export function AutoQuotePage() {
 
       {/* 线材选择弹窗 */}
       <WirePickerModal
-        key={effectiveForm.connectorAId}
+        key={`${effectiveForm.connectorAId}-${effectiveForm.endpointBType === 'connector' ? effectiveForm.connectorBId : effectiveForm.endpointBType}`}
         isOpen={pickerModal === 'wire'}
         wires={selection.wires}
         selectedResourceId={effectiveForm.wireResourceId}
+        connectorA={connA}
+        connectorB={activeConnB}
         onSelect={(wire) => {
           handleUpdate('wireResourceId', wire.resourceItemId);
         }}

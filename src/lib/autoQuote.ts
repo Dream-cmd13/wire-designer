@@ -1,3 +1,4 @@
+import { rankPickerWires } from '@/components/autoQuote/wirePickerFilters';
 import type { CatalogSnapshot, CatalogWire } from '@/types/catalog';
 import type { Connector, HarnessConfig, OvermoldSpec } from '@/types/harness';
 import { formatQuoteMoney, type QuotePrice } from './pricing';
@@ -54,12 +55,14 @@ export function isSupportedOvermold(spec: OvermoldSpec): boolean {
   return spec.outerMaterial === '黑色PVC' && spec.outerHardness === '45P';
 }
 
-/** 各物料独立选择；切换 A 端时保留仍在目录中的 B 端和线材。 */
+/** 各物料独立选择；切换 A 端时保留仍在目录中的 B 端和线材，仅在未选线材时优先选取匹配线材。 */
 export function deriveAutoQuoteSelection(form: AutoQuoteFormState, catalog: CatalogSnapshot | null) {
   const connA = catalog?.connectors.find((item) => item.id === form.connectorAId)
     ?? (!form.connectorAId ? catalog?.connectors.find(isSupportedConnector) : undefined);
   const connectorsB = connA ? catalog?.connectors.filter(isSupportedConnector) ?? [] : [];
   const wires = connA ? catalog?.wires.filter((item) => item.spec.kind === 'jacketed') ?? [] : [];
+  const existingWire = wires.find((item) => item.resourceItemId === form.wireResourceId);
+  const defaultWire = existingWire ?? rankPickerWires(wires, { connectorA: connA })[0]?.wire;
   return {
     connectorsB,
     wires,
@@ -67,7 +70,7 @@ export function deriveAutoQuoteSelection(form: AutoQuoteFormState, catalog: Cata
       ...form,
       connectorAId: connA?.id ?? '',
       connectorBId: (connectorsB.find((item) => item.id === form.connectorBId) ?? connectorsB[0])?.id ?? '',
-      wireResourceId: (wires.find((item) => item.resourceItemId === form.wireResourceId) ?? wires[0])?.resourceItemId ?? '',
+      wireResourceId: defaultWire?.resourceItemId ?? '',
       outerMoldSpecId: form.outerMoldSpecId,
     },
   };

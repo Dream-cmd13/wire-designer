@@ -421,4 +421,26 @@ describe('autoQuote', () => {
     expect(evaluation.status).toBe('blocked');
     expect(evaluation.issues.some((issue) => issue.includes('缺少唯一匹配的含税价格'))).toBe(true);
   });
+
+  it('prefers matching wire only on empty initial selection and preserves manual wire choice when A changes', () => {
+    const wire = mockCatalog.wires[0];
+    if (wire.spec.kind !== 'jacketed') throw new Error('Expected jacketed fixture');
+    const catalog: CatalogSnapshot = {
+      ...mockCatalog,
+      wires: [
+        { ...wire, resourceItemId: 'res-wire-8c-ns', spec: { ...wire.spec, coreCount: 8, shielded: false } },
+        { ...wire, resourceItemId: 'res-wire-4c-sh', spec: { ...wire.spec, coreCount: 4, shielded: true } },
+      ],
+    };
+
+    const initial = deriveAutoQuoteSelection({ ...DEFAULT_AUTO_QUOTE_FORM, connectorAId: 'conn-m12' }, catalog);
+    expect(initial.form.wireResourceId).toBe('res-wire-4c-sh');
+
+    const switched = deriveAutoQuoteSelection({
+      ...initial.form,
+      connectorAId: 'conn-m8',
+      wireResourceId: 'res-wire-8c-ns',
+    }, catalog);
+    expect(switched.form.wireResourceId).toBe('res-wire-8c-ns');
+  });
 });
