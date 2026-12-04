@@ -13,6 +13,24 @@ import {
 } from '@/components/autoQuote/connectorPickerFilters';
 import type { Connector } from '@/types/harness';
 
+const CONNECTOR_GENDER_LABELS: Record<Connector['type'], string> = {
+  male: '公头',
+  female: '母头',
+  receptacle: '插座',
+};
+
+// 母头不用琥珀色，避免与“非 M8/M12 需核价”提示混淆。
+const CONNECTOR_GENDER_TILE_CLASSES: Record<Connector['type'], string> = {
+  male: 'bg-blue-50 text-blue-700',
+  female: 'bg-orange-50 text-orange-700',
+  receptacle: 'bg-slate-100 text-slate-600',
+};
+
+/** 列表左侧标识：芯数是同系列物料间最主要的区分项，系列名已在标题中展示。 */
+function connectorPinLabel(connector: Connector): string {
+  return Number.isInteger(connector.pinCount) && connector.pinCount > 0 ? `${connector.pinCount}P` : '—';
+}
+
 interface ConnectorPickerModalProps {
   isOpen: boolean;
   title: string;
@@ -347,17 +365,16 @@ export function ConnectorPickerModal({
                   }`}
                 >
                   <div className="flex items-center gap-3 min-w-0">
-                    {connector.image ? (
-                      <img
-                        src={connector.image}
-                        alt={connector.name}
-                        className="h-12 w-12 shrink-0 rounded-md border border-slate-200 bg-white object-contain p-1"
-                      />
-                    ) : (
-                      <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-md bg-slate-100 px-1 text-center text-[11px] font-semibold text-slate-500">
-                        {connector.series || 'CONN'}
-                      </div>
-                    )}
+                    <div
+                      aria-hidden="true"
+                      data-testid="connector-pin-tile"
+                      className={`flex h-12 w-12 shrink-0 flex-col items-center justify-center rounded-md ${CONNECTOR_GENDER_TILE_CLASSES[connector.type] ?? CONNECTOR_GENDER_TILE_CLASSES.receptacle}`}
+                    >
+                      <span className="text-base font-bold leading-none">{connectorPinLabel(connector)}</span>
+                      <span className="mt-1 text-[10px] font-medium leading-none">
+                        {CONNECTOR_GENDER_LABELS[connector.type] ?? CONNECTOR_GENDER_LABELS.receptacle}
+                      </span>
+                    </div>
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span
@@ -394,7 +411,7 @@ export function ConnectorPickerModal({
                         <span>·</span>
                         <span>{connector.shielded === undefined ? '屏蔽属性未维护' : connector.shielded ? '屏蔽' : '非屏蔽'}</span>
                         <span>·</span>
-                        <span>{connector.type === 'male' ? '公头' : connector.type === 'female' ? '母头' : '插座'}</span>
+                        <span>{CONNECTOR_GENDER_LABELS[connector.type] ?? CONNECTOR_GENDER_LABELS.receptacle}</span>
                         {connector.supplierNo && (
                           <>
                             <span>·</span>

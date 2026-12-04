@@ -256,4 +256,29 @@ describe('ConnectorPickerModal filtering & rendering', () => {
     expect(html).toContain('对插推荐');
     expect(html).toContain('title="M12 A编码 4芯母头 屏蔽"');
   });
+
+  it('shows pin count and gender in the left tile instead of repeating the series name', () => {
+    const html = renderToStaticMarkup(
+      <ConnectorPickerModal
+        isOpen
+        title="选择 A 端连接器"
+        connectors={sampleConnectors}
+        selectedId=""
+        onSelect={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    const tiles = [...html.matchAll(/<div aria-hidden="true" data-testid="connector-pin-tile" class="([^"]*)">(.*?)<\/div>/g)]
+      .map(([, className, inner]) => ({ className, text: inner.replace(/<[^>]+>/g, '|') }));
+
+    expect(tiles.length).toBeGreaterThan(0);
+    const maleTile = tiles.find((tile) => tile.text.includes('4P') && tile.text.includes('公头'));
+    const femaleTile = tiles.find((tile) => tile.text.includes('母头'));
+    expect(maleTile).toBeDefined();
+    expect(femaleTile).toBeDefined();
+    expect(maleTile!.className).not.toBe(femaleTile!.className);
+    for (const tile of tiles) {
+      expect(tile.text).not.toMatch(/Coded|CONN/);
+    }
+  });
 });

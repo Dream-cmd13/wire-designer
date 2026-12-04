@@ -6,6 +6,7 @@ function fakeClient(
   tables: Record<string, unknown[]>,
   queries: string[] = [],
   signedUrl?: string,
+  ranges: Array<[number, number]> = [],
 ): SupabaseClient {
   return {
     from(table: string) {
@@ -22,6 +23,11 @@ function fakeClient(
           return query;
         },
         order: () => query,
+        range: (from: number, to: number) => {
+          ranges.push([from, to]);
+          rows = rows.slice(from, to + 1);
+          return query;
+        },
         then: (resolve: (value: { data: unknown[]; error: null }) => unknown) =>
           Promise.resolve({ data: rows, error: null }).then(resolve),
       };
@@ -231,58 +237,61 @@ describe('CatalogRepository', () => {
     })]);
   });
 
-  it('returns text catalog immediately when deferImages is enabled and hydrates images asynchronously', async () => {
-    let resolveImage!: (value: { data: { signedUrl: string } | null; error: null }) => void;
-    const pendingImage = new Promise<{ data: { signedUrl: string } | null; error: null }>((resolve) => {
-      resolveImage = resolve;
-    });
-    const client = {
-      from: () => {
-        const rows = [{
-          id: 'connector-deferred',
-          kind: 'connector',
-          code: 'm12-deferred',
-          name: 'M12 异步图',
-          model: 'M12-DEF',
-          ...common,
-          image_path: 'connector/deferred.png',
-          spec: { connectorType: 'male', pinCount: 4, pinLabels: ['1', '2', '3', '4'] },
-        }];
-        const query = {
-          select: () => query,
-          in: () => query,
-          order: () => query,
-          then: (resolve: (value: { data: unknown[]; error: null }) => unknown) =>
-            Promise.resolve({ data: rows, error: null }).then(resolve),
-        };
-        return query;
+  it('skips images when includeImages is false and hydrates them later by resource id', async () => {
+    const rows = [
+      {
+        id: 'connector-deferred',
+        kind: 'connector',
+        code: 'm12-deferred',
+        name: 'M12 异步图',
+        model: 'M12-DEF',
+        ...common,
+        image_path: 'connector/deferred.png',
+        spec: { connectorType: 'male', pinCount: 4, pinLabels: ['1', '2', '3', '4'] },
       },
-      storage: {
-        from: () => ({
-          createSignedUrl: () => pendingImage,
-        }),
+      {
+        id: 'wire-deferred',
+        kind: 'wire',
+        code: 'ul1007-red-24',
+        name: 'UL1007 24AWG 红线',
+        model: 'UL1007-24-RED',
+        ...common,
+        image_path: 'wire/red.png',
+        spec: { kind: 'electronic', awg: 24, ulNumber: '1007', conductorColor: 'red' },
       },
-    } as unknown as SupabaseClient;
+    ];
+    const signedUrl = 'https://assets.example/deferred.png';
+    const fresh = new CatalogRepository(fakeClient({ catalog_items: rows }, [], signedUrl));
+    const repository = new CatalogRepository(fakeClient({ catalog_items: rows }, [], signedUrl));
 
-    const repository = new CatalogRepository(client);
-    let hydratedSnapshot: Awaited<ReturnType<CatalogRepository['loadSnapshot']>> | null = null;
-    const baseSnapshot = await repository.loadSnapshot({
-      deferImages: true,
-      onImagesReady: (hydrated) => {
-        hydratedSnapshot = hydrated;
-      },
-    });
+    const base = await repository.loadSnapshot({ includeImages: false });
+    expect(base.connectors[0].name).toBe('M12 异步图');
+    expect(base.connectors[0].image).toBeUndefined();
+    expect(base.wires[0].image).toBeUndefined();
+    await expect(fresh.hydrateImages(base)).resolves.toBeNull();
 
-    expect(baseSnapshot.connectors[0].name).toBe('M12 异步图');
-    expect(baseSnapshot.connectors[0].image).toBeUndefined();
-    expect(hydratedSnapshot).toBeNull();
+    const hydrated = await repository.hydrateImages(base);
+    expect(hydrated?.connectors[0].image).toBe(signedUrl);
+    expect(hydrated?.wires[0].image).toBe(signedUrl);
+    expect(base.connectors[0].image).toBeUndefined();
+  });
 
-    resolveImage({ data: { signedUrl: 'https://assets.example/deferred.png' }, error: null });
-    await Promise.resolve();
-    await Promise.resolve();
-    await new Promise((resolve) => setTimeout(resolve, 0));
+  it('pages through catalog rows beyond the 1000-row default limit', async () => {
+    const ranges: Array<[number, number]> = [];
+    const rows = Array.from({ length: 1001 }, (_, index) => ({
+      id: `wire-${index}`,
+      kind: 'wire',
+      code: `wire-code-${index}`,
+      name: `W${index}`,
+      model: `W-${index}`,
+      ...common,
+      spec: { kind: 'electronic', awg: 24, ulNumber: '1007', conductorColor: 'red' },
+    }));
+    const repository = new CatalogRepository(fakeClient({ catalog_items: rows }, [], undefined, ranges));
 
-    expect(hydratedSnapshot).not.toBeNull();
-    expect(hydratedSnapshot!.connectors[0].image).toBe('https://assets.example/deferred.png');
+    const snapshot = await repository.loadSnapshot({ includeImages: false });
+
+    expect(snapshot.wires).toHaveLength(1001);
+    expect(ranges).toEqual([[0, 999], [1000, 1999]]);
   });
 });

@@ -92,6 +92,7 @@ export default function App() {
   const authReady = useUserStore((state) => state.authReady);
   const initializeCatalog = useCatalogStore((state) => state.initialize);
   const refreshCatalogIfStale = useCatalogStore((state) => state.refreshIfStale);
+  const setCatalogImagesWanted = useCatalogStore((state) => state.setImagesWanted);
   const catalogStatus = useCatalogStore((state) => state.status);
   const catalogError = useCatalogStore((state) => state.error);
   const loadPrices = usePriceStore((state) => state.load);
@@ -181,6 +182,14 @@ export default function App() {
     || wizardOpen
   );
 
+  // 自动报价不展示物料图片：只在真正展示图片的页面按需补齐，避免下载整个目录的图片。
+  const needsCatalogImages = Boolean(currentUserId) && (
+    route.section === 'designer'
+    || route.id === 'materials'
+    || route.id === 'drawing-workbench'
+    || wizardOpen
+  );
+
   const needsStorageBootstrap = Boolean(supabase) && Boolean(currentUserId) && (
     route.id === 'model-viewer'
     || route.section === 'designer'
@@ -224,6 +233,10 @@ export default function App() {
     }, 0);
     return () => clearTimeout(timer);
   }, [needsStorageBootstrap, performStorageBootstrapCheck]);
+
+  useEffect(() => {
+    setCatalogImagesWanted(needsCatalogImages);
+  }, [needsCatalogImages, setCatalogImagesWanted]);
 
   useEffect(() => {
     if (!needsCatalog) return;

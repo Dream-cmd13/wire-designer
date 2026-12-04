@@ -327,17 +327,9 @@ export function WirePickerModal({
                   }`}
                 >
                   <div className="flex items-center gap-3 min-w-0">
-                    {wire.image ? (
-                      <img
-                        src={wire.image}
-                        alt={wire.name}
-                        className="h-12 w-12 shrink-0 rounded-md border border-slate-200 bg-white object-contain p-1"
-                      />
-                    ) : (
-                      <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-md bg-blue-50 text-blue-600">
-                        <Cable className="h-6 w-6" />
-                      </div>
-                    )}
+                    <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-md bg-blue-50 text-blue-600">
+                      <Cable className="h-6 w-6" />
+                    </div>
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span

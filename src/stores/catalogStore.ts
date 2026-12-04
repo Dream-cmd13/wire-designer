@@ -13,17 +13,38 @@ interface CatalogState {
   status: CatalogStatus;
   refreshing: boolean;
   error: string | null;
+  /** 当前页面是否展示物料图片；自动报价等不展示图片的页面保持 false，避免下载整个目录的图片。 */
+  imagesWanted: boolean;
   initialize: () => Promise<void>;
   reload: () => Promise<void>;
   refreshIfStale: (maxAgeMs?: number) => Promise<void>;
+  setImagesWanted: (wanted: boolean) => void;
+  /** 需要图片时为当前快照补齐图片；已补齐或无需图片时直接返回。 */
+  ensureImages: () => Promise<void>;
   reset: () => void;
 }
 
+type SetState = (state: Partial<CatalogState>) => void;
+type GetState = () => CatalogState;
+
 let loadingPromise: Promise<void> | null = null;
 let loadEpoch = 0;
+let imagesTask: { snapshot: CatalogSnapshot; task: Promise<void> } | null = null;
+const hydratedSnapshots = new WeakSet<CatalogSnapshot>();
+
+async function hydrate(snapshot: CatalogSnapshot): Promise<CatalogSnapshot | null> {
+  try {
+    const hydrated = await catalogRepository.hydrateImages(snapshot);
+    if (hydrated) hydratedSnapshots.add(hydrated);
+    return hydrated;
+  } catch {
+    return null;
+  }
+}
 
 async function load(
-  set: (state: Partial<CatalogState>) => void,
+  set: SetState,
+  get: GetState,
   options?: { isReload?: boolean; silentError?: boolean },
 ): Promise<void> {
   const epoch = loadEpoch;
@@ -33,21 +54,18 @@ async function load(
     set({ status: 'loading', error: null });
   }
   try {
-    const snapshot = await catalogRepository.loadSnapshot({
-      deferImages: true,
-      onImagesReady: (hydrated) => {
-        if (epoch !== loadEpoch) return;
-        setCatalogSnapshot(hydrated);
-        set({ snapshot: hydrated });
-      },
-    });
+    const base = await catalogRepository.loadSnapshot({ includeImages: false });
+    if (epoch !== loadEpoch) return;
+    // 已就绪页面的后台刷新：需要图片时先补齐再替换，避免图片先消失再出现。
+    const snapshot = options?.isReload && get().imagesWanted ? (await hydrate(base)) ?? base : base;
     if (epoch !== loadEpoch) return;
     setCatalogSnapshot(snapshot);
     set({ snapshot, status: 'ready', refreshing: false, error: null });
     const activeUser = useUserStore.getState().currentUser;
     if (activeUser?.id && !activeUser.mustChangePassword) {
-      writeCatalogCache(activeUser.id, snapshot);
+      writeCatalogCache(activeUser.id, base);
     }
+    void get().ensureImages();
   } catch (error) {
     if (epoch !== loadEpoch) return;
     console.error('目录数据加载失败:', error);
@@ -62,11 +80,12 @@ async function load(
 }
 
 function startLoad(
-  set: (state: Partial<CatalogState>) => void,
+  set: SetState,
+  get: GetState,
   options?: { isReload?: boolean; silentError?: boolean },
 ): Promise<void> {
   if (!loadingPromise) {
-    const task = load(set, options);
+    const task = load(set, get, options);
     loadingPromise = task;
     const release = () => {
       if (loadingPromise === task) {
@@ -83,6 +102,7 @@ export const useCatalogStore = create<CatalogState>((set, get) => ({
   status: 'idle',
   refreshing: false,
   error: null,
+  imagesWanted: false,
 
   initialize: async () => {
     if (get().status === 'ready') return;
@@ -92,15 +112,15 @@ export const useCatalogStore = create<CatalogState>((set, get) => ({
       if (cached) {
         setCatalogSnapshot(cached);
         set({ snapshot: cached, status: 'ready', refreshing: true, error: null });
-        void startLoad(set, { isReload: true, silentError: true }).catch(() => undefined);
+        void startLoad(set, get, { isReload: true, silentError: true }).catch(() => undefined);
         return;
       }
     }
-    await startLoad(set);
+    await startLoad(set, get);
   },
 
   reload: async () => {
-    await startLoad(set, { isReload: get().status === 'ready' });
+    await startLoad(set, get, { isReload: get().status === 'ready' });
   },
 
   refreshIfStale: async (maxAgeMs = 55 * 60 * 1000) => {
@@ -109,9 +129,34 @@ export const useCatalogStore = create<CatalogState>((set, get) => ({
     await get().reload();
   },
 
+  setImagesWanted: (wanted) => {
+    if (get().imagesWanted !== wanted) set({ imagesWanted: wanted });
+    if (wanted) void get().ensureImages();
+  },
+
+  ensureImages: async () => {
+    const { snapshot, imagesWanted } = get();
+    if (!imagesWanted || !snapshot || hydratedSnapshots.has(snapshot)) return;
+    if (imagesTask?.snapshot === snapshot) return imagesTask.task;
+    const epoch = loadEpoch;
+    const task: Promise<void> = hydrate(snapshot)
+      .then((hydrated) => {
+        // 快照来自本地缓存时尚无图片路径，等后台刷新完成后会再次补齐。
+        if (!hydrated || epoch !== loadEpoch || get().snapshot !== snapshot) return;
+        setCatalogSnapshot(hydrated);
+        set({ snapshot: hydrated });
+      })
+      .finally(() => {
+        if (imagesTask?.task === task) imagesTask = null;
+      });
+    imagesTask = { snapshot, task };
+    return task;
+  },
+
   reset: () => {
     loadEpoch += 1;
     loadingPromise = null;
+    imagesTask = null;
     clearCatalogSnapshot();
     clearCatalogCache();
     set({ snapshot: null, status: 'idle', refreshing: false, error: null });

@@ -106,17 +106,9 @@ function AutoQuoteConfigForm({
         {connA ? (
           <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50/80 p-2.5">
             <div className="flex items-center gap-2.5 min-w-0">
-              {connA.image ? (
-                <img
-                  src={connA.image}
-                  alt={connA.name}
-                  className="h-9 w-9 shrink-0 rounded border border-slate-200 bg-white object-contain p-0.5"
-                />
-              ) : (
-                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded bg-blue-100 font-bold text-blue-700">
-                  A
-                </div>
-              )}
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded bg-blue-100 font-bold text-blue-700">
+                A
+              </div>
               <div className="min-w-0">
                 <p title={connA.name} className="font-semibold text-slate-800 truncate">{connA.name}</p>
                 <p title={connASummary} className="text-[11px] text-slate-500 truncate">
@@ -188,17 +180,9 @@ function AutoQuoteConfigForm({
             {connB ? (
               <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/80 p-2.5">
                 <div className="flex items-center gap-2.5 min-w-0">
-                  {connB.image ? (
-                    <img
-                      src={connB.image}
-                      alt={connB.name}
-                      className="h-9 w-9 shrink-0 rounded border border-slate-200 bg-white object-contain p-0.5"
-                    />
-                  ) : (
-                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded bg-purple-100 font-bold text-purple-700">
-                      B
-                    </div>
-                  )}
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded bg-purple-100 font-bold text-purple-700">
+                    B
+                  </div>
                   <div className="min-w-0">
                     <p title={connB.name} className="font-semibold text-slate-800 truncate">{connB.name}</p>
                     <p title={connBSummary} className="text-[11px] text-slate-500 truncate">
@@ -279,19 +263,9 @@ function AutoQuoteConfigForm({
         {selectedWire ? (
           <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50/80 p-2.5">
             <div className="flex items-center gap-2.5 min-w-0">
-              {selectedWire.image ? (
-                <div className="flex h-9 w-12 shrink-0 items-center justify-center overflow-hidden rounded-md border border-slate-200 bg-slate-100/90 p-1">
-                  <img
-                    src={selectedWire.image}
-                    alt={selectedWire.name}
-                    className="h-full w-full object-contain scale-125"
-                  />
-                </div>
-              ) : (
-                <div className="flex h-9 w-12 shrink-0 items-center justify-center rounded-md bg-slate-200 text-slate-700">
-                  <Cable className="h-5 w-5" />
-                </div>
-              )}
+              <div className="flex h-9 w-12 shrink-0 items-center justify-center rounded-md bg-slate-200 text-slate-700">
+                <Cable className="h-5 w-5" />
+              </div>
               <div className="min-w-0">
                 <p title={selectedWire.name} className="font-semibold text-slate-800 truncate">{selectedWire.name}</p>
                 <p title={wireSummary} className="text-[11px] text-slate-500 truncate">

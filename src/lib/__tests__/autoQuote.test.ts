@@ -214,6 +214,27 @@ describe('autoQuote', () => {
     expect(result.issues).toEqual([]);
   });
 
+  it('strips connector images from the quote config so image hydration does not change the request', () => {
+    const form = { ...DEFAULT_AUTO_QUOTE_FORM, connectorAId: 'conn-m12', connectorBId: 'conn-m8', wireResourceId: 'res-wire-1', outerMoldSpecId: 'mold-pvc-1' };
+    const withImagesCatalog = {
+      ...mockCatalog,
+      connectors: mockCatalog.connectors.map((connector) => ({
+        ...connector,
+        image: 'blob:image',
+        imageVariants: { before: 'blob:before' },
+      })),
+    };
+    const withImages = buildAutoQuoteConfig(form, withImagesCatalog).config!;
+    const withoutImages = buildAutoQuoteConfig(form, mockCatalog).config!;
+
+    for (const end of withImages.connectors) {
+      expect(end.connector.image).toBeUndefined();
+      expect(end.connector.imageVariants).toEqual({});
+    }
+    const stable = (config: typeof withImages) => JSON.stringify({ ...config, createdAt: 0, updatedAt: 0 });
+    expect(stable(withImages)).toBe(stable(withoutImages));
+  });
+
   it.each([
     { coreCount: 6, shielded: true },
     { coreCount: 4, shielded: false },

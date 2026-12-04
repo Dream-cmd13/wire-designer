@@ -20,13 +20,21 @@ import type { Connector, OvermoldSpec } from '@/types/harness';
 export type { CatalogWire } from '@/types/catalog';
 
 export interface LoadCatalogSnapshotOptions {
-  deferImages?: boolean;
-  onImagesReady?: (snapshot: CatalogSnapshot) => void;
+  /** 为 false 时只返回文字目录，图片由 hydrateImages 按需补齐；默认 true。 */
+  includeImages?: boolean;
 }
 
 type CatalogItemOf<K extends CatalogItemKind> = Extract<CatalogItemRow, { kind: K }>;
 
 const SNAPSHOT_KINDS = ['connector', 'wire', 'overmold'] as const;
+
+/** Supabase 默认单次最多返回 1000 行，目录查询按页读取直至取完。 */
+const CATALOG_PAGE_SIZE = 1000;
+
+interface CatalogImageSource {
+  imagePath: string | null;
+  imageVariants: Record<string, string>;
+}
 
 function mapConnectorBase(item: CatalogItemOf<'connector'>): Connector {
   return {
@@ -161,6 +169,8 @@ function engineeringWireFields(spec: CatalogItemOf<'wire'>['spec']): CatalogWire
 export class CatalogRepository {
   private readonly client: SupabaseClient | null;
   private readonly requireSession: SessionGuard;
+  /** 最近一次 loadSnapshot 读到的图片路径，按 resourceItemId 索引，供 hydrateImages 使用。 */
+  private imageSources: Map<string, CatalogImageSource> | null = null;
 
   constructor(
     client: SupabaseClient | null = supabase,
@@ -191,17 +201,29 @@ export class CatalogRepository {
     }
   }
 
+  private async fetchCatalogRows(kinds: readonly CatalogItemKind[]): Promise<unknown[]> {
+    const rows: unknown[] = [];
+    for (let from = 0; ; from += CATALOG_PAGE_SIZE) {
+      const { data, error } = await this.requireClient()
+        .from('catalog_items')
+        .select(CATALOG_ITEM_COLUMNS)
+        .in('kind', [...kinds])
+        .order('sort_order')
+        .order('name')
+        .order('id')
+        .range(from, from + CATALOG_PAGE_SIZE - 1);
+      if (error) throw new CatalogRepositoryError(error.message);
+      const page = (data ?? []) as unknown[];
+      rows.push(...page);
+      if (page.length < CATALOG_PAGE_SIZE) return rows;
+    }
+  }
+
   private async items<K extends CatalogItemKind>(kind: K): Promise<Array<CatalogItemOf<K>>> {
     await this.requireSession();
-    const { data, error } = await this.requireClient()
-      .from('catalog_items')
-      .select(CATALOG_ITEM_COLUMNS)
-      .eq('kind', kind)
-      .order('sort_order')
-      .order('name');
-    if (error) throw new CatalogRepositoryError(error.message);
+    const data = await this.fetchCatalogRows([kind]);
 
-    return (data ?? []).map((value) => {
+    return data.map((value) => {
       const item = this.parseCatalogRow(value, kind);
       if (item.kind !== kind) throw new CatalogRepositoryError('目录类型与查询条件不一致。');
       return item as CatalogItemOf<K>;
@@ -210,25 +232,28 @@ export class CatalogRepository {
 
   private async snapshotItems() {
     await this.requireSession();
-    const { data, error } = await this.requireClient()
-      .from('catalog_items')
-      .select(CATALOG_ITEM_COLUMNS)
-      .in('kind', [...SNAPSHOT_KINDS])
-      .order('sort_order')
-      .order('name');
-    if (error) throw new CatalogRepositoryError(error.message);
+    const data = await this.fetchCatalogRows(SNAPSHOT_KINDS);
 
     const connectors: Array<CatalogItemOf<'connector'>> = [];
     const wires: Array<CatalogItemOf<'wire'>> = [];
     const overmolds: Array<CatalogItemOf<'overmold'>> = [];
+    const sources = new Map<string, CatalogImageSource>();
 
-    for (const value of data ?? []) {
+    for (const value of data) {
       const item = this.parseCatalogRow(value, 'snapshot');
-      if (item.kind === 'connector') connectors.push(item);
-      else if (item.kind === 'wire') wires.push(item);
-      else if (item.kind === 'overmold') overmolds.push(item);
+      if (item.kind === 'connector') {
+        connectors.push(item);
+        sources.set(item.id, { imagePath: item.image_path, imageVariants: item.image_variants });
+      } else if (item.kind === 'wire') {
+        wires.push(item);
+        sources.set(item.id, { imagePath: item.image_path, imageVariants: {} });
+      } else if (item.kind === 'overmold') {
+        overmolds.push(item);
+        sources.set(item.id, { imagePath: item.image_path, imageVariants: {} });
+      }
     }
 
+    this.imageSources = sources;
     return { connectors, wires, overmolds };
   }
 
@@ -292,28 +317,34 @@ export class CatalogRepository {
     return { items, hasImages };
   }
 
-  private async hydrateSnapshotImages(
-    baseSnapshot: CatalogSnapshot,
-    grouped: {
-      connectors: Array<CatalogItemOf<'connector'>>;
-      wires: Array<CatalogItemOf<'wire'>>;
-      overmolds: Array<CatalogItemOf<'overmold'>>;
-    },
-  ): Promise<{ snapshot: CatalogSnapshot; hasImages: boolean }> {
+  /**
+   * 按最近一次 loadSnapshot 读到的图片路径为快照补齐图片（按 resourceItemId 匹配，不修改入参）。
+   * 尚未从服务端加载过目录（例如快照仅来自本地缓存）时返回 null。
+   */
+  async hydrateImages(snapshot: CatalogSnapshot): Promise<CatalogSnapshot | null> {
+    const sources = this.imageSources;
+    if (!sources) return null;
+    const source = (id: string | undefined) => (id ? sources.get(id) : undefined);
     const [connectors, wires, overmolds] = await Promise.all([
-      this.hydrateConnectors(baseSnapshot.connectors, grouped.connectors),
-      this.hydrateWires(baseSnapshot.wires, grouped.wires),
-      this.hydrateOvermolds(baseSnapshot.overmolds, grouped.overmolds),
+      Promise.all(snapshot.connectors.map(async (connector) => {
+        const item = source(connector.resourceItemId);
+        if (!item) return connector;
+        const [image, imageVariants] = await Promise.all([
+          this.imageUrl(item.imagePath),
+          this.imageVariants(item.imageVariants),
+        ]);
+        return { ...connector, imageVariants, image };
+      })),
+      Promise.all(snapshot.wires.map(async (wire) => {
+        const item = source(wire.resourceItemId);
+        return item ? { ...wire, image: await this.imageUrl(item.imagePath) } : wire;
+      })),
+      Promise.all(snapshot.overmolds.map(async (overmold) => {
+        const item = source(overmold.resourceItemId);
+        return item ? { ...overmold, image: await this.imageUrl(item.imagePath) } : overmold;
+      })),
     ]);
-    return {
-      hasImages: connectors.hasImages || wires.hasImages || overmolds.hasImages,
-      snapshot: {
-        ...baseSnapshot,
-        connectors: connectors.items,
-        wires: wires.items,
-        overmolds: overmolds.items,
-      },
-    };
+    return { ...snapshot, connectors, wires, overmolds };
   }
 
   async listConnectors(): Promise<Connector[]> {
@@ -341,19 +372,8 @@ export class CatalogRepository {
       loadedAt: Date.now(),
     };
 
-    if (options?.deferImages) {
-      void this.hydrateSnapshotImages(baseSnapshot, grouped)
-        .then(({ snapshot: hydrated, hasImages }) => {
-          if (hasImages) {
-            options.onImagesReady?.(hydrated);
-          }
-        })
-        .catch(() => undefined);
-      return baseSnapshot;
-    }
-
-    const { snapshot: hydrated } = await this.hydrateSnapshotImages(baseSnapshot, grouped);
-    return hydrated;
+    if (options?.includeImages === false) return baseSnapshot;
+    return (await this.hydrateImages(baseSnapshot)) ?? baseSnapshot;
   }
 }
 

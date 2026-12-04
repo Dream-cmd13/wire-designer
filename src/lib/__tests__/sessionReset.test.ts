@@ -4,6 +4,7 @@ import { readCatalogCache, writeCatalogCache } from '@/lib/catalogCache';
 
 const mocks = vi.hoisted(() => ({
   loadSnapshot: vi.fn(),
+  hydrateImages: vi.fn(),
   priceLoad: vi.fn(),
   priceMerge: vi.fn(),
   priceSave: vi.fn(),
@@ -11,7 +12,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('@/lib/catalogRepository', () => ({
-  catalogRepository: { loadSnapshot: mocks.loadSnapshot },
+  catalogRepository: { loadSnapshot: mocks.loadSnapshot, hydrateImages: mocks.hydrateImages },
 }));
 
 vi.mock('@/repositories/priceRepository', () => ({
@@ -38,6 +39,8 @@ function deferred<T>() {
 describe('session data reset', () => {
   beforeEach(() => {
     mocks.loadSnapshot.mockReset();
+    mocks.hydrateImages.mockReset();
+    useCatalogStore.setState({ imagesWanted: false });
     mocks.priceLoad.mockReset();
     mocks.priceMerge.mockReset();
     mocks.priceSave.mockReset();
@@ -150,6 +153,31 @@ describe('session data reset', () => {
     expect(useFinishedHarnessStore.getState().loading).toBe(false);
   });
 
+  it('loads the catalog without images and hydrates them only when a page wants them', async () => {
+    const base = {
+      connectors: [{ id: 'c1', resourceItemId: 'r1', name: '连接器', pinCount: 4, type: 'male' as const, pinLabels: ['1', '2', '3', '4'] }],
+      wires: [],
+      overmolds: [],
+      loadedAt: Date.now(),
+    };
+    const hydrated = { ...base, connectors: [{ ...base.connectors[0], image: 'blob:img' }] };
+    mocks.loadSnapshot.mockResolvedValue(base);
+    mocks.hydrateImages.mockResolvedValue(hydrated);
+
+    await useCatalogStore.getState().initialize();
+    expect(mocks.loadSnapshot).toHaveBeenCalledWith({ includeImages: false });
+    expect(mocks.hydrateImages).not.toHaveBeenCalled();
+    expect(useCatalogStore.getState().snapshot).toBe(base);
+
+    useCatalogStore.getState().setImagesWanted(true);
+    await useCatalogStore.getState().ensureImages();
+    expect(mocks.hydrateImages).toHaveBeenCalledTimes(1);
+    expect(useCatalogStore.getState().snapshot?.connectors[0].image).toBe('blob:img');
+
+    await useCatalogStore.getState().ensureImages();
+    expect(mocks.hydrateImages).toHaveBeenCalledTimes(1);
+  });
+
   it('hydrates immediately from cached catalog for eligible user, refreshes in background, and clears on reset', async () => {
     const store = new Map<string, string>();
     vi.stubGlobal('localStorage', {
@@ -190,11 +218,7 @@ describe('session data reset', () => {
       currentUser: { id: 'engineer', name: '工程师', email: 'engineer@test', createdAt: 1, role: 'engineer', mustChangePassword: false },
     });
     const pendingRefresh = deferred<unknown>();
-    let capturedOnImagesReady: ((hydrated: unknown) => void) | undefined;
-    mocks.loadSnapshot.mockImplementation((opts?: { onImagesReady?: (hydrated: unknown) => void }) => {
-      capturedOnImagesReady = opts?.onImagesReady;
-      return pendingRefresh.promise;
-    });
+    mocks.loadSnapshot.mockReturnValue(pendingRefresh.promise);
 
     await useCatalogStore.getState().initialize();
     expect(useCatalogStore.getState().status).toBe('ready');
@@ -213,13 +237,18 @@ describe('session data reset', () => {
     expect(useCatalogStore.getState().refreshing).toBe(false);
     expect(useCatalogStore.getState().snapshot?.connectors[0].name).toBe('最新连接器');
 
-    // reset 后清理缓存且迟到的图片回调不回填
+    // reset 后清理缓存且迟到的图片补齐不回填
+    const pendingImages = deferred<unknown>();
+    mocks.hydrateImages.mockReturnValue(pendingImages.promise);
+    useCatalogStore.getState().setImagesWanted(true);
+    const imagesTask = useCatalogStore.getState().ensureImages();
     useCatalogStore.getState().reset();
     expect(readCatalogCache('engineer')).toBeNull();
-    capturedOnImagesReady?.({
+    pendingImages.resolve({
       ...freshSnapshot,
       connectors: [{ ...freshSnapshot.connectors[0], image: 'blob:late' }],
     });
+    await imagesTask;
     expect(useCatalogStore.getState().snapshot).toBeNull();
   });
 });

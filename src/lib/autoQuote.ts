@@ -55,6 +55,16 @@ export function isSupportedOvermold(spec: OvermoldSpec): boolean {
   return spec.outerMaterial === '黑色PVC' && spec.outerHardness === '45P';
 }
 
+/**
+ * 报价 config 中的连接器不携带图片：服务端核价不读取图片字段，
+ * 且目录图片补齐后的 blob URL 会改变请求 key，导致同一选配被重复核价。
+ */
+function quoteConnector(connector: Connector): Connector {
+  const rest: Connector = { ...connector, imageVariants: {} };
+  delete rest.image;
+  return rest;
+}
+
 /** 各物料独立选择；切换 A 端时保留仍在目录中的 B 端和线材，仅在未选线材时优先选取匹配线材。 */
 export function deriveAutoQuoteSelection(form: AutoQuoteFormState, catalog: CatalogSnapshot | null) {
   const connA = catalog?.connectors.find((item) => item.id === form.connectorAId)
@@ -161,7 +171,7 @@ export function buildAutoQuoteConfig(
   const connectors = [
     {
       id: 'quote-conn-a',
-      connector: connA,
+      connector: quoteConnector(connA),
       label: 'A 端',
       position: { x: 50, y: 150 },
       jumpers: [],
@@ -171,7 +181,7 @@ export function buildAutoQuoteConfig(
   if (form.endpointBType === 'connector' && connB) {
     connectors.push({
       id: 'quote-conn-b',
-      connector: connB,
+      connector: quoteConnector(connB),
       label: 'B 端',
       position: { x: 550, y: 150 },
       jumpers: [],
