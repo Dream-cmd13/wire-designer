@@ -12,6 +12,14 @@
 
 ## 迁移清单
 
+### 202612081400_clean_and_complete_dp_ds_df_lp_connectors.sql
+
+- 前置条件：`20261208_import_dp_ds_df_lp_connectors.sql` 已安装。
+- 影响范围：在不修改既有 330 款 M8/M12 连接器及原价的前提下，先校验无项目/图纸引用并清理首轮混入的 1 条无外壳半成品（`dp2110-s7-zt`），将首轮已导入的 169 条 `DS`/`DF` 连接器补齐 `"shielded": true`，并按统一清洗规则（剔除未上架、缺最低售价、非连接器防尘盖/螺母/成品线束、半成品主体及误挂非本系列 `SF2010S12` 共 11 条）增量补导剩余 694 款合规 `DP/DS/DF/LP` 连接器及采购价（`最低售价 × 0.8`，`DP` 设 `false`、`DS`/`DF` 设 `true`、`LP` 按源属性）；完成后总连接器达到 `1,461` 条（`M8/M12` 330 + `DP` 806 + `DS` 160 + `DF` 159 + `LP` 6），自动报价白名单仍仅限 `M8/M12`。
+- 备份：`public.suppliers`、`public.catalog_items`（`kind = 'connector'`）、`public.material_prices`（`kind = 'connector'`）全量记录及计数（`backups/connectors-backup-202612081400.json`）。
+- 校验：原有 330 款 M8/M12 连接器与价格完整不变；`dp2110-s7-zt` 已删除；连接器与连接器价格总数均达到 `1,461` 条且按 `(resource_id, specification)` 一一匹配无重复；`1,131` 条 `DP/DS/DF/LP` 全部具有布尔型 `shielded`。
+- 回退：确认无项目/图纸引用后执行 `backups/202612081400_rollback_dp_ds_df_lp_cleanup.sql`，仅删除本批补导的 694 条 `catalog_items`（级联删除对应价格）并将首轮 169 条 `DS`/`DF` 移回未维护 `shielded` 状态；如需还原 `dp2110-s7-zt` 从 `backups/connectors-backup-202612081400.json` 恢复。
+
 ### 20261208_import_dp_ds_df_lp_connectors.sql
 
 - 前置条件：`10_schema/02_catalog.sql`、`10_schema/03_material_prices.sql`、`10_schema/04_suppliers.sql` 及 `20261202_import_m8_m12_connectors.sql` 已安装。
