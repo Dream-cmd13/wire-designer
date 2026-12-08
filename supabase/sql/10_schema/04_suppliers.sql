@@ -49,6 +49,9 @@ insert into public.suppliers (supplier_name, supplier_no) values
   ('东莞市合丰景程电子科技有限公司', 'A600'),
   ('联速', 'A609'),
   ('淘宝', 'G00624'),
-  ('嘉艺', 'A580')
+  ('嘉艺', 'A580'),
+  ('禾丰电子', 'A500'),
+  ('英茂', 'A551'),
+  ('慈溪市迅连通连接器厂', 'G50145_LS')
 on conflict (supplier_name) do update
 set supplier_no = excluded.supplier_no, updated_at = now();

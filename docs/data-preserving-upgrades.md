@@ -12,6 +12,14 @@
 
 ## 迁移清单
 
+### 20261208_import_dp_ds_df_lp_connectors.sql
+
+- 前置条件：`10_schema/02_catalog.sql`、`10_schema/03_material_prices.sql`、`10_schema/04_suppliers.sql` 及 `20261202_import_m8_m12_connectors.sql` 已安装。
+- 影响范围：幂等补齐供应商 `禾丰电子 (A500)`、`英茂 (A551)`、`慈溪市迅连通连接器厂 (G50145_LS)`，按 `wanlian_shop` 上架且有最低售价的焊线式电缆端连接器（`DP` 266、`DS` 79、`DF` 90、`LP` 3，排除面板插座、螺钉压接款、LP24 成品线束、DSY/DWF 边界款及误挂在 DF20 类目下的 `SF2010S12`）增量写入 `public.catalog_items` 与 `public.material_prices`（采购价按 `最低售价 × 0.8` 写入，共净新增 438 条，总连接器达到 768 条）；`DP` `shielded` 设为 `false`，`LP` 按商城原属性写入，`DS`/`DF` 暂不写入 `shielded` 待工程师确认；完整保留既有 330 款连接器的 UUID、名称、图片绑定与原价记录；不放开自动报价白名单（仍仅限 M8/M12）。
+- 备份：`public.suppliers`、`public.catalog_items`（`kind = 'connector'`）、`public.material_prices`（`kind = 'connector'`）全量记录及计数（`backups/connectors-backup-20261208.json`）。
+- 校验：原有 25 家供应商、330 款连接器与价格完整不变；供应商总数达到 28 家，连接器与连接器价格总数均达到 768 条且按 `(resource_id, specification)` 一一匹配无重复；新增 438 条满足 `DP:266 / DS:79 / DF:90 / LP:3`。
+- 回退：确认无项目/图纸引用后执行 `backups/20261208_rollback_dp_ds_df_lp_connectors.sql`，仅按本批次精确 `code` 与 UUID 删除新增的 438 条 `catalog_items`（对应 `material_prices` 级联删除）及无人引用的 `A500`/`A551`/`G50145_LS` 供应商，保留既有 330 款连接器及全部业务数据。
+
 ### 20261202_import_m8_m12_connectors.sql / 20261202_dedupe_connector_prices.sql
 
 - 前置条件：`10_schema/02_catalog.sql`、`10_schema/03_material_prices.sql`、`10_schema/04_suppliers.sql` 及基础连接器种子已安装。

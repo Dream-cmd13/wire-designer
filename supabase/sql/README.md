@@ -1,3 +1,9 @@
+## DP/DS/DF/LP 焊线连接器批量导入（2026-12-08）
+
+现有库执行 [`supabase/updates/20261208_import_dp_ds_df_lp_connectors.sql`](../updates/20261208_import_dp_ds_df_lp_connectors.sql)；全新库在执行基础表、种子及 `20261202_import_m8_m12_connectors.sql` 后按需执行。迁移会幂等补齐供应商 `禾丰电子 (A500)`、`英茂 (A551)`、`慈溪市迅连通连接器厂 (G50145_LS)`，按 `wanlian_shop` 上架且有最低售价的焊线式电缆端插头/对接头（`DP` 266、`DS` 79、`DF` 90、`LP` 3，排除面板插座、螺钉压接款、LP24 成品线束、DSY/DWF 边界款及误挂在 DF20 类目下的 `SF2010S12`）增量写入 `public.catalog_items` 与 `public.material_prices`（采购价按 `最低售价 × 0.8` 写入，净新增 438 条，总数达到 768 条）；通过 `on conflict do nothing` 完整保留既有 330 款连接器的 UUID、名称、图片绑定与原价记录；`DP` 屏蔽属性固定为 `false`，`LP` 按源库维护的布尔值写入，`DS`/`DF` 暂不写入 `shielded` 待工程师确认；自动报价范围仍限定 M8/M12 不变。
+
+执行前备份 `public.suppliers`、`public.catalog_items`（`kind = 'connector'`）与 `public.material_prices`（`kind = 'connector'`）至 `backups/connectors-backup-20261208.json`（25 家供应商、330 条连接器、330 条价格）；执行后核对原有 330 条完整保留、供应商数达到 28 家、连接器与连接器价格均达到 768 条且按 `(resource_id, specification)` 唯一一一匹配。回退时在确认无项目/图纸引用后执行 `backups/20261208_rollback_dp_ds_df_lp_connectors.sql`（仅按本批次精确 `code`/UUID 删除新增 438 条，对应价格级联删除，并清理无人引用的 `A500`/`A551`/`G50145_LS`）。
+
 ## 自动报价按需快照查询优化（2026-12-04）
 
 现有库执行 [`supabase/updates/20261204_quote_snapshot_scoped.sql`](../updates/20261204_quote_snapshot_scoped.sql)，并同步构建部署 `quote` Edge Function（`npm run quote:build` + `supabase functions deploy quote`）与前端；全新库直接使用已更新的 `10_schema/03_material_prices.sql` 与 `10_schema/07_pricing_permissions.sql`。迁移为 `public.material_prices(resource_id)` 建立索引，并将 `public.quote_snapshot` 升级为支持 `item_ids uuid[]`、`overmold_codes text[]` 按需过滤（默认 `null` 时兼容全量快照），不改动或删除任何既有业务表、目录或价格数据。
@@ -127,6 +133,7 @@ values ('替换为准确的管理员账号UUID'::uuid, 'admin');
 8. `supabase/updates/20261104_model_preview.sql`（三维模型元数据、私有桶及权限）
 9. `supabase/updates/20261126_model_file_limit_50_mib.sql`（三维模型直接升级至 50 MiB，配套发布新前端；跳过尚未执行的 30 MiB 迁移）
 10. `supabase/updates/20261202_import_m8_m12_connectors.sql`、`20261202_dedupe_connector_prices.sql`（增量导入 318 款 M8/M12 连接器及采购价并去重，保留既有 12 款及原价）
+11. `supabase/updates/20261208_import_dp_ds_df_lp_connectors.sql`（增量导入 438 款 DP/DS/DF/LP 焊线电缆端连接器及采购价，保留既有 330 款及原价）
 
 执行前备份相关表并记录行数/哈希；执行后核对既有数据未变；回退与验证细节见 [数据保留升级说明](../../docs/data-preserving-upgrades.md)。
 
@@ -154,6 +161,7 @@ values ('替换为准确的管理员账号UUID'::uuid, 'admin');
 18. `40_seed/06_finished_harness_cost_analyses.sql`：写入 43 个成品方案成本分析、工序工时与定价公式推导基线数据（只新增或更新，可单独重复执行）。
 19. `40_seed/07_finished_harness_drawings.sql`：为原本无图纸的成品方案回填补充 2D 图纸对象路径（仅当 `file_2d` 为空时更新，可单独重复执行）。
 20. `supabase/updates/20261202_import_m8_m12_connectors.sql`、`20261202_dedupe_connector_prices.sql`：增量补充 318 款 M8/M12 上架完整连接器目录与采购价（`最低售价 × 0.8`），并确保价格键唯一不重复。
+21. `supabase/updates/20261208_import_dp_ds_df_lp_connectors.sql`：增量补充 438 款 DP/DS/DF/LP 焊线电缆端连接器目录与采购价（`最低售价 × 0.8`），保留既有 330 款连接器及价格。
 
 新增成品线束表与成本分析也可以在已有数据库上单独执行第 5、6、17、18、19 步，共享价格种子（第 16 步）同样可单独重复执行，无需执行任何 reset。若后续更新了 `excel/` 目录下的成本分析表格，运行 `npm run supabase:export-cost-seed` 刷新第 18 步种子后重新执行该文件：种子只新增或更新，不删除来源之外的历史记录；如需处理旧料号重命名，必须单独提供有准确旧新映射的迁移，不得以“本次未出现”作为删除授权。刷新前先确认本地 Excel 来源完整并审查种子差异，禁止直接执行到远程库。
 
