@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "source": "Aligned with server/pricing.ts, docs/报价业务规则.md, and 43 historical cost analyses in supabase/sql/40_seed/06_finished_harness_cost_analyses.sql",
+  "formulaDefaults": {
+    "materialLossRate": 0.03,
+    "processingLossRate": 0.05,
+    "marginRate": 0.20,
+    "freightRate": 0.03
+  },
+  "finishingByLengthMm": {
+    "500": { "电测": 0.05, "外观": 0.05, "包装人工": 0.05 },
+    "1000": { "电测": 0.10, "外观": 0.20, "包装人工": 0.10 },
+    "2000": { "电测": 0.10, "外观": 0.20, "包装人工": 0.20 },
+    "3000": { "电测": 0.10, "外观": 0.20, "包装人工": 0.20 },
+    "5000": { "电测": 0.10, "外观": 0.20, "包装人工": 0.30 }
+  },
+  "standardProcesses": {
+    "裁线": { "unit": "半米", "defaultRate": 0.05, "source": "系统标准(0.05/半米)", "note": "单根线长向上取整到500mm" },
+    "去皮": { "unit": "点", "defaultRate": 0.05, "source": "系统标准(0.05/点)", "note": "芯线端头剥皮" },
+    "去外皮": { "unit": "端", "defaultRate": 0.05, "source": "系统标准(0.05/端)", "note": "护套线/复合线外被剥除" },
+    "处理编织": { "unit": "端", "defaultRate": 0.10, "source": "系统标准(0.10/端)", "note": "屏蔽线编织层理顺/捻股" },
+    "热缩编织": { "unit": "端", "defaultRate": 0.10, "source": "系统标准(0.10/端)", "note": "屏蔽线编织层热缩绝缘保护" },
+    "焊接": { "unit": "点", "defaultRate": 0.20, "source": "系统标准(0.20/点)", "note": "芯线或屏蔽焊点" },
+    "成型": { "unit": "点", "defaultRate": 0.20, "source": "系统标准(0.20/点)", "note": "注塑内模/外模各计1点" },
+    "沾锡": { "unit": "点", "defaultRate": 0.05, "source": "系统标准(0.05/点)", "note": "自由端剥皮沾锡（含屏蔽线）" }
+  },
+  "extendedProcesses": {
+    "压接端子": { "unit": "点", "defaultRate": 0.05, "range": [0.02, 0.10], "source": "历史库(0.05~0.10)", "note": "自动机0.02，常规/超微端子0.05~0.10" },
+    "压管型端子": { "unit": "点", "defaultRate": 0.10, "range": [0.08, 0.12], "source": "历史库(压管型端子0.10)", "note": "冷压针形/管型端头" },
+    "穿胶壳": { "unit": "点", "defaultRate": 0.05, "range": [0.03, 0.15], "source": "历史库(0.03~0.15)", "note": "压好端子的芯线插入胶壳孔位" },
+    "螺钉压接": { "unit": "点", "defaultRate": 0.20, "range": [0.15, 0.25], "source": "历史库(螺钉压接0.20)", "note": "Phoenix/欧式接线端子螺钉锁紧" },
+    "焊线热缩": { "unit": "点", "defaultRate": 0.30, "range": [0.20, 0.30], "source": "历史库(焊线热缩0.30)", "note": "接续焊线并套热缩管绝缘" },
+    "打UV胶": { "unit": "处", "defaultRate": 1.00, "range": [0.80, 1.20], "source": "历史库(WL-B21-408/409)", "note": "焊点或出线口点UV胶绝缘固化" },
+    "热缩管处理": { "unit": "处", "defaultRate": 0.06, "range": [0.05, 0.10], "source": "历史库(0.06/处)", "note": "裁切+穿管+热风吹缩全套" },
+    "吹管": { "unit": "处", "defaultRate": 0.05, "range": [0.03, 0.08], "source": "历史库(吹管0.05/处)", "note": "热缩管加热收缩固定" },
+    "号码管打印+热缩": { "unit": "处", "defaultRate": 0.10, "range": [0.05, 0.15], "source": "历史库(标签+热缩0.10)", "note": "号码管或标签打印并热缩/贴附" },
+    "双绞": { "unit": "组", "defaultRate": 0.10, "range": [0.08, 0.15], "source": "非标参考价", "note": "短段（≤500mm）信号线对双绞" },
+    "长段双绞": { "unit": "组", "defaultRate": 0.15, "range": [0.12, 0.25], "source": "非标参考价", "note": "长段（>500mm）信号线对双绞" },
+    "主干螺旋缠胶带": { "unit": "段", "defaultRate": 0.50, "range": [0.30, 0.80], "source": "非标参考价(视觉差异)", "note": "主干大段螺旋缠绕布基/绝缘胶带" },
+    "同轴阶梯剥线": { "unit": "端", "defaultRate": 0.15, "range": [0.10, 0.25], "source": "非标参考价(三阶同轴剥皮)", "note": "RG405/同轴线外被-屏蔽-内绝缘三阶剥皮" },
+    "屏蔽层焊接+弯头封装": { "unit": "端", "defaultRate": 0.30, "range": [0.20, 0.40], "source": "历史库参考(0.20~0.30)", "note": "RF同轴屏蔽焊接及90°弯头背盖封焊/压装" },
+    "RF射频测试": { "unit": "条", "defaultRate": 0.20, "range": [0.15, 0.50], "source": "非标射频测试参考", "note": "网分仪(VNA)驻波比/插损测试" },
+    "编织网管热切": { "unit": "端", "defaultRate": 0.10, "range": [0.05, 0.15], "source": "历史库参考", "note": "PET编织网管裁切并热切防散口" },
+    "穿网管+扎带锁紧": { "unit": "条", "defaultRate": 0.40, "range": [0.30, 0.50], "source": "历史库(穿管0.30+扎带)", "note": "穿扩张编织网管并用尼龙扎带锁紧两端" }
+  }
+}
