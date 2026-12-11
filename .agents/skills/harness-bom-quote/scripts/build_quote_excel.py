@@ -34,6 +34,7 @@ font_muted = Font(name=FONT_FAMILY, size=10, italic=True, color="666666")
 font_warn = Font(name=FONT_FAMILY, size=10, bold=True, color="7F4F00")
 font_uv = Font(name=FONT_FAMILY, size=10, bold=False, color="0F3D5E")
 font_uv_bold = Font(name=FONT_FAMILY, size=10, bold=True, color="0F3D5E")
+font_conf_a = Font(name=FONT_FAMILY, size=10, bold=True, color="137333")
 font_note = Font(name=FONT_FAMILY, size=9, italic=True, color="4A5568")
 font_total = Font(name=FONT_FAMILY, size=11, bold=True, color="1F4E78")
 
@@ -46,6 +47,7 @@ fill_zebra = PatternFill("solid", fgColor="F5F7FA")
 fill_muted = PatternFill("solid", fgColor="F2F2F2")
 fill_warn = PatternFill("solid", fgColor="FFF3CD")
 fill_uv = PatternFill("solid", fgColor="E8F4FD")
+fill_conf_a = PatternFill("solid", fgColor="E6F4EA")
 fill_input = PatternFill("solid", fgColor="FAFDF7")
 fill_highlight = PatternFill("solid", fgColor="D9E8FB")
 
@@ -222,6 +224,421 @@ def row_style_for_tag(tag: str, zebra_idx: int) -> tuple[PatternFill, Font]:
     if tag == "muted":
         return fill_muted, font_muted
     return (fill_white if zebra_idx % 2 == 0 else fill_zebra), font_body
+
+
+def normalize_confidence(raw: Any, default_level: str = "C", for_labor: bool = False) -> tuple[str, str]:
+    """Normalize confidence grade letter ('A'/'B'/'C') and canonical display label."""
+    s = str(raw or "").strip()
+    upper = s.upper()
+    if upper.startswith("A") or "A级" in s:
+        label = s if ("A级" in s or "-" in s) else ("A级-系统定价引擎" if for_labor else "A级-内部历史库")
+        return "A", label
+    if upper.startswith("B") or "B级" in s:
+        label = s if ("B级" in s or "-" in s) else "B级-公开平台行情"
+        return "B", label
+    if upper.startswith("C") or "C级" in s:
+        label = s if ("C级" in s or "-" in s) else ("C级-非标估算(待核定)" if for_labor else "C级-同类估算(需询价)")
+        return "C", label
+
+    if default_level == "A":
+        return "A", "A级-系统定价引擎" if for_labor else "A级-内部历史库"
+    if default_level == "B":
+        return "B", "B级-公开平台行情"
+    return "C", "C级-非标估算(待核定)" if for_labor else "C级-同类估算(需询价)"
+
+
+def confidence_style(grade_or_label: str) -> tuple[PatternFill, Font]:
+    """Return fill and bold/colored font corresponding to A/B/C confidence tier."""
+    s = str(grade_or_label or "").upper()
+    if s.startswith("A"):
+        return fill_conf_a, font_conf_a
+    if s.startswith("B"):
+        return fill_uv, font_uv_bold
+    return fill_warn, font_warn
+
+
+def infer_material_source_fields(
+    item: dict[str, Any],
+    pricing_mode: str,
+    default_query_date: str,
+) -> dict[str, str]:
+    """Infer structured price-source fields when optional keys are omitted from spec.json."""
+    tag = item.get("style", "normal")
+    raw_channel = str(item.get("sourceChannel", "")).strip()
+    raw_note = str(item.get("priceNote") or item.get("note", "")).strip()
+    raw_range = str(item.get("priceRange", "")).strip()
+    raw_type = str(item.get("sourceType", "")).strip()
+    raw_advice = str(item.get("reviewAdvice", "")).strip()
+    q_date = str(item.get("queryDate") or default_query_date or "").strip()
+
+    combined = f"{raw_channel} {raw_note} {raw_range} {item.get('sourceTag', '')}"
+    combined_lower = combined.lower()
+
+    if pricing_mode != "ai_estimate" and item.get("unitPrice") is None:
+        default_grade = "C"
+        default_channel = raw_channel or "待采购询价填入"
+        default_type = raw_type or "待采购填价"
+        default_advice = raw_advice or "由采购填入正式含税单价后自动重算"
+    elif any(k in combined_lower for k in ("material_prices", "06_finished_harness", "历史", "参考资料", "系统库", "server/")):
+        default_grade = "A"
+        default_channel = raw_channel or "系统内部历史库 / 实单报价"
+        default_type = raw_type or "系统内部历史库"
+        default_advice = raw_advice or "已对齐系统历史基线，按当前批量复核即可"
+    elif any(k in combined_lower for k in ("mouser", "digikey", "lcsc", "立创", "贸泽", "1688", "淘宝", "京东", "官网", "分销", "电商")):
+        default_grade = "B"
+        default_channel = raw_channel or "公开电商 / 授权分销平台"
+        default_type = raw_type or "公开平台行情"
+        default_advice = raw_advice or "核实含税及起订量 MOQ 阶梯价"
+    elif tag == "uv":
+        default_grade = "B"
+        default_channel = raw_channel or "行业辅材耗材折算"
+        default_type = raw_type or "行业耗材折算"
+        default_advice = raw_advice or "确认胶水/辅材实际单耗或是否并入工费"
+    else:
+        default_grade = "C"
+        default_channel = raw_channel or "同类规格比价估算"
+        default_type = raw_type or "同类比价估算"
+        default_advice = raw_advice or "高优先级：向原厂/代理询含税单价与 MOQ"
+
+    grade, conf_label = normalize_confidence(item.get("confidence"), default_level=default_grade, for_labor=False)
+    if not raw_type:
+        if grade == "A":
+            raw_type = "系统内部历史库"
+        elif grade == "B":
+            raw_type = "公开平台行情"
+        else:
+            raw_type = "同类比价估算"
+
+    basis = raw_range or raw_note or "按同规格批量含税市场价/内部基准核算"
+    if q_date and q_date not in basis and grade == "B":
+        basis = f"{q_date} 查询：{basis}"
+
+    return {
+        "channel": raw_channel or default_channel,
+        "sourceType": raw_type,
+        "grade": grade,
+        "confidenceLabel": conf_label,
+        "priceRange": basis,
+        "queryDate": q_date,
+        "reviewAdvice": raw_advice or default_advice,
+    }
+
+
+def infer_labor_source_fields(op: dict[str, Any]) -> dict[str, str]:
+    """Infer structured labor-rate source fields when optional keys are omitted."""
+    raw_src = str(op.get("source", "")).strip()
+    raw_status = str(op.get("status", "")).strip()
+    raw_type = str(op.get("sourceType", "")).strip()
+    raw_basis = str(op.get("rateBasis", "")).strip()
+    raw_advice = str(op.get("reviewAdvice", "")).strip()
+    combined = f"{raw_src} {raw_status} {op.get('desc', '')}".lower()
+
+    if raw_status == "待确认" or "非标" in combined or "估算" in combined:
+        default_grade = "C"
+        default_type = raw_type or "AI 非标估算"
+        default_advice = raw_advice or "需车间工艺核定实际工时与工价"
+    elif "server/pricing" in combined or "引擎" in combined or "标准规则" in combined or "pricing.ts" in combined:
+        default_grade = "A"
+        default_type = raw_type or "系统标准规则"
+        default_advice = raw_advice or "口径已对齐系统定价引擎，按实际难点微调"
+    elif "06_finished" in combined or "历史" in combined or "基线" in combined or "baseline" in combined:
+        default_grade = "A"
+        default_type = raw_type or "系统内部历史库"
+        default_advice = raw_advice or "已对齐历史成品成本库，可按车间机台效率复核"
+    else:
+        default_grade = "B"
+        default_type = raw_type or "行业通用工艺"
+        default_advice = raw_advice or "与车间确认工时口径"
+
+    grade, conf_label = normalize_confidence(op.get("confidence"), default_level=default_grade, for_labor=True)
+    return {
+        "origin": raw_src or ("server/pricing.ts / 历史成本库" if grade == "A" else "AI 工艺经验估算"),
+        "sourceType": raw_type or default_type,
+        "grade": grade,
+        "confidenceLabel": conf_label,
+        "rateBasis": raw_basis or op.get("desc", "") or "按标准工艺费率口径核算",
+        "reviewAdvice": raw_advice or default_advice,
+    }
+
+
+def build_price_sources_sheet(
+    wb: openpyxl.Workbook,
+    title: str,
+    material_entries: list[dict[str, Any]],
+    labor_entries: list[dict[str, Any]],
+    params: dict[str, Any],
+    cost_sheet_name: str,
+    mat_start_r: int,
+    mat_end_r: int,
+    conf_col: str,
+    cost_col: str,
+    total_mat_cell: str,
+    pricing_mode: str,
+) -> dict[str, Any]:
+    """Build the standardized '价格数据来源说明' audit ledger sheet."""
+    ws = wb.create_sheet("价格数据来源说明")
+    widths = [6, 36, 13, 8, 16, 20, 36, 42, 34]
+
+    ws.merge_cells("A1:I1")
+    ws["A1"] = f"{title} — 价格与工艺费率数据来源及置信度审计台账"
+    style_range(ws, 1, 1, 9, 1, font=font_title, fill=fill_title, alignment=align_center)
+    ws.row_dimensions[1].height = 30
+
+    ws.merge_cells("A2:I2")
+    ws["A2"] = (
+        "说明：本页签记录 BOM 材料单价、加工工价与财务参数的出处、行情区间及置信度等级；"
+        "A级(浅绿)=系统内部库/定价引擎，B级(浅蓝)=立创/Mouser/DigiKey/1688 公开平台行情，C级(琥珀黄)=同类比价/非标估算（需采购/车间优先核价）。"
+    )
+    style_range(ws, 1, 2, 9, 2, font=font_label, fill=fill_label, alignment=align_left)
+    ws.row_dimensions[2].height = 28
+    ws.row_dimensions[3].height = 8
+
+    # Block 1: Material Unit Price Sources
+    ws.merge_cells("A4:I4")
+    ws["A4"] = f"一、物料含税单价数据来源台账（共 {len(material_entries)} 类物料）"
+    style_range(ws, 1, 4, 9, 4, font=font_section, fill=fill_section, alignment=align_left)
+    ws.row_dimensions[4].height = 22
+
+    mat_hdrs = [
+        "序号", "物料规格型号", "采用含税单价(元)", "单位", "来源类型",
+        "置信度等级", "具体来源平台 / 系统表 / 参考文件", "市场/历史参考区间与换算说明", "采购复核建议",
+    ]
+    for idx, text in enumerate(mat_hdrs, 1):
+        c = ws.cell(row=5, column=idx, value=text)
+        c.font = font_header
+        c.fill = fill_header
+        c.alignment = align_center
+        c.border = border_header
+    ws.row_dimensions[5].height = 26
+
+    a_cnt = b_cnt = c_cnt = 0
+    cur_r = 6
+    if material_entries:
+        for idx, m in enumerate(material_entries):
+            r = cur_r
+            rf = fill_white if idx % 2 == 0 else fill_zebra
+            grade = m["grade"]
+            if grade == "A":
+                a_cnt += 1
+            elif grade == "B":
+                b_cnt += 1
+            else:
+                c_cnt += 1
+            up = m["unitPrice"] if (pricing_mode == "ai_estimate" or m["unitPrice"] is not None) else None
+            vals = [
+                idx + 1,
+                m["spec"],
+                up if up is not None else "待填",
+                m["unit"],
+                m["sourceType"],
+                m["confidenceLabel"],
+                m["channel"],
+                m["priceRange"],
+                m["reviewAdvice"],
+            ]
+            for c_idx, val in enumerate(vals, 1):
+                c = ws.cell(row=r, column=c_idx, value=val)
+                c.border = border_cell
+                if c_idx == 6:
+                    cf, cfont = confidence_style(m["confidenceLabel"])
+                    c.fill, c.font = cf, cfont
+                else:
+                    c.fill = rf
+                    c.font = font_body_bold if c_idx in (2, 3) else font_body
+                if c_idx in (1, 4, 5, 6):
+                    c.alignment = align_center
+                elif c_idx == 3:
+                    c.alignment = align_right if isinstance(val, (int, float)) else align_center
+                    if isinstance(val, (int, float)):
+                        c.number_format = "0.0000" if float(val) < 0.1 and float(val) != 0 else "0.00"
+                else:
+                    c.alignment = align_left
+            ws.row_dimensions[r].height = estimate_height(
+                [(m["spec"], widths[1]), (m["channel"], widths[6]), (m["priceRange"], widths[7]), (m["reviewAdvice"], widths[8])],
+                min_height=24,
+            )
+            cur_r += 1
+    else:
+        ws.merge_cells(start_row=cur_r, start_column=1, end_row=cur_r, end_column=9)
+        ws.cell(row=cur_r, column=1, value="（暂无物料条目）")
+        style_range(ws, 1, cur_r, 9, cur_r, font=font_muted, fill=fill_white, alignment=align_center)
+        ws.row_dimensions[cur_r].height = 22
+        cur_r += 1
+
+    # C-grade risk summary row with live SUMIF formula
+    sum_row = cur_r
+    ws.merge_cells(start_row=sum_row, start_column=1, end_row=sum_row, end_column=9)
+    if material_entries and mat_end_r >= mat_start_r:
+        c_sum_expr = f"SUMIF({cost_sheet_name}!${conf_col}${mat_start_r}:${conf_col}${mat_end_r}, \"C级*\", {cost_sheet_name}!${cost_col}${mat_start_r}:${cost_col}${mat_end_r})"
+        tot_ref = f"{cost_sheet_name}!{total_mat_cell}"
+        risk_formula = (
+            f'="置信度统计与采购优先级提示：本单 {len(material_entries)} 类物料中 A级(内部库) {a_cnt} 项、B级(公开行情) {b_cnt} 项、C级(需询价) {c_cnt} 项；'
+            f'C 级物料材料费合计 = "&TEXT({c_sum_expr},"0.00")&" 元（占材料费 "&TEXT(IF({tot_ref}>0,{c_sum_expr}/{tot_ref},0),"0.0%")&"），'
+            + ('建议采购优先向原厂/代理询价复核。"' if c_cnt > 0 else '当前无高风险 C 级估价物料。"')
+        )
+    else:
+        risk_formula = "置信度统计：暂无可统计物料。"
+    ws.cell(row=sum_row, column=1, value=risk_formula)
+    if c_cnt > 0:
+        style_range(ws, 1, sum_row, 9, sum_row, font=font_warn, fill=fill_warn, alignment=align_left)
+    else:
+        style_range(ws, 1, sum_row, 9, sum_row, font=font_conf_a, fill=fill_conf_a, alignment=align_left)
+    ws.row_dimensions[sum_row].height = 28
+    cur_r += 1
+
+    ws.row_dimensions[cur_r].height = 8
+    cur_r += 1
+
+    # Block 2: Deduplicated Labor Process Rate Sources
+    unique_labor: list[dict[str, Any]] = []
+    seen_labor: set[tuple[str, str, str]] = set()
+    for op in labor_entries:
+        rate_str = f"{float(op.get('rate', 0)):.4f}"
+        key = (str(op.get("name", "")).strip(), rate_str, str(op.get("unit", "点")).strip())
+        if key in seen_labor:
+            continue
+        seen_labor.add(key)
+        linfo = infer_labor_source_fields(op)
+        unique_labor.append({
+            "name": key[0],
+            "rate": float(op.get("rate", 0)),
+            "unit": key[2],
+            **linfo,
+        })
+
+    ws.merge_cells(start_row=cur_r, start_column=1, end_row=cur_r, end_column=9)
+    ws.cell(row=cur_r, column=1, value=f"二、加工工艺费率数据来源台账（去重后共 {len(unique_labor)} 类工序工价）")
+    style_range(ws, 1, cur_r, 9, cur_r, font=font_section, fill=fill_section, alignment=align_left)
+    ws.row_dimensions[cur_r].height = 22
+    cur_r += 1
+
+    lab_hdrs = [
+        "序号", "工序类别 / 名称", "采用工价(元)", "单位", "来源类型",
+        "置信度等级", "具体出处文件 / 历史方案号", "规则或历史费率区间说明", "工程 / 车间复核建议",
+    ]
+    for idx, text in enumerate(lab_hdrs, 1):
+        c = ws.cell(row=cur_r, column=idx, value=text)
+        c.font = font_header
+        c.fill = fill_header
+        c.alignment = align_center
+        c.border = border_header
+    ws.row_dimensions[cur_r].height = 26
+    cur_r += 1
+
+    if unique_labor:
+        for idx, op in enumerate(unique_labor):
+            r = cur_r
+            rf = fill_white if idx % 2 == 0 else fill_zebra
+            vals = [
+                idx + 1, op["name"], op["rate"], op["unit"], op["sourceType"],
+                op["confidenceLabel"], op["origin"], op["rateBasis"], op["reviewAdvice"],
+            ]
+            for c_idx, val in enumerate(vals, 1):
+                c = ws.cell(row=r, column=c_idx, value=val)
+                c.border = border_cell
+                if c_idx == 6:
+                    cf, cfont = confidence_style(op["confidenceLabel"])
+                    c.fill, c.font = cf, cfont
+                else:
+                    c.fill = rf
+                    c.font = font_body_bold if c_idx in (2, 3) else font_body
+                if c_idx in (1, 4, 5, 6):
+                    c.alignment = align_center
+                elif c_idx == 3:
+                    c.alignment = align_right
+                    c.number_format = "0.00"
+                else:
+                    c.alignment = align_left
+            ws.row_dimensions[r].height = estimate_height(
+                [(op["name"], widths[1]), (op["origin"], widths[6]), (op["rateBasis"], widths[7]), (op["reviewAdvice"], widths[8])],
+                min_height=22,
+            )
+            cur_r += 1
+    else:
+        ws.merge_cells(start_row=cur_r, start_column=1, end_row=cur_r, end_column=9)
+        ws.cell(row=cur_r, column=1, value="（暂无工序条目）")
+        style_range(ws, 1, cur_r, 9, cur_r, font=font_muted, fill=fill_white, alignment=align_center)
+        ws.row_dimensions[cur_r].height = 22
+        cur_r += 1
+
+    ws.row_dimensions[cur_r].height = 8
+    cur_r += 1
+
+    # Block 3: Financial Pricing Formula Sources
+    ws.merge_cells(start_row=cur_r, start_column=1, end_row=cur_r, end_column=9)
+    ws.cell(row=cur_r, column=1, value="三、财务定价公式与损耗/毛利/运费参数来源")
+    style_range(ws, 1, cur_r, 9, cur_r, font=font_section, fill=fill_section, alignment=align_left)
+    ws.row_dimensions[cur_r].height = 22
+    cur_r += 1
+
+    fin_hdrs = [(1, 1, "序号"), (2, 3, "公式 / 参数项"), (4, 4, "采用值"), (5, 6, "来源文件"), (7, 9, "业务口径说明")]
+    for c1, c2, h_txt in fin_hdrs:
+        if c2 > c1:
+            ws.merge_cells(start_row=cur_r, start_column=c1, end_row=cur_r, end_column=c2)
+        ws.cell(row=cur_r, column=c1, value=h_txt)
+        style_range(ws, c1, cur_r, c2, cur_r, font=font_header, fill=fill_header, alignment=align_center, border=border_header)
+    ws.row_dimensions[cur_r].height = 24
+    cur_r += 1
+
+    m_loss = float(params.get("materialLossRate", 0.03))
+    p_loss = float(params.get("processingLossRate", 0.05))
+    margin = float(params.get("marginRate", 0.20))
+    freight = float(params.get("freightRate", 0.03))
+    fin_rows = [
+        (
+            1,
+            "材料损耗率 / 加工损耗率",
+            f"{m_loss * 100:.1f}% / {p_loss * 100:.1f}%",
+            "docs/报价业务规则.md (第4节) & server/pricing.ts",
+            f"材料损耗 = M × {m_loss:.2f}，加工损耗 = P × {p_loss:.2f}，含税成本 C = M×{1 + m_loss:.2f} + P×{1 + p_loss:.2f}",
+        ),
+        (
+            2,
+            "目标毛利率 / 售价反算公式",
+            f"{margin * 100:.1f}% (÷{1 - margin:.2f})",
+            "docs/报价业务规则.md (第5节) & server/pricing.ts",
+            f"含税售价 S = C ÷ (1 - {margin:.2f}) = C ÷ {1 - margin:.2f}（不使用成本加成乘法）",
+        ),
+        (
+            3,
+            "运费率（含包装材料）与舍入规则",
+            f"{freight * 100:.1f}% (×{1 + freight:.2f})",
+            "docs/报价业务规则.md (第5节) & server/pricing.ts",
+            f"最终含税含运费单价 U = ROUND(S × {1 + freight:.2f}, 2)，先对单价四舍五入至 2 位小数再乘订单数量",
+        ),
+    ]
+    for idx, (seq, fname, fval, forigin, fdesc) in enumerate(fin_rows):
+        r = cur_r
+        rf = fill_white if idx % 2 == 0 else fill_zebra
+        ws.merge_cells(start_row=r, start_column=2, end_row=r, end_column=3)
+        ws.merge_cells(start_row=r, start_column=5, end_row=r, end_column=6)
+        ws.merge_cells(start_row=r, start_column=7, end_row=r, end_column=9)
+        ws.cell(row=r, column=1, value=seq)
+        ws.cell(row=r, column=2, value=fname)
+        ws.cell(row=r, column=4, value=fval)
+        ws.cell(row=r, column=5, value=forigin)
+        ws.cell(row=r, column=7, value=fdesc)
+        style_range(ws, 1, r, 1, r, font=font_body_bold, fill=rf, alignment=align_center)
+        style_range(ws, 2, r, 3, r, font=font_body_bold, fill=rf, alignment=align_left)
+        style_range(ws, 4, r, 4, r, font=font_conf_a, fill=fill_conf_a, alignment=align_center)
+        style_range(ws, 5, r, 6, r, font=font_body, fill=rf, alignment=align_left)
+        style_range(ws, 7, r, 9, r, font=font_body, fill=rf, alignment=align_left)
+        ws.row_dimensions[r].height = 24
+        cur_r += 1
+
+    for idx, w in enumerate(widths, 1):
+        ws.column_dimensions[get_column_letter(idx)].width = w
+    ws.freeze_panes = "A6"
+    setup_print(ws, landscape=True, fit_height=0)
+
+    return {
+        "summaryFormulaRow": sum_row,
+        "aCount": a_cnt,
+        "bCount": b_cnt,
+        "cCount": c_cnt,
+        "uniqueLaborCount": len(unique_labor),
+        "hasMaterials": bool(material_entries),
+    }
 
 
 def build_single_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.Workbook, dict[str, Any]]:
@@ -453,25 +870,26 @@ def build_single_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.
     setup_print(ws1, landscape=True, fit_height=1)
 
     # -----------------------------------------------------------------------
-    # Sheet 2: 成本分析与报价 (10 cols A..J)
+    # Sheet 2: 成本分析与报价 (12 cols A..L with Price Sources & Confidence)
     # -----------------------------------------------------------------------
     ws2 = wb.create_sheet("成本分析与报价")
-    ws2_widths = [8, 16, 38, 12, 14, 12, 14, 16, 22, 40]
+    ws2_widths = [8, 15, 34, 11, 8, 11, 13, 14, 16, 24, 19, 36]
+    default_query_date = str(spec.get("queryDate", "")).strip()
 
-    ws2.merge_cells("A1:J1")
+    ws2.merge_cells("A1:L1")
     mode_lbl = "AI 完整估价版" if pricing_mode == "ai_estimate" else "待采填空版"
     ws2["A1"] = f"{spec.get('quoteTitle') or spec.get('title', '线束成本分析与报价单')}（{mode_lbl}）"
-    style_range(ws2, 1, 1, 10, 1, font=font_title, fill=fill_title, alignment=align_center)
+    style_range(ws2, 1, 1, 12, 1, font=font_title, fill=fill_title, alignment=align_center)
     ws2.row_dimensions[1].height = 30
 
-    ws2.merge_cells("A2:J2")
+    ws2.merge_cells("A2:L2")
     ws2["A2"] = (
-        "说明：浅蓝/浅绿数字均可直接覆盖修改；已按贵司标准公式（材料损耗3% / 加工损耗5% / 毛利20% / 运费3%）建立全表联动。"
+        "说明：浅蓝/浅绿数字均可直接覆盖修改；已按贵司标准公式（材料损耗3% / 加工损耗5% / 毛利20% / 运费3%）建立全表联动；A级浅绿=内部库，B级浅蓝=公开行情，C级琥珀黄=同类估算需询价，详见「价格数据来源说明」。"
         if pricing_mode == "ai_estimate"
-        else "说明：主材含税单价以浅黄标出待填，请采购填入 G 列单价后自动计算正式报价。"
+        else "说明：主材含税单价以浅黄标出待填，请采购填入 G 列单价后自动计算正式报价；来源置信度详见「价格数据来源说明」。"
     )
-    style_range(ws2, 1, 2, 10, 2, font=font_label, fill=fill_label, alignment=align_left)
-    ws2.row_dimensions[2].height = 24
+    style_range(ws2, 1, 2, 12, 2, font=font_label, fill=fill_label, alignment=align_left)
+    ws2.row_dimensions[2].height = 28
 
     p_cells = [
         (1, "订单数量(PCS)", True, None), (2, qty, False, "#,##0"),
@@ -488,16 +906,22 @@ def build_single_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.
         c.alignment = align_center if is_lbl else align_right
         if nfmt:
             c.number_format = nfmt
+    ws2.merge_cells("K3:L3")
+    ws2["K3"] = "来源审计详见「价格数据来源说明」"
+    style_range(ws2, 11, 3, 12, 3, font=font_uv_bold, fill=fill_uv, alignment=align_center)
     ws2.row_dimensions[3].height = 24
     ws2.row_dimensions[4].height = 8
 
     # Section 1: Materials
-    ws2.merge_cells("A5:J5")
+    ws2.merge_cells("A5:L5")
     ws2["A5"] = "一、材料成本明细（用量自动联动「单图BOM表」）"
-    style_range(ws2, 1, 5, 10, 5, font=font_section, fill=fill_section, alignment=align_left)
+    style_range(ws2, 1, 5, 12, 5, font=font_section, fill=fill_section, alignment=align_left)
     ws2.row_dimensions[5].height = 22
 
-    mat_hdrs = ["项号", "物料类别", "规格型号 / 描述", "指定品牌", "单位", "单条用量", "含税单价(元)", "单条材料费(元)", "核价状态", "价格来源与备注"]
+    mat_hdrs = [
+        "项号", "物料类别", "规格型号 / 描述", "指定品牌", "单位", "单条用量",
+        "含税单价(元)", "单条材料费(元)", "核价状态", "数据来源渠道", "来源置信度", "行情区间与定价依据",
+    ]
     for idx, text in enumerate(mat_hdrs, 1):
         c = ws2.cell(row=6, column=idx, value=text)
         c.font = font_header
@@ -508,6 +932,8 @@ def build_single_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.
 
     mat_start_r = 7
     main_price_cells = []
+    single_material_entries: list[dict[str, Any]] = []
+    seen_single_specs: set[str] = set()
     for idx, item in enumerate(bom_items):
         r = mat_start_r + idx
         bom_r = bom_start_row + idx
@@ -520,13 +946,23 @@ def build_single_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.
         if is_main and tag != "muted":
             main_price_cells.append(f"G{r}")
 
+        src_info = infer_material_source_fields(item, pricing_mode, default_query_date)
+        spec_key = str(item.get("spec", "")).strip()
+        if spec_key and spec_key not in seen_single_specs:
+            seen_single_specs.add(spec_key)
+            single_material_entries.append({
+                "spec": spec_key,
+                "unit": unit,
+                "unitPrice": item.get("unitPrice"),
+                **src_info,
+            })
+
         rf = fill_muted if tag == "muted" else (fill_white if idx % 2 == 0 else fill_zebra)
         status_formula = (
             f'=IF(F{r}=0, "备选(未计入)", IF(ISNUMBER(G{r}), "AI估价(待复核)", "待填单价"))'
             if pricing_mode == "ai_estimate"
             else (f'=IF(ISNUMBER(G{r}), "已维护", "待填主材价")' if is_main else f'=IF(ISNUMBER(G{r}), "已维护", "可选/辅材")')
         )
-        p_note = item.get("priceNote") or item.get("note", "")
         vals = [
             f"=单图BOM表!A{bom_r}",
             f"=单图BOM表!B{bom_r}",
@@ -537,7 +973,9 @@ def build_single_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.
             unit_p,
             f"=IF(ISNUMBER(G{r}), F{r}*G{r}, 0)",
             status_formula,
-            p_note,
+            src_info["channel"],
+            src_info["confidenceLabel"],
+            src_info["priceRange"],
         ]
         for c_idx, val in enumerate(vals, 1):
             c = ws2.cell(row=r, column=c_idx, value=val)
@@ -550,6 +988,10 @@ def build_single_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.
             elif c_idx == 9:
                 c.fill = fill_muted if tag == "muted" else (fill_uv if unit_p is not None else (fill_warn if is_main else rf))
                 c.font = font_muted if tag == "muted" else (font_uv if unit_p is not None else (font_warn if is_main else font_body))
+                c.alignment = align_center
+            elif c_idx == 11:
+                cf, cfont = confidence_style(src_info["confidenceLabel"])
+                c.fill, c.font = cf, cfont
                 c.alignment = align_center
             elif c_idx in (6, 8):
                 c.fill = rf
@@ -564,7 +1006,10 @@ def build_single_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.
                 c.fill = rf
                 c.font = font_muted if tag == "muted" else (font_body_bold if c_idx == 3 else font_body)
                 c.alignment = align_left
-        ws2.row_dimensions[r].height = estimate_height([(p_note, ws2_widths[9])], min_height=24)
+        ws2.row_dimensions[r].height = estimate_height(
+            [(src_info["channel"], ws2_widths[9]), (src_info["priceRange"], ws2_widths[11])],
+            min_height=24,
+        )
 
     mat_end_r = mat_start_r + len(bom_items) - 1
     mat_sub_r = mat_end_r + 1
@@ -578,7 +1023,7 @@ def build_single_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.
     ws2.cell(row=mat_sub_r, column=8).number_format = "0.0000"
     ws2.cell(row=mat_sub_r, column=8).border = border_cell
 
-    ws2.merge_cells(start_row=mat_sub_r, start_column=9, end_row=mat_sub_r, end_column=10)
+    ws2.merge_cells(start_row=mat_sub_r, start_column=9, end_row=mat_sub_r, end_column=12)
     if main_price_cells:
         blank_expr = "+".join(f"COUNTBLANK({cell})" for cell in main_price_cells)
         hint_expr = f'=IF(({blank_expr})>0, "⚠️ 尚有 "&({blank_expr})&" 项主材未填单价", "🤖 主材参考单价已齐全（签约前请采购复核）")'
@@ -586,7 +1031,7 @@ def build_single_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.
         hint_expr = "已汇总材料成本"
     ws2.cell(row=mat_sub_r, column=9, value=hint_expr)
     style_range(
-        ws2, 9, mat_sub_r, 10, mat_sub_r,
+        ws2, 9, mat_sub_r, 12, mat_sub_r,
         font=font_uv_bold if pricing_mode == "ai_estimate" else font_warn,
         fill=fill_uv if pricing_mode == "ai_estimate" else fill_warn,
         alignment=align_left,
@@ -597,13 +1042,16 @@ def build_single_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.
     labor_items = spec.get("laborItems", [])
     l_sec_r = mat_sub_r + 2
     ws2.row_dimensions[mat_sub_r + 1].height = 8
-    ws2.merge_cells(start_row=l_sec_r, start_column=1, end_row=l_sec_r, end_column=10)
+    ws2.merge_cells(start_row=l_sec_r, start_column=1, end_row=l_sec_r, end_column=12)
     ws2.cell(row=l_sec_r, column=1, value=f"二、加工工艺成本明细（共 {len(labor_items)} 道工序，点数与单价均可微调）")
-    style_range(ws2, 1, l_sec_r, 10, l_sec_r, font=font_section, fill=fill_section, alignment=align_left)
+    style_range(ws2, 1, l_sec_r, 12, l_sec_r, font=font_section, fill=fill_section, alignment=align_left)
     ws2.row_dimensions[l_sec_r].height = 22
 
     l_hdr_r = l_sec_r + 1
-    l_hdrs = ["序号", "工序名称", "本图点数计算说明", "单位", "工价依据来源", "点数/数量", "参考工价(元)", "单项工费(元)", "核价状态", "工程/核价调整意见"]
+    l_hdrs = [
+        "序号", "工序名称", "本图点数计算说明", "单位", "工价依据来源", "点数/数量",
+        "参考工价(元)", "单项工费(元)", "核价状态", "来源置信度", "费率依据说明", "工程/核价调整意见",
+    ]
     for idx, text in enumerate(l_hdrs, 1):
         c = ws2.cell(row=l_hdr_r, column=idx, value=text)
         c.font = font_header
@@ -617,29 +1065,38 @@ def build_single_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.
         r = l_start_r + idx
         rf = fill_white if idx % 2 == 0 else fill_zebra
         is_pending = op.get("status", "") == "待确认"
+        l_info = infer_labor_source_fields(op)
         vals = [
             op.get("seq", idx + 1),
             op.get("name", ""),
             op.get("desc", ""),
             op.get("unit", "点"),
-            op.get("source", ""),
+            l_info["origin"],
             op.get("points", 0),
             op.get("rate", 0),
             f"=F{r}*G{r}",
             op.get("status", "基线价"),
+            l_info["confidenceLabel"],
+            l_info["rateBasis"],
             op.get("comment", ""),
         ]
         for c_idx, val in enumerate(vals, 1):
             c = ws2.cell(row=r, column=c_idx, value=val)
             c.border = border_cell
-            if c_idx in (6, 7, 10):
+            if c_idx in (6, 7, 12):
                 c.fill = fill_input
             elif c_idx == 9 and is_pending:
                 c.fill = fill_warn
+            elif c_idx == 10:
+                cf, cfont = confidence_style(l_info["confidenceLabel"])
+                c.fill, c.font = cf, cfont
             else:
                 c.fill = rf
-            c.font = font_warn if (c_idx == 9 and is_pending) else (font_body_bold if c_idx in (2, 8) else font_body)
-            if c_idx in (1, 4, 5, 9):
+
+            if c_idx != 10:
+                c.font = font_warn if (c_idx == 9 and is_pending) else (font_body_bold if c_idx in (2, 8) else font_body)
+
+            if c_idx in (1, 4, 9, 10):
                 c.alignment = align_center
             elif c_idx in (6, 7, 8):
                 c.alignment = align_right
@@ -652,7 +1109,10 @@ def build_single_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.
                 c.number_format = "0.00"
             elif c_idx == 8:
                 c.number_format = "0.0000"
-        ws2.row_dimensions[r].height = estimate_height([(op.get("desc", ""), ws2_widths[2])], min_height=22)
+        ws2.row_dimensions[r].height = estimate_height(
+            [(op.get("desc", ""), ws2_widths[2]), (l_info["rateBasis"], ws2_widths[10])],
+            min_height=22,
+        )
 
     l_end_r = l_start_r + len(labor_items) - 1
     l_sub_r = l_end_r + 1
@@ -665,21 +1125,21 @@ def build_single_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.
     ws2.cell(row=l_sub_r, column=8).alignment = align_right
     ws2.cell(row=l_sub_r, column=8).number_format = "0.0000"
     ws2.cell(row=l_sub_r, column=8).border = border_cell
-    ws2.merge_cells(start_row=l_sub_r, start_column=9, end_row=l_sub_r, end_column=10)
+    ws2.merge_cells(start_row=l_sub_r, start_column=9, end_row=l_sub_r, end_column=12)
     ws2.cell(row=l_sub_r, column=9, value=f"已覆盖本图全流程 {len(labor_items)} 道工序")
-    style_range(ws2, 9, l_sub_r, 10, l_sub_r, font=font_note, fill=fill_label, alignment=align_left)
+    style_range(ws2, 9, l_sub_r, 12, l_sub_r, font=font_note, fill=fill_label, alignment=align_left)
     ws2.row_dimensions[l_sub_r].height = 24
 
     # Section 3: Cost Summary
     s_sec_r = l_sub_r + 2
     ws2.row_dimensions[l_sub_r + 1].height = 8
-    ws2.merge_cells(start_row=s_sec_r, start_column=1, end_row=s_sec_r, end_column=10)
+    ws2.merge_cells(start_row=s_sec_r, start_column=1, end_row=s_sec_r, end_column=12)
     ws2.cell(row=s_sec_r, column=1, value="三、含税成本与对外报价汇总（严格遵循贵司公式：含税成本 → ÷(1-毛利) → ×(1+运费)）")
-    style_range(ws2, 1, s_sec_r, 10, s_sec_r, font=font_section, fill=fill_section, alignment=align_left)
+    style_range(ws2, 1, s_sec_r, 12, s_sec_r, font=font_section, fill=fill_section, alignment=align_left)
     ws2.row_dimensions[s_sec_r].height = 22
 
     s_hdr_r = s_sec_r + 1
-    for c1, c2, h_txt in [(1, 3, "项目"), (4, 7, "计算公式说明"), (8, 8, "金额(元)"), (9, 10, "备注")]:
+    for c1, c2, h_txt in [(1, 3, "项目"), (4, 7, "计算公式说明"), (8, 8, "金额(元)"), (9, 12, "备注")]:
         if c2 > c1:
             ws2.merge_cells(start_row=s_hdr_r, start_column=c1, end_row=s_hdr_r, end_column=c2)
         ws2.cell(row=s_hdr_r, column=c1, value=h_txt)
@@ -713,7 +1173,7 @@ def build_single_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.
     for r, lbl, desc, expr, nfmt, note, skind in sum_defs:
         ws2.merge_cells(start_row=r, start_column=1, end_row=r, end_column=3)
         ws2.merge_cells(start_row=r, start_column=4, end_row=r, end_column=7)
-        ws2.merge_cells(start_row=r, start_column=9, end_row=r, end_column=10)
+        ws2.merge_cells(start_row=r, start_column=9, end_row=r, end_column=12)
         ws2.cell(row=r, column=1, value=lbl)
         ws2.cell(row=r, column=4, value=desc)
         ws2.cell(row=r, column=8, value=expr)
@@ -731,7 +1191,7 @@ def build_single_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.
         style_range(ws2, 4, r, 7, r, font=font_body, fill=rf, alignment=align_left)
         style_range(ws2, 8, r, 8, r, font=amt_f, fill=rf, alignment=align_right)
         ws2.cell(row=r, column=8).number_format = nfmt
-        style_range(ws2, 9, r, 10, r, font=font_uv_bold if r == r_u else font_body, fill=rf, alignment=align_left)
+        style_range(ws2, 9, r, 12, r, font=font_uv_bold if r == r_u else font_body, fill=rf, alignment=align_left)
         ws2.row_dimensions[r].height = 24 if skind == "final" else 21
 
     # Section 4: Comparisons / Sensitivity
@@ -739,13 +1199,13 @@ def build_single_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.
     if comparisons:
         c_sec_r = r_t + 2
         ws2.row_dimensions[r_t + 1].height = 8
-        ws2.merge_cells(start_row=c_sec_r, start_column=1, end_row=c_sec_r, end_column=10)
+        ws2.merge_cells(start_row=c_sec_r, start_column=1, end_row=c_sec_r, end_column=12)
         ws2.cell(row=c_sec_r, column=1, value="四、AI 报价敏感性 / 方案对比参考（随顶部损耗/毛利/运费及数量联动）")
-        style_range(ws2, 1, c_sec_r, 10, c_sec_r, font=font_section, fill=fill_section, alignment=align_left)
+        style_range(ws2, 1, c_sec_r, 12, c_sec_r, font=font_section, fill=fill_section, alignment=align_left)
         ws2.row_dimensions[c_sec_r].height = 22
 
         c_hdr_r = c_sec_r + 1
-        for c1, c2, h_txt in [(1, 2, "价格档位"), (3, 7, "假设条件说明"), (8, 8, "参考含税单价(元/条)"), (9, 10, "订单参考总价(元)")]:
+        for c1, c2, h_txt in [(1, 2, "价格档位"), (3, 7, "假设条件说明"), (8, 8, "参考含税单价(元/条)"), (9, 12, "订单参考总价(元)")]:
             if c2 > c1:
                 ws2.merge_cells(start_row=c_hdr_r, start_column=c1, end_row=c_hdr_r, end_column=c2)
             ws2.cell(row=c_hdr_r, column=c1, value=h_txt)
@@ -756,7 +1216,7 @@ def build_single_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.
             r = c_hdr_r + 1 + idx_c
             ws2.merge_cells(start_row=r, start_column=1, end_row=r, end_column=2)
             ws2.merge_cells(start_row=r, start_column=3, end_row=r, end_column=7)
-            ws2.merge_cells(start_row=r, start_column=9, end_row=r, end_column=10)
+            ws2.merge_cells(start_row=r, start_column=9, end_row=r, end_column=12)
             ws2.cell(row=r, column=1, value=cmp.get("tier", ""))
             ws2.cell(row=r, column=3, value=cmp.get("assumption", ""))
             if cmp.get("useMainTable"):
@@ -780,7 +1240,7 @@ def build_single_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.
             style_range(ws2, 3, r, 7, r, font=font_body, fill=rf, alignment=align_left)
             style_range(ws2, 8, r, 8, r, font=tf, fill=rf, alignment=align_right)
             ws2.cell(row=r, column=8).number_format = "0.00"
-            style_range(ws2, 9, r, 10, r, font=tf, fill=rf, alignment=align_right)
+            style_range(ws2, 9, r, 12, r, font=tf, fill=rf, alignment=align_right)
             ws2.cell(row=r, column=9).number_format = "#,##0.00"
             ws2.row_dimensions[r].height = estimate_height([(cmp.get("assumption", ""), sum(ws2_widths[2:7]))], min_height=24)
 
@@ -790,7 +1250,28 @@ def build_single_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.
     setup_print(ws2, landscape=True, fit_height=1)
 
     # -----------------------------------------------------------------------
-    # Sheet 3: 原始图纸
+    # Sheet 3: 价格数据来源说明
+    # -----------------------------------------------------------------------
+    has_price_sources_sheet = bool(spec.get("includePriceSourcesSheet", True))
+    src_audit_meta: dict[str, Any] = {}
+    if has_price_sources_sheet:
+        src_audit_meta = build_price_sources_sheet(
+            wb=wb,
+            title=spec.get("quoteTitle") or spec.get("title", "线束BOM与报价"),
+            material_entries=single_material_entries,
+            labor_entries=labor_items,
+            params=params,
+            cost_sheet_name="成本分析与报价",
+            mat_start_r=mat_start_r,
+            mat_end_r=mat_end_r,
+            conf_col="K",
+            cost_col="H",
+            total_mat_cell=f"H{mat_sub_r}",
+            pricing_mode=pricing_mode,
+        )
+
+    # -----------------------------------------------------------------------
+    # Sheet 4: 原始图纸
     # -----------------------------------------------------------------------
     embedded_count = 0
     if spec.get("embedImages", True) and spec.get("sources"):
@@ -805,6 +1286,8 @@ def build_single_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.
     meta = {
         "mode": "single",
         "expectedImages": embedded_count,
+        "hasPriceSourcesSheet": has_price_sources_sheet,
+        "priceSourceMeta": src_audit_meta,
         "params": {
             "quantity": to_dec(qty),
             "materialLossRate": to_dec(m_loss),
@@ -817,15 +1300,19 @@ def build_single_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.
         "laborItems": labor_items,
         "comparisons": comparisons,
         "pricingMode": pricing_mode,
-        "quoteRefs": {"r_m": r_m, "r_p": r_p, "r_c": r_c, "r_s": r_s, "r_f": r_f, "r_u": r_u, "r_t": r_t},
+        "quoteRefs": {
+            "r_m": r_m, "r_p": r_p, "r_c": r_c, "r_s": r_s, "r_f": r_f, "r_u": r_u, "r_t": r_t,
+            "mat_start_r": mat_start_r, "mat_end_r": mat_end_r,
+        },
     }
     return wb, meta
 
 
 def build_batch_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.Workbook, dict[str, Any]]:
-    """Build multi-drawing/multi-spec 6-sheet workbook."""
+    """Build multi-drawing/multi-spec workbook (up to 7 sheets with Price Sources)."""
     wb = openpyxl.Workbook()
     pricing_mode = spec.get("pricingMode", "ai_estimate")
+    default_query_date = str(spec.get("queryDate", "")).strip()
     params = spec.get("params", {})
     global_qty = int(params.get("quantity", 100))
     m_loss = float(params.get("materialLossRate", 0.03))
@@ -1075,23 +1562,23 @@ def build_batch_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.W
     setup_print(ws1, landscape=True, fit_height=1)
 
     # -----------------------------------------------------------------------
-    # Sheet 2: 整套汇总BOM (deduplicated by spec string, SUMIFS linked)
+    # Sheet 2: 整套汇总BOM (15 cols A..O with Source Channel / Confidence / Basis)
     # -----------------------------------------------------------------------
     ws2 = wb.create_sheet("整套汇总BOM")
-    ws2_widths = [6, 15, 44, 12, 18, 7, 13, 13, 15, 16, 22, 34, 16]
-    ws2.merge_cells("A1:M1")
-    ws2["A1"] = f"{spec.get('title', '整套物料汇总 BOM')} — 物料汇总 BOM"
-    style_range(ws2, 1, 1, 13, 1, font=font_title, fill=fill_title, alignment=align_center)
+    ws2_widths = [6, 15, 44, 11, 18, 7, 13, 13, 15, 16, 20, 26, 19, 38, 16]
+    ws2.merge_cells("A1:O1")
+    ws2["A1"] = f"{spec.get('title', '整套物料汇总 BOM')} — 物料汇总 BOM（含价格来源与置信度）"
+    style_range(ws2, 1, 1, 15, 1, font=font_title, fill=fill_title, alignment=align_center)
     ws2.row_dimensions[1].height = 30
-    ws2.merge_cells("A2:M2")
-    ws2["A2"] = "说明：净用量、建议下料量与材料费小计均通过 SUMIFS 自动汇总自「单图明细BOM」。"
-    style_range(ws2, 1, 2, 13, 2, font=font_label, fill=fill_label, alignment=align_left)
+    ws2.merge_cells("A2:O2")
+    ws2["A2"] = "说明：净用量、建议下料量与材料费小计均通过 SUMIFS 自动汇总自「单图明细BOM」；L~N 列标明单价来源、置信度等级（A级浅绿/B级浅蓝/C级琥珀黄）及行情区间。"
+    style_range(ws2, 1, 2, 15, 2, font=font_label, fill=fill_label, alignment=align_left)
     ws2.row_dimensions[2].height = 24
 
     s_bom_hdrs = [
         "序号", "物料类别", "规格型号 / 描述", "指定品牌", "颜色/线芯分配",
         "单位", "净用量合计", "建议下料合计", "AI含税单价(元)", "材料费小计(元)",
-        "适用图号", "价格来源与备注", "工程/采购核对"
+        "适用图号", "数据来源渠道", "来源置信度", "行情区间与定价依据", "工程/采购核对"
     ]
     for idx, text in enumerate(s_bom_hdrs, 1):
         c = ws2.cell(row=3, column=idx, value=text)
@@ -1107,6 +1594,7 @@ def build_batch_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.W
     for pno, _pname, _dims, b in flat_bom:
         key = b["spec"]
         if key not in seen_spec_map:
+            src_info = infer_material_source_fields(b, pricing_mode, default_query_date)
             entry = {
                 "category": b.get("category", ""),
                 "spec": key,
@@ -1115,8 +1603,8 @@ def build_batch_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.W
                 "unit": b.get("unit", "PCS"),
                 "unitPrice": b.get("unitPrice"),
                 "style": b.get("style", "normal"),
-                "priceNote": b.get("priceNote") or b.get("note", ""),
                 "figs": [pno],
+                **src_info,
             }
             seen_spec_map[key] = entry
             unique_specs.append(entry)
@@ -1135,14 +1623,18 @@ def build_batch_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.W
             f'=SUMIFS(单图明细BOM!$L$4:$L${last_bom_row}, 单图明细BOM!$F$4:$F${last_bom_row}, C{r})' if flat_bom else 0,
             u["unitPrice"] if pricing_mode == "ai_estimate" else None,
             f'=SUMIFS(单图明细BOM!$N$4:$N${last_bom_row}, 单图明细BOM!$F$4:$F${last_bom_row}, C{r})' if flat_bom else 0,
-            figs_str, u["priceNote"], "",
+            figs_str, u["channel"], u["confidenceLabel"], u["priceRange"], "",
         ]
         for c_idx, val in enumerate(vals, 1):
             c = ws2.cell(row=r, column=c_idx, value=val)
             c.border = border_cell
-            c.fill = fill_input if c_idx == 13 and u["style"] == "normal" else rf
-            c.font = font_body_bold if c_idx in (3, 10) and u["style"] == "normal" else tf
-            if c_idx in (1, 4, 6):
+            if c_idx == 13:
+                cf, cfont = confidence_style(u["confidenceLabel"])
+                c.fill, c.font = cf, cfont
+            else:
+                c.fill = fill_input if c_idx == 15 and u["style"] == "normal" else rf
+                c.font = font_body_bold if c_idx in (3, 10) and u["style"] == "normal" else tf
+            if c_idx in (1, 4, 6, 13):
                 c.alignment = align_center
             elif c_idx in (7, 8, 9, 10):
                 c.alignment = align_right
@@ -1155,7 +1647,10 @@ def build_batch_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.W
                 c.number_format = "0.00"
             elif c_idx == 10:
                 c.number_format = "0.0000"
-        ws2.row_dimensions[r].height = estimate_height([(u["spec"], ws2_widths[2]), (u["priceNote"], ws2_widths[11])], min_height=24)
+        ws2.row_dimensions[r].height = estimate_height(
+            [(u["spec"], ws2_widths[2]), (u["channel"], ws2_widths[11]), (u["priceRange"], ws2_widths[13])],
+            min_height=26,
+        )
 
     sb_end_r = sb_start_r + len(unique_specs) - 1
     sb_tot_r = sb_end_r + 1
@@ -1168,9 +1663,9 @@ def build_batch_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.W
     ws2.cell(row=sb_tot_r, column=10).alignment = align_right
     ws2.cell(row=sb_tot_r, column=10).number_format = "0.0000"
     ws2.cell(row=sb_tot_r, column=10).border = border_cell
-    ws2.merge_cells(start_row=sb_tot_r, start_column=11, end_row=sb_tot_r, end_column=13)
+    ws2.merge_cells(start_row=sb_tot_r, start_column=11, end_row=sb_tot_r, end_column=15)
     ws2.cell(row=sb_tot_r, column=11, value=f'=IF(ABS(J{sb_tot_r}-SUM(单图明细BOM!N4:N{last_bom_row}))<0.0001, "✅ 与「单图明细BOM」完全一致", "⚠️ 存在差异请核对")')
-    style_range(ws2, 11, sb_tot_r, 13, sb_tot_r, font=font_uv_bold, fill=fill_highlight, alignment=align_left)
+    style_range(ws2, 11, sb_tot_r, 15, sb_tot_r, font=font_uv_bold, fill=fill_highlight, alignment=align_left)
     ws2.row_dimensions[sb_tot_r].height = 26
 
     for idx, w in enumerate(ws2_widths, 1):
@@ -1252,7 +1747,7 @@ def build_batch_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.W
     # Sheet 4: 单图工艺明细 (10 cols A..J)
     # -----------------------------------------------------------------------
     ws4 = wb.create_sheet("单图工艺明细")
-    ws4_widths = [15, 24, 8, 24, 7, 11, 13, 14, 22, 44]
+    ws4_widths = [15, 24, 8, 24, 7, 11, 13, 14, 34, 44]
     ws4.merge_cells("A1:J1")
     ws4["A1"] = f"{spec.get('title', '逐图工艺明细')} — 单图工艺明细（共 {len(flat_labor)} 行）"
     style_range(ws4, 1, 1, 10, 1, font=font_title, fill=fill_title, alignment=align_center)
@@ -1362,7 +1857,28 @@ def build_batch_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.W
     setup_print(ws5, landscape=True, fit_height=1)
 
     # -----------------------------------------------------------------------
-    # Sheet 6: 原始图纸汇总
+    # Sheet 6: 价格数据来源说明
+    # -----------------------------------------------------------------------
+    has_price_sources_sheet = bool(spec.get("includePriceSourcesSheet", True))
+    src_audit_meta: dict[str, Any] = {}
+    if has_price_sources_sheet:
+        src_audit_meta = build_price_sources_sheet(
+            wb=wb,
+            title=spec.get("title", "整套线束BOM与报价"),
+            material_entries=unique_specs,
+            labor_entries=[op for _pno, _pname, op in flat_labor],
+            params=params,
+            cost_sheet_name="整套汇总BOM",
+            mat_start_r=sb_start_r,
+            mat_end_r=sb_end_r,
+            conf_col="M",
+            cost_col="J",
+            total_mat_cell=f"J{sb_tot_r}",
+            pricing_mode=pricing_mode,
+        )
+
+    # -----------------------------------------------------------------------
+    # Sheet 7: 原始图纸汇总
     # -----------------------------------------------------------------------
     embedded_count = 0
     if spec.get("embedImages", True) and spec.get("sources"):
@@ -1377,6 +1893,8 @@ def build_batch_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.W
     meta = {
         "mode": "batch",
         "expectedImages": embedded_count,
+        "hasPriceSourcesSheet": has_price_sources_sheet,
+        "priceSourceMeta": src_audit_meta,
         "params": {
             "quantity": to_dec(global_qty),
             "materialLossRate": to_dec(m_loss),
@@ -1394,13 +1912,15 @@ def build_batch_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.W
 
 
 def verify_workbook(out_path: str, meta: dict[str, Any]) -> None:
-    """Read back the saved .xlsx, verify formulas, embedded media, and Decimal totals."""
+    """Read back the saved .xlsx, verify formulas, confidence tags, embedded media, and Decimal totals."""
     wb = openpyxl.load_workbook(out_path, data_only=False)
     p = meta["params"]
     ml_rate = p["materialLossRate"]
     pl_rate = p["processingLossRate"]
     margin = p["marginRate"]
     fr_rate = p["freightRate"]
+    has_src_sheet = bool(meta.get("hasPriceSourcesSheet", True))
+    src_meta = meta.get("priceSourceMeta", {})
 
     with zipfile.ZipFile(out_path, "r") as zf:
         media = sorted(n for n in zf.namelist() if n.startswith("xl/media/"))
@@ -1411,8 +1931,22 @@ def verify_workbook(out_path: str, meta: dict[str, Any]) -> None:
             if im.width <= 0 or im.height <= 0:
                 raise AssertionError(f"Invalid embedded image dimensions in {mname}")
 
+    def _assert_price_sources_sheet() -> None:
+        if not has_src_sheet:
+            return
+        ws_src = wb["价格数据来源说明"]
+        if src_meta.get("hasMaterials"):
+            sum_r = src_meta["summaryFormulaRow"]
+            val = str(ws_src.cell(sum_r, 1).value or "")
+            if "SUMIF(" not in val:
+                raise AssertionError(f"Missing live SUMIF C-grade risk formula on 价格数据来源说明!A{sum_r}")
+
     if meta["mode"] == "single":
-        expected_sheets = ["单图BOM表", "成本分析与报价"] + (["原始图纸"] if meta["expectedImages"] else [])
+        expected_sheets = ["单图BOM表", "成本分析与报价"]
+        if has_src_sheet:
+            expected_sheets.append("价格数据来源说明")
+        if meta["expectedImages"]:
+            expected_sheets.append("原始图纸")
         if wb.sheetnames != expected_sheets:
             raise AssertionError(f"Sheet mismatch: {wb.sheetnames} != {expected_sheets}")
 
@@ -1437,11 +1971,24 @@ def verify_workbook(out_path: str, meta: dict[str, Any]) -> None:
         if str(ws2.cell(refs["r_u"], 8).value) != f"=ROUND(H{refs['r_s']}+H{refs['r_f']}, 2)":
             raise AssertionError("Unit price formula mismatch on 成本分析与报价")
 
-        print(f"VERIFY_SINGLE_OK: sheets={wb.sheetnames}, M={mat_sum:.4f}, P={labor_sum:.4f}, C={c:.4f}, U={u:.2f}, Total={tot:.2f}, media={len(media)}")
+        for r in range(refs["mat_start_r"], refs["mat_end_r"] + 1):
+            conf_v = str(ws2.cell(r, 11).value or "")
+            if not (conf_v.startswith("A级") or conf_v.startswith("B级") or conf_v.startswith("C级")):
+                raise AssertionError(f"Invalid confidence tag at 成本分析与报价!K{r}: {conf_v}")
+
+        _assert_price_sources_sheet()
+        conf_str = f"A={src_meta.get('aCount', 0)},B={src_meta.get('bCount', 0)},C={src_meta.get('cCount', 0)}"
+        print(
+            f"VERIFY_SINGLE_OK: sheets={wb.sheetnames}, M={mat_sum:.4f}, P={labor_sum:.4f}, "
+            f"C={c:.4f}, U={u:.2f}, Total={tot:.2f}, media={len(media)}, "
+            f"conf=({conf_str}), laborTypes={src_meta.get('uniqueLaborCount', 0)}"
+        )
         return
 
     # Batch verification
     expected_sheets = ["整套报价汇总", "整套汇总BOM", "单图明细BOM", "单图工艺明细", "待工程确认疑点清单"]
+    if has_src_sheet:
+        expected_sheets.append("价格数据来源说明")
     if meta["expectedImages"]:
         expected_sheets.append("原始图纸汇总")
     if wb.sheetnames != expected_sheets:
@@ -1487,11 +2034,18 @@ def verify_workbook(out_path: str, meta: dict[str, Any]) -> None:
     ws2 = wb["整套汇总BOM"]
     if ws2.max_row >= 4 and not str(ws2.cell(ws2.max_row, 11).value).startswith("=IF(ABS("):
         raise AssertionError("Missing consistency check formula on 整套汇总BOM")
+    for r in range(4, ws2.max_row):
+        conf_v = str(ws2.cell(r, 13).value or "")
+        if not (conf_v.startswith("A级") or conf_v.startswith("B级") or conf_v.startswith("C级")):
+            raise AssertionError(f"Invalid confidence tag at 整套汇总BOM!M{r}: {conf_v}")
 
+    _assert_price_sources_sheet()
+    conf_str = f"A={src_meta.get('aCount', 0)},B={src_meta.get('bCount', 0)},C={src_meta.get('cCount', 0)}"
     print(
         f"VERIFY_BATCH_OK: sheets={wb.sheetnames}, drawings={len(meta['drawings'])}, "
         f"sumM={total_m:.4f}, sumP={total_p:.4f}, sumU={total_u_set:.2f}, "
-        f"GrandTotal={total_amount:.2f}, GrandTotalWithExtra={total_amount + p['extraFee']:.2f}, media={len(media)}"
+        f"GrandTotal={total_amount:.2f}, GrandTotalWithExtra={total_amount + p['extraFee']:.2f}, "
+        f"media={len(media)}, conf=({conf_str}), laborTypes={src_meta.get('uniqueLaborCount', 0)}"
     )
 
 

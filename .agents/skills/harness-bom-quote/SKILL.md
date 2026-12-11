@@ -16,6 +16,7 @@ This skill standardizes the end-to-end workflow from wire-harness drawings/photo
 
 - **Default Pricing Mode**: `ai_estimate` — Look up missing material prices via `search_web` or market/historical tiers, fill realistic tax-included estimates (highlighted in light blue for buyer verification), and provide sensitivity/alternative comparisons. Switch to `blank_for_procurement` only if the user explicitly requests "BOM only", "no pricing", or "leave unit prices blank for procurement".
 - **Default Drawing Embedding**: `embedImages: true` — Automatically embed source PDFs (rendered at 180 DPI) or EXIF-corrected photos into a dedicated sheet (`原始图纸` / `原始图纸汇总`). Disable only if the user asks to omit drawings.
+- **Default Price-Source Audit**: `includePriceSourcesSheet: true` — Automatically grade every material and labor process with `A/B/C` confidence tags and generate a dedicated `价格数据来源说明` audit sheet (with live `SUMIF` C-grade risk ratio warning).
 - **Output Location**: Write generated `.xlsx` files into `output/` (which is `.gitignore`-ignored) unless the user specifies another directory. Never embed third-party or placeholder company names in headers/drawings.
 
 ## Standard 5-Step Workflow
@@ -39,8 +40,13 @@ Always check and log findings into `questions` / `待工程确认疑点清单`:
 8. **Over-5m / Missing Pinout / VNA Testing**: Flag wires `> 5000mm` as requiring manual pricing, note missing pinouts, and separate optional RF VNA testing costs.
 
 ### 3. Material Price Resolution
-- Check [pricing-formula.md](./references/pricing-formula.md) for pricing rules and rounding conventions.
-- Prefer verified system database prices (`material_prices` / `06_finished_harness_cost_analyses.sql`) when an exact part matches; otherwise run targeted `search_web` lookups for wholesale/tiered tax-included market prices (CNY) matching the order batch size.
+- Check [pricing-formula.md](./references/pricing-formula.md) for pricing rules, rounding conventions, and A/B/C confidence definitions.
+- Strictly follow the 3-tier lookup priority:
+  1. **Tier A (Internal Baseline)**: Match exact parts/records in system DB (`material_prices`), historical cost analyses (`supabase/sql/40_seed/06_finished_harness_cost_analyses.sql`), or `参考资料/` supplier sheets.
+  2. **Tier B (Public Distributor / Industrial E-commerce)**: Run targeted `search_web` lookups on LCSC (立创商城), Mouser, DigiKey, or 1688 industrial wholesale for tiered tax-included CNY prices matching order batch size.
+     - **Platform guardrails**: Never use Pinduoduo consumer listings; on 1688/Taobao discard sample/deposit teaser SKUs, distinguish tax-included vs. tax-excluded quotes, account for MOQ amortization, and never bypass login walls or CAPTCHAs.
+  3. **Tier C (Comparable Estimate — RFQ Required)**: When a custom/customer-specified part has no public pricing, estimate from comparable industrial parts and explicitly mark `confidence: "C"` (`需询价`) in `reviewAdvice`.
+- Populate `sourceChannel`, `sourceType`, `confidence` (`"A"` / `"B"` / `"C"`), `priceRange`, `queryDate`, and `reviewAdvice` on BOM items (the generator safely infers defaults if omitted) so every number stays traceable and auditable.
 - Never invent opaque totals—always fill per-unit tax-included prices so `单价 × 用量` stays transparent and editable.
 
 ### 4. Standardized Process Matching
@@ -59,7 +65,10 @@ Always check and log findings into `questions` / `待工程确认疑点清单`:
 
 ## `spec.json` Quick Reference
 
-- **Single Drawing (`"mode": "single"`)**: generates 3 sheets (`单图BOM表`, `成本分析与报价`, `原始图纸`).
-  - Top keys: `mode`, `pricingMode` (`"ai_estimate"` | `"blank_for_procurement"`), `embedImages` (`true`), `title`, `quoteTitle`, `params` (`quantity`, `materialLossRate`, `processingLossRate`, `marginRate`, `freightRate`, `extraFee`), `metadata` (`[{label, value}]`), `bomItems`, `subTables` (`[{title, colSpans, headers, rows}]`, `sum(colSpans) == 13`), `techRequirements`, `laborItems`, `comparisons`, `questions`, `sources` (`[{title, path, page, dpi}]`).
-- **Multi-Drawing / Multi-Spec Batch (`"mode": "batch"`)**: generates 6 sheets (`整套报价汇总`, `整套汇总BOM`, `单图明细BOM`, `单图工艺明细`, `待工程确认疑点清单`, `原始图纸汇总`).
-  - Top keys: `mode`, `pricingMode`, `embedImages`, `title`, `subtitle`, `quantityLabel`, `batchSummaryIsSet` (`true` for 1 set of N drawings; `false` when each entry has independent `quantity`), `params`, `drawings` (`[{partNo, name, summary, quantity, note, highlight, bomItems, laborItems}]`), `batchComparisons`, `questions`, `sources`.
+- **Shared Optional Top Keys**: `queryDate` (e.g. `"2026-12-11"`, used in source audit labels), `includePriceSourcesSheet` (`true` by default; adds `价格数据来源说明`).
+- **Recommended `bomItems` Price-Source Keys** (optional, backward-compatible with safe inference if omitted): `sourceChannel`, `sourceType`, `confidence` (`"A"` | `"B"` | `"C"` or full label), `priceRange`, `queryDate`, `reviewAdvice`.
+- **Recommended `laborItems` Source Keys** (optional, backward-compatible): `confidence` (`"A"` | `"B"` | `"C"`), `sourceType`, `rateBasis`, `reviewAdvice`.
+- **Single Drawing (`"mode": "single"`)**: generates 4 sheets by default (`单图BOM表`, `成本分析与报价`, `价格数据来源说明`, `原始图纸`).
+  - Top keys: `mode`, `pricingMode` (`"ai_estimate"` | `"blank_for_procurement"`), `embedImages` (`true`), `includePriceSourcesSheet` (`true`), `queryDate`, `title`, `quoteTitle`, `params` (`quantity`, `materialLossRate`, `processingLossRate`, `marginRate`, `freightRate`, `extraFee`), `metadata` (`[{label, value}]`), `bomItems`, `subTables` (`[{title, colSpans, headers, rows}]`, `sum(colSpans) == 13`), `techRequirements`, `laborItems`, `comparisons`, `questions`, `sources` (`[{title, path, page, dpi}]`).
+- **Multi-Drawing / Multi-Spec Batch (`"mode": "batch"`)**: generates 7 sheets by default (`整套报价汇总`, `整套汇总BOM`, `单图明细BOM`, `单图工艺明细`, `待工程确认疑点清单`, `价格数据来源说明`, `原始图纸汇总`).
+  - Top keys: `mode`, `pricingMode`, `embedImages`, `includePriceSourcesSheet` (`true`), `queryDate`, `title`, `subtitle`, `quantityLabel`, `batchSummaryIsSet` (`true` for 1 set of N drawings; `false` when each entry has independent `quantity`), `params`, `drawings` (`[{partNo, name, summary, quantity, note, highlight, bomItems, laborItems}]`), `batchComparisons`, `questions`, `sources`.
