@@ -1570,8 +1570,13 @@ def build_batch_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.W
     ws2["A1"] = f"{spec.get('title', '整套物料汇总 BOM')} — 物料汇总 BOM（含价格来源与置信度）"
     style_range(ws2, 1, 1, 15, 1, font=font_title, fill=fill_title, alignment=align_center)
     ws2.row_dimensions[1].height = 30
+    excluded_pnos = sorted({d["partNo"] for d in drawings if d.get("excludeFromSummaryBom")})
+    excluded_set = set(excluded_pnos)
+    excl_criteria = "".join(f', 单图明细BOM!$A$4:$A${last_bom_row}, "<>{ep}"' for ep in excluded_pnos)
+
     ws2.merge_cells("A2:O2")
-    ws2["A2"] = "说明：净用量、建议下料量与材料费小计均通过 SUMIFS 自动汇总自「单图明细BOM」；L~N 列标明单价来源、置信度等级（A级浅绿/B级浅蓝/C级琥珀黄）及行情区间。"
+    excl_note = f"（已自动隔离旧版/参考图号 {'、'.join(excluded_pnos)} 防止重复统计）" if excluded_pnos else ""
+    ws2["A2"] = f"说明：净用量、建议下料量与材料费小计均通过 SUMIFS 自动汇总自「单图明细BOM」{excl_note}；L~N 列标明单价来源、置信度等级（A级浅绿/B级浅蓝/C级琥珀黄）及行情区间。"
     style_range(ws2, 1, 2, 15, 2, font=font_label, fill=fill_label, alignment=align_left)
     ws2.row_dimensions[2].height = 24
 
@@ -1588,10 +1593,12 @@ def build_batch_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.W
         c.border = border_header
     ws2.row_dimensions[3].height = 26
 
-    # Preserve unique order of specs
+    # Preserve unique order of specs (excluding superseded/reference drawings)
     unique_specs: list[dict[str, Any]] = []
     seen_spec_map: dict[str, dict[str, Any]] = {}
     for pno, _pname, _dims, b in flat_bom:
+        if pno in excluded_set:
+            continue
         key = b["spec"]
         if key not in seen_spec_map:
             src_info = infer_material_source_fields(b, pricing_mode, default_query_date)
@@ -1619,10 +1626,10 @@ def build_batch_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.W
         figs_str = "、".join(f[-3:] if len(f) > 6 else f for f in u["figs"])
         vals = [
             idx + 1, u["category"], u["spec"], u["brand"], u["colorOrCode"], unit,
-            f'=SUMIFS(单图明细BOM!$K$4:$K${last_bom_row}, 单图明细BOM!$F$4:$F${last_bom_row}, C{r})' if flat_bom else 0,
-            f'=SUMIFS(单图明细BOM!$L$4:$L${last_bom_row}, 单图明细BOM!$F$4:$F${last_bom_row}, C{r})' if flat_bom else 0,
+            f'=SUMIFS(单图明细BOM!$K$4:$K${last_bom_row}, 单图明细BOM!$F$4:$F${last_bom_row}, C{r}{excl_criteria})' if flat_bom else 0,
+            f'=SUMIFS(单图明细BOM!$L$4:$L${last_bom_row}, 单图明细BOM!$F$4:$F${last_bom_row}, C{r}{excl_criteria})' if flat_bom else 0,
             u["unitPrice"] if pricing_mode == "ai_estimate" else None,
-            f'=SUMIFS(单图明细BOM!$N$4:$N${last_bom_row}, 单图明细BOM!$F$4:$F${last_bom_row}, C{r})' if flat_bom else 0,
+            f'=SUMIFS(单图明细BOM!$N$4:$N${last_bom_row}, 单图明细BOM!$F$4:$F${last_bom_row}, C{r}{excl_criteria})' if flat_bom else 0,
             figs_str, u["channel"], u["confidenceLabel"], u["priceRange"], "",
         ]
         for c_idx, val in enumerate(vals, 1):
@@ -1664,7 +1671,12 @@ def build_batch_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.W
     ws2.cell(row=sb_tot_r, column=10).number_format = "0.0000"
     ws2.cell(row=sb_tot_r, column=10).border = border_cell
     ws2.merge_cells(start_row=sb_tot_r, start_column=11, end_row=sb_tot_r, end_column=15)
-    ws2.cell(row=sb_tot_r, column=11, value=f'=IF(ABS(J{sb_tot_r}-SUM(单图明细BOM!N4:N{last_bom_row}))<0.0001, "✅ 与「单图明细BOM」完全一致", "⚠️ 存在差异请核对")')
+    check_sum_expr = (
+        f"SUMIFS(单图明细BOM!$N$4:$N${last_bom_row}{excl_criteria})"
+        if excluded_pnos
+        else f"SUM(单图明细BOM!N4:N{last_bom_row})"
+    )
+    ws2.cell(row=sb_tot_r, column=11, value=f'=IF(ABS(J{sb_tot_r}-{check_sum_expr})<0.0001, "✅ 与「单图明细BOM」有效料号完全一致", "⚠️ 存在差异请核对")')
     style_range(ws2, 11, sb_tot_r, 15, sb_tot_r, font=font_uv_bold, fill=fill_highlight, alignment=align_left)
     ws2.row_dimensions[sb_tot_r].height = 26
 
@@ -1866,7 +1878,7 @@ def build_batch_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.W
             wb=wb,
             title=spec.get("title", "整套线束BOM与报价"),
             material_entries=unique_specs,
-            labor_entries=[op for _pno, _pname, op in flat_labor],
+            labor_entries=[op for pno, _pname, op in flat_labor if pno not in excluded_set],
             params=params,
             cost_sheet_name="整套汇总BOM",
             mat_start_r=sb_start_r,

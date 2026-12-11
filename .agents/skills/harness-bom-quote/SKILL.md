@@ -28,7 +28,7 @@ This skill standardizes the end-to-end workflow from wire-harness drawings/photo
   - Single-core / jacketed straight wires: `cut_length = sum(drawing_segments) + end_allowance (10~15mm/end)`.
   - Twisted pairs: `net_length = straight_length * 1.08 * core_count`, plus crimping allowance for cut length.
 
-### 2. Drawing Audit Checklist (8 High-Frequency Pitfalls)
+### 2. Drawing Audit Checklist (11 High-Frequency Pitfalls)
 Always check and log findings into `questions` / `待工程确认疑点清单`:
 1. **Visual vs. Text Discrepancy**: Check whether a sleeve/tape note (e.g., 5mm spot bundle) actually shows full-length spiral wrapping on the drawing image.
 2. **Duplicate/Template-Residue BOM Rows**: Flag redundant single wires when a composite multi-core cable already includes those cores (set suspected duplicate qty to `0` with `style: "warn"`).
@@ -38,6 +38,12 @@ Always check and log findings into `questions` / `待工程确认疑点清单`:
 6. **Implicit Auxiliary Materials**: Add unstated drawing requirements such as `UV胶绝缘固化` or RF solder paste as explicit `style: "uv"` rows.
 7. **Micro-Terminal Applicators & Setup Loss**: Flag `1.0mm` pitch micro-terminals for applicator availability, 10%–15% setup allowance, and anti-bend packaging when shipped without housings.
 8. **Over-5m / Missing Pinout / VNA Testing**: Flag wires `> 5000mm` as requiring manual pricing, note missing pinouts, and separate optional RF VNA testing costs.
+9. **UL/GB Wire Standard & Structure Compliance**: Never blindly copy contradictory wire specs from customer drawings! Always validate:
+   - **Single-core vs. Multi-core Jacketed**: `UL1007 / UL1015 / UL1061 / UL1571 / UL1330` are strictly **single-core hook-up wires** (no outer jacket). When a drawing says e.g. `UL1007 24AWG 8芯带线被`, flag the error and propose the compliant multi-core jacketed standard (`UL2464 / UL2517 / UL2586`) with `style: "warn"` instead of concatenating `UL1007` + `护套线`.
+   - **AWG Range & Form Factor**: Flag impossible combinations (`UL1007 12AWG` exceeds 16AWG ceiling → `UL1015`; `UL20251` is flat ribbon, not round Ethernet; verify non-standard codes like `2687` and `BS` bare copper vs. `TS` tinned).
+   - **AWG vs. mm² & Twisted-Pair Rules**: Flag metric/AWG conflicts (e.g., `2.5mm²/1.5mm²` vs. `12AWG=3.31mm²`); require explicit T568B/A pairing for CAT5E/CAT6 Ethernet and twisted-pair confirmation for RS-485/CAN differential lines.
+10. **Wire-to-Terminal Fit, Pull-Force & Sleeve Rating**: Cross-check conductor gauge against crimp/ferrule ranges (e.g., `26AWG (0.13mm²)` in `VE0508 (0.5mm²)` is too loose → flag `VE0308` or double-fold); verify drawing minimum pull-force against UL486 / IPC-A-620 (catch template copy-paste such as `26AWG ≥ 3.63Kgf`, which exceeds wire breaking strength); flag low-temp `PVC热缩管` on heavy-current power wires (recommend 125°C flame-retardant PE heat-shrink).
+11. **Customer-Supplied Parts & Legacy/Superseded Set Isolation**: For parts marked `客供物料`, set `unitPrice: 0.0` (`style: "muted"`) while keeping real BOM counts and noting 1%–2% incoming attrition allowance in `questions`. When a batch includes both a superseded legacy assembly and newer split standalone drawings, set `quantity: 0`, `highlight: true`, and `excludeFromSummaryBom: true` on the legacy drawing so its unit price is still shown without double-counting into `整套汇总BOM`.
 
 ### 3. Material Price Resolution
 - Check [pricing-formula.md](./references/pricing-formula.md) for pricing rules, rounding conventions, and A/B/C confidence definitions.
@@ -53,7 +59,8 @@ Always check and log findings into `questions` / `待工程确认疑点清单`:
 - Match every process strictly from [labor-rates-baseline.json](./references/labor-rates-baseline.json):
   - `裁线`: `0.05` per `500mm` segment per individual wire (rounded up).
   - `电测 / 外观 / 包装人工`: pick tier from `finishingByLengthMm` (`500 / 1000 / 2000 / 3000 / 5000`).
-  - Non-standard processes (`压接端子`, `穿胶壳`, `打UV胶`, `主干螺旋缠胶带`, `同轴阶梯剥线`, etc.): pull `defaultRate` from `extendedProcesses` and mark unconfirmed custom rates with `status: "待确认"`.
+  - Non-standard processes (`压接端子`, `穿胶壳`, `常规点胶/灌胶`, `打UV胶`, `组装连接器`, `铆压RJ45水晶头`, `主干螺旋缠胶带`, `同轴阶梯剥线`, etc.): distinguish routine potting (`常规点胶/灌胶`, `0.20~0.40/处`) from precision UV curing (`打UV胶`, `1.00/处`), pull `defaultRate` from `extendedProcesses`, and mark unconfirmed custom rates with `status: "待确认"`.
+  - **Clean Process Naming**: Always keep `laborItems[].name` as pure canonical process names (e.g., `裁线`, `焊线热缩`, `压接端子`). For multi-cable assemblies (`C01/C02/...`), put sub-cable prefixes only inside `desc` and never merge multiple steps into an opaque "全工序" lump row—this keeps the deduplicated labor audit table on `价格数据来源说明` concise and verifiable.
 
 ### 5. Build & Self-Verify Excel Workbook
 1. Write a structured `spec.json` (see schema below) to a temporary scratch path (e.g., `<Artifact Directory Path>/scratch/spec.json`).
