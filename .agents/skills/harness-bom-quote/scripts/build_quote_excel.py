@@ -877,7 +877,9 @@ def build_single_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.
     default_query_date = str(spec.get("queryDate", "")).strip()
 
     ws2.merge_cells("A1:L1")
-    mode_lbl = "AI 完整估价版" if pricing_mode == "ai_estimate" else "待采填空版"
+    mode_lbl = "AI 参考估价，须人工复核" if pricing_mode == "ai_estimate" else "待采购填价"
+    if spec.get("holdQuote"):
+        mode_lbl = "仅供工程复核，待补价或人工核价"
     ws2["A1"] = f"{spec.get('quoteTitle') or spec.get('title', '线束成本分析与报价单')}（{mode_lbl}）"
     style_range(ws2, 1, 1, 12, 1, font=font_title, fill=fill_title, alignment=align_center)
     ws2.row_dimensions[1].height = 30
@@ -1165,7 +1167,7 @@ def build_single_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.
         (r_s, "产品含税售价 (S)", "= C ÷ (1 - 目标毛利率)", f"=H{r_c}/(1-$H$3)", "0.0000", "按目标毛利率反算售价", "normal"),
         (r_f, "运费（含包装材料）", "= S × 运费率", f"=H{r_s}*$J$3", "0.0000", "包装材料已含在运费中", "normal"),
         (r_u, "最终含税含运费单价 (U)", "= ROUND(S + 运费, 2)", f"=ROUND(H{r_s}+H{r_f}, 2)", "0.00",
-         "🤖 AI完整含税含运费单价" if pricing_mode == "ai_estimate" else "⚠️ 未填齐主材前仅为加工底价", "final"),
+         "AI 参考含税含运费单价（待复核）" if pricing_mode == "ai_estimate" else "未填齐主材前仅为加工底价", "final"),
         (r_t, "订单总价", "= ROUND(U × 订单数量, 2)" if extra_fee == 0 else f"= ROUND(U × 订单数量 + {extra_fee}, 2)",
          f"=ROUND(H{r_u}*$B$3, 2)" if extra_fee == 0 else f"=ROUND(H{r_u}*$B$3+{extra_fee}, 2)", "#,##0.00",
          f'="按订单数量 "&TEXT($B$3,"#,##0")&" 条核算"', "final"),
@@ -1175,7 +1177,11 @@ def build_single_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.
         ws2.merge_cells(start_row=r, start_column=4, end_row=r, end_column=7)
         ws2.merge_cells(start_row=r, start_column=9, end_row=r, end_column=12)
         ws2.cell(row=r, column=1, value=lbl)
-        ws2.cell(row=r, column=4, value=desc)
+        # Column D describes the calculation in plain text, not executable Excel syntax.
+        ws2.cell(row=r, column=4, value=desc).data_type = "s"
+        if spec.get("holdQuote") and r in (r_s, r_f, r_u, r_t):
+            expr = "待核价"
+            note = "存在未确认项，请核价后重新生成"
         ws2.cell(row=r, column=8, value=expr)
         ws2.cell(row=r, column=9, value=note)
         if skind == "final":
@@ -1285,6 +1291,7 @@ def build_single_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.
 
     meta = {
         "mode": "single",
+        "holdQuote": bool(spec.get("holdQuote")),
         "expectedImages": embedded_count,
         "hasPriceSourcesSheet": has_price_sources_sheet,
         "priceSourceMeta": src_audit_meta,
@@ -1923,7 +1930,7 @@ def build_batch_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.W
     return wb, meta
 
 
-def verify_workbook(out_path: str, meta: dict[str, Any]) -> None:
+def verify_workbook(out_path: str, meta: dict[str, Any], *, report: bool = True) -> dict[str, str] | None:
     """Read back the saved .xlsx, verify formulas, confidence tags, embedded media, and Decimal totals."""
     wb = openpyxl.load_workbook(out_path, data_only=False)
     p = meta["params"]
@@ -1980,7 +1987,10 @@ def verify_workbook(out_path: str, meta: dict[str, Any]) -> None:
 
         ws2 = wb["成本分析与报价"]
         refs = meta["quoteRefs"]
-        if str(ws2.cell(refs["r_u"], 8).value) != f"=ROUND(H{refs['r_s']}+H{refs['r_f']}, 2)":
+        if meta.get("holdQuote"):
+            if any(ws2.cell(refs[key], 8).value != "待核价" for key in ("r_u", "r_t")):
+                raise AssertionError("Pending quotation must not display totals")
+        elif str(ws2.cell(refs["r_u"], 8).value) != f"=ROUND(H{refs['r_s']}+H{refs['r_f']}, 2)":
             raise AssertionError("Unit price formula mismatch on 成本分析与报价")
 
         for r in range(refs["mat_start_r"], refs["mat_end_r"] + 1):
@@ -1989,13 +1999,16 @@ def verify_workbook(out_path: str, meta: dict[str, Any]) -> None:
                 raise AssertionError(f"Invalid confidence tag at 成本分析与报价!K{r}: {conf_v}")
 
         _assert_price_sources_sheet()
+        totals = None if meta.get("holdQuote") else {"unitPrice": f"{u:.2f}", "totalPrice": f"{tot:.2f}"}
+        if not report:
+            return totals
         conf_str = f"A={src_meta.get('aCount', 0)},B={src_meta.get('bCount', 0)},C={src_meta.get('cCount', 0)}"
         print(
             f"VERIFY_SINGLE_OK: sheets={wb.sheetnames}, M={mat_sum:.4f}, P={labor_sum:.4f}, "
             f"C={c:.4f}, U={u:.2f}, Total={tot:.2f}, media={len(media)}, "
             f"conf=({conf_str}), laborTypes={src_meta.get('uniqueLaborCount', 0)}"
         )
-        return
+        return totals
 
     # Batch verification
     expected_sheets = ["整套报价汇总", "整套汇总BOM", "单图明细BOM", "单图工艺明细", "待工程确认疑点清单"]

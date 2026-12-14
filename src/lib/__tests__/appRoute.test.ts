@@ -8,6 +8,9 @@ import {
   getProjectIdFromSearch,
   getRouteByPath,
   getModelIdFromSearch,
+  requiresAuth,
+  resolveRoleRoute,
+  shouldKeepRouteAfterLogin,
   buildModelViewerRoutePath,
 } from '@/lib/appRoute';
 
@@ -71,5 +74,18 @@ describe('app routes', () => {
       '/designer/design?projectId=p1',
     );
     expect(buildRoutePath(appRoutes.materials, 'p1', '?file=old.dwg')).toBe('/materials');
+  });
+});
+
+describe('AI drawing quote access boundary', () => {
+  it('requires an authenticated internal pricing role', () => {
+    const route = getRouteByPath('/ai-quote');
+    expect(route).toBe(appRoutes['ai-quote']);
+    expect(route.section).toBe('ai-quote');
+    expect(requiresAuth(route)).toBe(true);
+    expect(shouldKeepRouteAfterLogin(route)).toBe(true);
+    expect(resolveRoleRoute(route, 'sales')).toBe(appRoutes['auto-quote']);
+    expect(resolveRoleRoute(route, 'engineer')).toBe(route);
+    expect(resolveRoleRoute(route, 'admin')).toBe(route);
   });
 });

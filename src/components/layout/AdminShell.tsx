@@ -3,6 +3,7 @@ import {
   Cable,
   Box,
   Calculator,
+  ScanLine,
   ClipboardList,
   Database,
   DraftingCompass,
@@ -28,7 +29,7 @@ export interface SidebarItem {
   path?: string;
   icon: ComponentType<{ className?: string }>;
   children?: SidebarItem[];
-  access?: 'projects' | 'materials' | 'selection';
+  access?: 'projects' | 'materials' | 'pricing';
 }
 
 const sidebarItems: SidebarItem[] = [
@@ -49,13 +50,14 @@ const sidebarItems: SidebarItem[] = [
     icon: Calculator,
     access: 'projects',
   },
+  { label: appRoutes['ai-quote'].title, path: appRoutes['ai-quote'].path, icon: ScanLine, access: 'pricing' },
   {
     label: '物料库',
     path: appRoutes.materials.path,
     icon: Database,
     access: 'materials',
   },
-  { label: '选型', path: appRoutes.selection.path, icon: ListFilter, access: 'selection' },
+  { label: '选型', path: appRoutes.selection.path, icon: ListFilter, access: 'pricing' },
   {
     label: '制作图纸',
     path: appRoutes['drawing-workbench'].path,
@@ -212,7 +214,7 @@ export function AdminShell({
   const accessProjects = canAccessProjects ?? Boolean(currentUser);
   const accessMaterials = canAccessMaterials ?? Boolean(currentUser);
   const visibleSidebarItems = sidebarItems.filter((item) => {
-    if (item.access === 'selection') return canViewPricing(currentUser?.role);
+    if (item.access === 'pricing') return canViewPricing(currentUser?.role);
     if (currentUser && (!currentUser.role || currentUser.role === 'sales')) {
       return Object.values(appRoutes).some((route) => route.path === item.path && resolveRoleRoute(route, 'sales') === route);
     }
@@ -223,6 +225,7 @@ export function AdminShell({
   const showDesignerActions = (currentUser?.role === 'engineer' || currentUser?.role === 'admin') && route.section === 'designer' && Boolean(currentProjectId && currentProjectName);
   const showQuoteToggle = route.section === 'quote-requests' && (currentUser?.role === 'sales' || currentUser?.role === 'admin');
   const contextLabel = route.section === 'quote-requests' ? undefined
+    : route.id === 'ai-quote' ? '图纸识别 · 工艺核算 · 工程复核'
     : route.id === 'selection' ? '接插件 · 参数、图纸与价格'
     : route.id === 'drawing-workbench'
     ? '独立制图 · 新建后导出'

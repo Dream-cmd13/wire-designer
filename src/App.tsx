@@ -44,6 +44,7 @@ const DwgViewerPage = lazy(() => import('@/pages/DwgViewerPage').then((module) =
 const ModelViewerPage = lazy(() => import('@/pages/ModelViewerPage').then((module) => ({ default: module.ModelViewerPage })));
 const RequestQuotePage = lazy(() => import('@/pages/RequestQuotePage'));
 const ConnectorPreview = lazy(() => import('@/plugins/connectorPreview/ConnectorPreview'));
+const AiQuotePage = lazy(() => import('@/pages/AiQuotePage'));
 const QuoteRequestsPage = lazy(() => import('@/pages/QuoteRequestsPage'));
 const AutoQuotePage = lazy(() => import('@/pages/AutoQuotePage').then((module) => ({ default: module.AutoQuotePage })));
 
@@ -686,6 +687,10 @@ export default function App() {
     if (route.id === 'request-quote') return <RequestQuotePage key={currentUser?.id ?? 'anonymous'} />;
     if (route.id === 'quote-requests' && currentUser) {
       return <QuoteRequestsPage key={`${currentUser.id}:${currentUser.role}`} user={currentUser} registerLeaveGuard={registerQuoteLeaveGuard} />;
+    }
+
+    if (route.id === 'ai-quote' && currentUser && !restricted) {
+      return <AiQuotePage key={currentUser.id} userId={currentUser.id} />;
     }
 
     if (route.id === 'auto-quote') {

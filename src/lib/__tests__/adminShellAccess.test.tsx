@@ -30,6 +30,7 @@ describe('AdminShell access menu', () => {
     expect(html).not.toContain('设计图');
     expect(html).not.toContain('物料库');
     expect(html).not.toContain('自动报价');
+    expect(html).not.toContain('AI 拆图报价');
     expect(html).toContain('制作图纸');
     expect(html).toContain('title="询价"');
     expect(html).not.toContain('title="询价管理"');
@@ -53,6 +54,7 @@ describe('AdminShell access menu', () => {
     expect(html).not.toContain('首页');
     expect(html).toContain('物料库');
     expect(html).toContain('自动报价');
+    expect(html).toContain('title="AI 拆图报价"');
     expect(html).not.toContain('自动报价2');
     expect(html).not.toContain('自动报价3');
     expect(html).not.toContain('自动报价4');
@@ -67,7 +69,7 @@ describe('AdminShell access menu', () => {
       expect(html).toContain('title="自动报价"');
       expect(html).toContain('title="询价"');
       expect(html).not.toContain('title="询价管理"');
-      for (const title of ['首页','制作图纸','DWG 图纸','3D 模型','物料库','设计图','成品图']) {
+      for (const title of ['首页','AI 拆图报价','制作图纸','DWG 图纸','3D 模型','物料库','设计图','成品图']) {
         expect(html).not.toContain(`title="${title}"`);
       }
       expect(html).not.toContain('aria-label="线束设计器"');

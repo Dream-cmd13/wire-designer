@@ -3,6 +3,7 @@ import type { AppRole } from './permissions';
 export type AppRouteId =
   | 'designer-projects'
   | 'auto-quote'
+  | 'ai-quote'
   | 'request-quote'
   | 'quote-requests'
   | 'designer-design'
@@ -17,7 +18,7 @@ export interface AppRoute {
   id: AppRouteId;
   path: string;
   title: string;
-  section: 'projects' | 'auto-quote' | 'quote-requests' | 'designer' | 'drawing' | 'materials' | 'selection';
+  section: 'projects' | 'auto-quote' | 'ai-quote' | 'quote-requests' | 'designer' | 'drawing' | 'materials' | 'selection';
 }
 
 export const appRoutes: Record<AppRouteId, AppRoute> = {
@@ -33,6 +34,7 @@ export const appRoutes: Record<AppRouteId, AppRoute> = {
     title: '自动报价',
     section: 'auto-quote',
   },
+  'ai-quote': { id: 'ai-quote', path: '/ai-quote', title: 'AI 拆图报价', section: 'ai-quote' },
   'request-quote': { id: 'request-quote', path: '/request-quote', title: '提交询价', section: 'quote-requests' },
   'quote-requests': { id: 'quote-requests', path: '/quote-requests', title: '询价管理', section: 'quote-requests' },
   'designer-design': {
@@ -90,6 +92,7 @@ export function shouldKeepRouteAfterLogin(route: AppRoute): boolean {
     || route.id === 'dwg-viewer'
     || route.id === 'model-viewer'
     || route.id === 'auto-quote'
+    || route.id === 'ai-quote'
     || route.id === 'request-quote'
     || route.id === 'quote-requests';
 }
