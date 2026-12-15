@@ -3,6 +3,7 @@ import io
 import json
 import os
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -14,7 +15,7 @@ import httpx
 import openpyxl
 from PIL import Image
 
-from server.ai_quote import catalog_match
+from server.ai_quote import catalog_match, pipeline
 from server.ai_quote.app import app, reset_store
 from server.ai_quote.jobs import JobStore, RESTART_ERROR
 from server.ai_quote.pipeline import BASELINE
@@ -33,6 +34,19 @@ def pdf(count):
             page = doc.new_page(width=300, height=100)
             page.insert_text((20, 30), 'Cable 750mm')
         return io.BytesIO(doc.tobytes()), '示例.pdf'
+
+
+def sse(events):
+    content = ''.join(f'data: {json.dumps(event)}\n\n' for event in events)
+    return httpx.Response(200, headers={'content-type': 'text/event-stream'}, text=content)
+
+
+class ChunkStream(httpx.SyncByteStream):
+    def __init__(self, chunks):
+        self.chunks = chunks
+
+    def __iter__(self):
+        yield from self.chunks
 
 
 class QuoteTest(TestCase):
@@ -56,7 +70,7 @@ class QuoteTest(TestCase):
         client = httpx.Client
         self.enterContext(patch('httpx.Client', side_effect=lambda **kwargs: client(
             transport=httpx.MockTransport(self.database), **kwargs)))
-        self.model = self.enterContext(patch('httpx.post', side_effect=self.respond))
+        self.model = self.enterContext(patch('httpx.stream', side_effect=self.stream_respond))
         self.directory = Path(self.enterContext(TemporaryDirectory()))
         self.store = JobStore(self.directory)
         reset_store(self.store)
@@ -89,15 +103,47 @@ class QuoteTest(TestCase):
                     'finishingLaborRates': BASELINE['finishingByLengthMm']}
         return httpx.Response(200, json=[{'settings': settings}])
 
-    def respond(self, url, **kwargs):
-        if url == 'https://gemini.invalid/v1/messages':
-            return httpx.Response(200, request=httpx.Request('POST', url), json={
+    def model_result(self, key):
+        if key == 'gemini':
+            return {
                 'type': 'message', 'role': 'assistant', 'stop_reason': 'end_turn',
-                'content': [{'type': 'text', 'text': json.dumps(self.result)}]})
-        self.assertEqual(url, 'https://gpt.invalid/v1/responses')
+                'content': [{'type': 'text', 'text': json.dumps(self.result)}],
+            }
         output = {'type': 'output_text', 'text': json.dumps(self.result)}
-        return httpx.Response(200, request=httpx.Request('POST', url), json={
-            'status': 'completed', 'output': [{'type': 'message', 'content': [output]}]})
+        return {'status': 'completed', 'output': [{'type': 'message', 'content': [output]}]}
+
+    def model_events(self, key):
+        if key == 'gemini':
+            text = self.model_result(key)['content'][0]['text']
+            midpoint = len(text) // 2
+            return [
+                {'type': 'message_start', 'message': {'type': 'message', 'role': 'assistant'}},
+                {'type': 'content_block_delta', 'delta': {'type': 'thinking_delta', 'thinking': 'ignore me'}},
+                {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': text[:midpoint]}},
+                {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': text[midpoint:]}},
+                {'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'}},
+                {'type': 'message_stop'},
+            ]
+        return [
+            {'type': 'response.created', 'response': {'status': 'in_progress'}},
+            {'type': 'response.output_text.delta', 'delta': '{"partial":'},
+            {'type': 'response.completed', 'response': self.model_result(key)},
+        ]
+
+    @contextmanager
+    def stream_respond(self, method, url, **kwargs):
+        self.assertEqual(method, 'POST')
+        self.assertIn(url, ('https://gemini.invalid/v1/messages', 'https://gpt.invalid/v1/responses'))
+        key = 'gemini' if url == 'https://gemini.invalid/v1/messages' else 'gpt'
+        with self.model_response(sse(self.model_events(key))) as response:
+            yield response
+
+    @contextmanager
+    def model_response(self, response):
+        try:
+            yield response
+        finally:
+            response.close()
 
     def request(self, method='GET', token='test', **query):
         return self.client.open('/api/ai-quote', method=method, query_string=query,
@@ -384,11 +430,13 @@ class QuoteTest(TestCase):
                     self.assertEqual(headers['authorization'], f'Bearer mock-{key}')
                     body = request['json']
                     self.assertEqual(body['model'], f'{key}-test')
+                    self.assertIs(body.get('stream'), True)
+                    self.assertEqual(request['timeout'], pipeline.MODEL_TIMEOUT)
+                    self.assertFalse(request['follow_redirects'])
                     self.assertNotIn('laborRates', json.dumps(body))
                     if key == 'gemini':
                         self.assertIn('anthropic-version', headers)
                         self.assertIn('bomItems', body['system'])
-                        self.assertFalse(body.get('stream', False))
                         self.assertEqual(body['thinking'], {'type': 'adaptive'})
                         self.assertEqual(body['output_config'], {'effort': 'high'})
                         content = body['messages'][0]['content']
@@ -445,16 +493,18 @@ class QuoteTest(TestCase):
         self.model.assert_not_called()
 
     def test_upstream_failures_do_not_retry_or_return_raw_errors(self):
-        request = httpx.Request('POST', 'https://example.invalid')
         for key in ('gemini', 'gpt'):
-            for failure, status in [(httpx.ReadTimeout('private detail'), 504),
-                                    (httpx.Response(429, text='private detail', request=request), 502),
-                                    (httpx.Response(200, text='private detail', request=request), 502)]:
-                with self.subTest(key=key, status=status):
+            for failure, message in [
+                (httpx.ReadTimeout('private detail'), pipeline.MODEL_TIMEOUT_MESSAGE),
+                (httpx.ConnectError('private detail'), '暂时无法连接模型服务，请稍后重新提交。'),
+                (self.model_response(httpx.Response(200, text='private detail')), '模型未返回完整结果'),
+            ]:
+                with self.subTest(key=key, message=message):
                     self.model.reset_mock()
                     self.model.side_effect = [failure]
                     result = self.complete(modelKey=key)
                     self.assertEqual(result.json['status'], 'failed')
+                    self.assertIn(message, result.json['error'])
                     self.assertNotIn('private detail', result.json['error'])
                     self.assertNotIn('workbook', result.json)
                     self.model.assert_called_once()
@@ -462,14 +512,13 @@ class QuoteTest(TestCase):
     def test_truncated_response_is_rejected_even_if_json_is_valid(self):
         for key in ('gemini', 'gpt'):
             with self.subTest(key=key):
-                request = httpx.Request('POST', 'https://example.invalid')
-                body = self.respond(os.environ[f'AI_QUOTE_{key.upper()}_ENDPOINT']).json()
+                body = self.model_result(key)
                 if key == 'gemini':
                     body['stop_reason'] = 'max_tokens'
                 else:
                     body['status'] = 'incomplete'
                 self.model.reset_mock()
-                self.model.side_effect = [httpx.Response(200, json=body, request=request)]
+                self.model.side_effect = [self.model_response(httpx.Response(200, json=body))]
                 result = self.complete(modelKey=key)
                 self.assertEqual(result.json['status'], 'failed')
                 self.assertNotIn('workbook', result.json)
@@ -478,19 +527,181 @@ class QuoteTest(TestCase):
     def test_conflicting_error_or_missing_message_identity_blocks_quote(self):
         for key, field in [('gemini', 'error'), ('gpt', 'error'), ('gemini', 'role'), ('gemini', 'type')]:
             with self.subTest(key=key, field=field):
-                response = self.respond(os.environ[f'AI_QUOTE_{key.upper()}_ENDPOINT'])
-                body = response.json()
+                body = self.model_result(key)
                 if field == 'error':
                     body['error'] = {'message': 'private detail'}
                 else:
                     del body[field]
                 self.model.reset_mock()
-                self.model.side_effect = [httpx.Response(200, json=body, request=response.request)]
+                self.model.side_effect = [self.model_response(httpx.Response(200, json=body))]
                 result = self.complete(modelKey=key)
                 self.assertEqual(result.json['status'], 'failed')
                 self.assertNotIn('workbook', result.json)
                 self.assertNotIn('private detail', result.json['error'])
                 self.model.assert_called_once()
+
+    def extract_model(self, key, response):
+        self.model.reset_mock()
+        self.model.side_effect = [self.model_response(response)]
+        try:
+            return pipeline.extract([], '', 1, True, pipeline.load_channel(key))
+        finally:
+            self.model.assert_called_once()
+            self.assertTrue(response.is_closed)
+
+    def test_gemini_framing_preserves_multiline_events_and_fenced_text_at_eof(self):
+        events = self.model_events('gemini')
+        events[2]['delta']['text'] = '```json\n' + events[2]['delta']['text']
+        events[3]['delta']['text'] += '\n```'
+        lines = ['\ufeff: heartbeat', 'id: 1', 'retry: 1000', '', 'data: [DONE]', '']
+        for event in events[:-1]:
+            lines.extend((f"event: {event['type']}", *('data: ' + line for line in json.dumps(event, indent=2).splitlines()), ''))
+        lines.append('data:' + json.dumps(events[-1]))
+        response = httpx.Response(200, headers={'content-type': 'text/event-stream; charset=utf-8'},
+                                  text='\r\n'.join(lines))
+        self.assertEqual(self.extract_model('gemini', response).model_dump(), self.result)
+
+    def test_gpt_completed_event_is_dispatched_at_eof(self):
+        events = self.model_events('gpt')
+        lines = ['data: ' + json.dumps(event) + '\n\n' for event in events[:-1]]
+        lines.extend('data: ' + line + '\n' for line in json.dumps(events[-1], indent=2).splitlines())
+        response = httpx.Response(200, headers={'content-type': 'text/event-stream'}, text=''.join(lines).rstrip('\n'))
+        self.assertEqual(self.extract_model('gpt', response).model_dump(), self.result)
+
+    def test_json_fallback_for_both_channels(self):
+        for key in ('gemini', 'gpt'):
+            with self.subTest(key=key):
+                result = self.extract_model(key, httpx.Response(200, json=self.model_result(key)))
+                self.assertEqual(result.model_dump(), self.result)
+
+    def test_http_status_classification_and_safe_logging(self):
+        cases = [
+            (408, 504, pipeline.MODEL_TIMEOUT_MESSAGE),
+            (504, 504, pipeline.MODEL_TIMEOUT_MESSAGE),
+            (524, 504, pipeline.MODEL_TIMEOUT_MESSAGE),
+            (429, 429, pipeline.MODEL_RATE_LIMIT_MESSAGE),
+            (401, 502, '模型服务鉴权失败'),
+            (403, 502, '模型服务鉴权失败'),
+            (500, 502, pipeline.MODEL_UPSTREAM_ERROR_MESSAGE),
+            (302, 502, '模型服务请求失败'),
+            (400, 502, '模型服务请求失败'),
+        ]
+        for upstream, status, message in cases:
+            with self.subTest(upstream=upstream), self.assertLogs(pipeline.logger, 'WARNING') as logs:
+                response = httpx.Response(upstream, json={'error': {
+                    'type': 'upstream_error', 'message': 'private detail mock-gpt'}})
+                with self.assertRaises(pipeline.QuoteError) as caught:
+                    self.extract_model('gpt', response)
+                self.assertEqual(caught.exception.status, status)
+                self.assertIn(message, str(caught.exception))
+                self.assertNotIn('private detail', str(caught.exception))
+                self.assertEqual(len(logs.output), 1)
+                self.assertIn(f'status={upstream} error_type=upstream_error', logs.output[0])
+                self.assertNotIn('private detail', logs.output[0])
+                self.assertNotIn('mock-gpt', logs.output[0])
+
+    def test_http_error_prefix_is_bounded(self):
+        def chunks():
+            yield b'{"type": "private_identifier", "message": "' + b'x' * pipeline.MAX_ERROR_BODY_BYTES
+            self.fail('the rest of the HTTP error body was read')
+
+        response = httpx.Response(500, stream=ChunkStream(chunks()))
+        with self.assertLogs(pipeline.logger, 'WARNING') as logs, self.assertRaises(pipeline.QuoteError) as caught:
+            self.extract_model('gpt', response)
+        self.assertEqual(caught.exception.status, 502)
+        self.assertIn('error_type=unknown', logs.output[0])
+        self.assertNotIn('private_identifier', logs.output[0])
+
+    def test_sse_errors_use_nested_or_top_level_codes(self):
+        cases = [
+            ('gemini', {'type': 'error', 'error': {'type': 'overloaded_error'}}, 502,
+             pipeline.MODEL_UPSTREAM_ERROR_MESSAGE, 'overloaded_error'),
+            ('gemini', {'type': 'error', 'error': {'type': 'request_timeout'}}, 504,
+             pipeline.MODEL_TIMEOUT_MESSAGE, 'request_timeout'),
+            ('gpt', {'type': 'response.failed', 'response': {'error': {
+                'type': 'server_error', 'code': 'request_timeout'}}}, 504,
+             pipeline.MODEL_TIMEOUT_MESSAGE, 'request_timeout'),
+            ('gpt', {'type': 'error', 'code': 'rate_limit_exceeded'}, 429,
+             pipeline.MODEL_RATE_LIMIT_MESSAGE, 'rate_limit_exceeded'),
+            ('gpt', {'type': 'response.failed', 'response': {'error': {'code': 'rate_limit_exceeded'}}}, 429,
+             pipeline.MODEL_RATE_LIMIT_MESSAGE, 'rate_limit_exceeded'),
+        ]
+        for key, event, status, message, identifier in cases:
+            with self.subTest(event=event), self.assertLogs(pipeline.logger, 'WARNING') as logs:
+                response = sse([{**event, 'message': 'private detail'}])
+                with self.assertRaises(pipeline.QuoteError) as caught:
+                    self.extract_model(key, response)
+                self.assertEqual(caught.exception.status, status)
+                self.assertEqual(str(caught.exception), message)
+                self.assertEqual(len(logs.output), 1)
+                self.assertIn(f'status=200 error_type={identifier}', logs.output[0])
+                self.assertNotIn('private detail', logs.output[0])
+
+    def test_configured_keys_in_error_identifiers_are_redacted(self):
+        responses = [
+            httpx.Response(401, json={'type': 'error.mock-gpt.detail'}),
+            httpx.Response(500, json={'code': 'error.mock-gemini.detail'}),
+            sse([{'type': 'response.failed', 'response': {'error': {'code': 'timeout.mock-gpt'}}}]),
+            sse([{'type': 'error', 'code': 'rate_limit.mock-gemini'}]),
+        ]
+        for response, status in zip(responses, (502, 502, 504, 429), strict=True):
+            with self.subTest(status=status), self.assertLogs(pipeline.logger, 'WARNING') as logs:
+                with self.assertRaises(pipeline.QuoteError) as caught:
+                    self.extract_model('gpt', response)
+                self.assertEqual(caught.exception.status, status)
+                self.assertIn('error_type=unknown', logs.output[0])
+                for key in ('mock-gpt', 'mock-gemini'):
+                    self.assertNotIn(key, logs.output[0])
+                    self.assertNotIn(key, str(caught.exception))
+
+    def test_invalid_sse_results_are_rejected(self):
+        gemini = self.model_events('gemini')
+        gpt = self.model_events('gpt')
+        cases = [
+            ('gemini', sse([*gemini[:-2], {'type': 'message_delta', 'delta': {'stop_reason': 'max_tokens'}},
+                            gemini[-1]])),
+            ('gemini', sse(gemini[:-1])),
+            ('gemini', sse([{'type': 'message_start', 'message': {'type': 'message'}}, *gemini[1:]])),
+            ('gpt', sse([*gpt[:-1], {'type': 'response.incomplete'}])),
+            ('gpt', sse(gpt[:-1])),
+            ('gpt', httpx.Response(200, headers={'content-type': 'text/event-stream'}, text='data: private detail')),
+        ]
+        for key, response in cases:
+            with self.subTest(key=key), self.assertRaises(pipeline.QuoteError) as caught:
+                self.extract_model(key, response)
+            self.assertEqual(caught.exception.status, 502)
+            self.assertIn('模型未返回完整结果', str(caught.exception))
+            self.assertNotIn('private detail', str(caught.exception))
+
+    def test_gemini_stream_text_limit_applies_across_fragments(self):
+        with patch.object(pipeline, 'MAX_STREAM_TEXT_CHARS', len(json.dumps(self.result)) - 1):
+            with self.assertRaises(pipeline.QuoteError) as caught:
+                self.extract_model('gemini', sse(self.model_events('gemini')))
+        self.assertEqual(caught.exception.status, 502)
+        self.assertIn('模型未返回完整结果', str(caught.exception))
+
+    def test_wall_clock_deadline_during_reads(self):
+        for status, content_type, content in [
+            (200, 'text/event-stream', b': heartbeat\n\n'),
+            (200, 'text/event-stream', b''),
+            (200, 'application/json', json.dumps(self.model_result('gpt')).encode()),
+            (524, 'application/json', b'{"type":"upstream_error"}'),
+        ]:
+            with self.subTest(status=status, content_type=content_type, content=bool(content)):
+                with patch.object(pipeline, 'time') as clock:
+                    clock.monotonic.return_value = 0
+
+                    def chunks():
+                        clock.monotonic.return_value = pipeline.MODEL_TOTAL_TIMEOUT_SECONDS + 1
+                        if content:
+                            yield content
+
+                    response = httpx.Response(status, headers={'content-type': content_type},
+                                              stream=ChunkStream(chunks()))
+                    with self.assertRaises(pipeline.QuoteError) as caught:
+                        self.extract_model('gpt', response)
+                self.assertEqual(caught.exception.status, 504)
+                self.assertEqual(str(caught.exception), pipeline.MODEL_TIMEOUT_MESSAGE)
 
     def test_inconsistent_usage_rejected_for_both_models(self):
         self.result['bomItems'][0]['cutQty'] = 0.2
@@ -551,10 +762,10 @@ class QuoteTest(TestCase):
         self.store.active_limit = 2
         self.store.user_limit = 1
 
-        def blocking(url, **kwargs):
+        def blocking(method, url, **kwargs):
             entered['gpt' if 'gpt.invalid' in url else 'gemini'].set()
             self.assertTrue(release.wait(10))
-            return self.respond(url, **kwargs)
+            return self.stream_respond(method, url, **kwargs)
 
         self.model.side_effect = blocking
         try:
@@ -620,10 +831,10 @@ class QuoteTest(TestCase):
         entered = Event()
         release = Event()
 
-        def blocking(url, **kwargs):
+        def blocking(method, url, **kwargs):
             entered.set()
             self.assertTrue(release.wait(10))
-            return self.respond(url, **kwargs)
+            return self.stream_respond(method, url, **kwargs)
 
         self.model.side_effect = blocking
         with patch('server.ai_quote.pipeline.build_quote') as build:

@@ -2,9 +2,11 @@
 import base64
 import importlib.util
 import json
+import logging
 import os
 import re
 import tempfile
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -17,6 +19,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from . import catalog_match
 
+logger = logging.getLogger(__name__)
+
 SKILL = Path(__file__).resolve().parents[2] / '.agents/skills/harness-bom-quote'
 loader = importlib.util.spec_from_file_location('quote_excel', SKILL / 'scripts/build_quote_excel.py')
 excel = importlib.util.module_from_spec(loader)
@@ -27,6 +31,13 @@ AUDIT = rules[rules.index('### 1. Multimodal'):rules.index('### 3. Material Pric
 MAX_PAGES = 6
 REASONING_EFFORTS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
 DEFAULT_REASONING_EFFORT = 'high'
+MODEL_TIMEOUT = httpx.Timeout(connect=30.0, read=180.0, write=60.0, pool=30.0)
+MODEL_TOTAL_TIMEOUT_SECONDS = 480.0
+MAX_STREAM_TEXT_CHARS = 2 * 1024 * 1024
+MAX_ERROR_BODY_BYTES = 16 * 1024
+MODEL_TIMEOUT_MESSAGE = '模型服务响应超时，请稍后重新提交或适当降低推理强度。'
+MODEL_RATE_LIMIT_MESSAGE = '模型服务当前请求过于频繁或触发限流，请稍后重试。'
+MODEL_UPSTREAM_ERROR_MESSAGE = '模型服务上游暂时异常，请稍后重新提交。'
 
 
 class QuoteError(Exception):
@@ -178,7 +189,7 @@ unitPrice 为每单位含税人民币参考价。{'可按同类物料估价，�
         content.extend({'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': image}}
                        for image in images)
         body = {
-            'model': channel.model, 'max_tokens': 16000, 'stream': False,
+            'model': channel.model, 'max_tokens': 16000, 'stream': True,
             'thinking': {'type': 'adaptive'},
             'output_config': {'effort': reasoning_effort},
             'system': f'{instructions}\n严格遵守以下 JSON Schema，只输出一个完整 JSON 对象。\n'
@@ -191,26 +202,184 @@ unitPrice 为每单位含税人民币参考价。{'可按同类物料估价，�
         content.extend({'type': 'input_image', 'detail': 'original', 'image_url': f'data:image/png;base64,{image}'}
                        for image in images)
         body = {
-            'model': channel.model, 'store': False, 'max_output_tokens': 16000, 'instructions': instructions,
+            'model': channel.model, 'store': False, 'stream': True,
+            'max_output_tokens': 16000, 'instructions': instructions,
             'input': [{'role': 'user', 'content': content}], 'reasoning': {'effort': reasoning_effort},
             'text': {'format': {'type': 'json_schema', 'name': 'harness', 'strict': True, 'schema': schema}},
         }
+    started = time.monotonic()
+    deadline = started + MODEL_TOTAL_TIMEOUT_SECONDS
     try:
-        response = httpx.post(channel.endpoint, timeout=300, follow_redirects=False, headers=headers, json=body)
+        with httpx.stream('POST', channel.endpoint, timeout=MODEL_TIMEOUT, follow_redirects=False,
+                          headers=headers, json=body) as response:
+            check_deadline(deadline)
+            if not response.is_success:
+                raise http_status_error(response, channel, started, deadline)
+            if 'text/event-stream' in response.headers.get('content-type', '').lower():
+                output = read_model_stream(response, channel, started, deadline)
+            else:
+                response.read()
+                check_deadline(deadline)
+                output = read_model_output(response.json(), channel.key)
     except httpx.TimeoutException:
-        raise QuoteError('模型服务响应超时，请稍后重新提交。', 504) from None
+        raise QuoteError(MODEL_TIMEOUT_MESSAGE, 504) from None
     except httpx.HTTPError:
         raise QuoteError('暂时无法连接模型服务，请稍后重新提交。', 502) from None
-    if not response.is_success:
-        raise QuoteError('模型服务请求失败，请联系管理员检查渠道配置和额度。', 502)
-    try:
-        output = read_model_output(response.json(), channel.key)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         raise QuoteError('模型未返回完整结果，请检查图纸或稍后重新提交。', 502) from None
     try:
         return Drawing.model_validate_json(output)
     except ValidationError:
         raise QuoteError('未获得有效的线束清单，请检查图纸清晰度和产品范围。') from None
+
+
+def check_deadline(deadline):
+    if time.monotonic() > deadline:
+        raise QuoteError(MODEL_TIMEOUT_MESSAGE, 504)
+
+
+def error_identifiers(payload):
+    if not isinstance(payload, dict):
+        return []
+    response = payload.get('response')
+    nested_error = response.get('error') if isinstance(response, dict) else None
+    return [
+        value
+        for source in (payload.get('error'), nested_error, payload)
+        if isinstance(source, dict)
+        for name in ('type', 'code')
+        if isinstance(value := source.get(name), str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', value)
+    ]
+
+
+def log_upstream_failure(channel, status, error_type, started):
+    # Upstream identifiers may echo a credential even when they match the ASCII format.
+    keys = (channel.api_key, os.getenv('AI_QUOTE_GEMINI_API_KEY', '').strip(),
+            os.getenv('AI_QUOTE_GPT_API_KEY', '').strip())
+    error_type = 'unknown' if any(key and key.casefold() in error_type.casefold() for key in keys) else error_type
+    model = 'redacted' if any(key and key.casefold() in channel.model.casefold() for key in keys) else channel.model
+    logger.warning('AI quote upstream failed (channel=%s model=%s status=%s error_type=%s elapsed=%.1fs)',
+                   channel.key, model, status, error_type, time.monotonic() - started)
+
+
+def http_status_error(response, channel, started, deadline):
+    prefix = bytearray()
+    for chunk in response.iter_bytes():
+        check_deadline(deadline)
+        prefix.extend(chunk[:MAX_ERROR_BODY_BYTES - len(prefix)])
+        if len(prefix) == MAX_ERROR_BODY_BYTES:
+            break
+    check_deadline(deadline)
+    try:
+        identifiers = error_identifiers(json.loads(prefix))
+    except (ValueError, RecursionError):
+        identifiers = []
+    status = response.status_code
+    log_upstream_failure(channel, status, identifiers[0] if identifiers else 'unknown', started)
+    if status in (408, 504, 524):
+        return QuoteError(MODEL_TIMEOUT_MESSAGE, 504)
+    if status == 429:
+        return QuoteError(MODEL_RATE_LIMIT_MESSAGE, 429)
+    if status in (401, 403):
+        return QuoteError('模型服务鉴权失败或额度不足，请联系管理员检查渠道配置和额度。', 502)
+    if 500 <= status < 600:
+        return QuoteError(MODEL_UPSTREAM_ERROR_MESSAGE, 502)
+    return QuoteError('模型服务请求失败，请联系管理员检查渠道配置和额度。', 502)
+
+
+def stream_error(event, response, channel, started):
+    identifiers = error_identifiers(event)
+    for marker, message, status in (
+        ('timeout', MODEL_TIMEOUT_MESSAGE, 504),
+        ('rate_limit', MODEL_RATE_LIMIT_MESSAGE, 429),
+    ):
+        for identifier in identifiers:
+            if marker in identifier.lower():
+                log_upstream_failure(channel, response.status_code, identifier, started)
+                return QuoteError(message, status)
+    log_upstream_failure(channel, response.status_code, identifiers[0] if identifiers else 'unknown', started)
+    return QuoteError(MODEL_UPSTREAM_ERROR_MESSAGE, 502)
+
+
+def iter_stream_events(response, deadline):
+    data = []
+    for index, line in enumerate(response.iter_lines()):
+        check_deadline(deadline)
+        if index == 0:
+            line = line.removeprefix('\ufeff')
+        if line:
+            field, _, value = line.partition(':')
+            if field == 'data':
+                data.append(value.removeprefix(' '))
+            continue
+        if data:
+            payload = '\n'.join(data)
+            data.clear()
+            if payload.strip() != '[DONE]':
+                yield json.loads(payload)
+    check_deadline(deadline)
+    if data:
+        payload = '\n'.join(data)
+        if payload.strip() != '[DONE]':
+            yield json.loads(payload)
+
+
+def read_model_stream(response, channel, started, deadline):
+    started_ok = stopped = False
+    stop_reason = None
+    text = []
+    text_chars = 0
+    output = None
+    for event in iter_stream_events(response, deadline):
+        if not isinstance(event, dict):
+            raise ValueError
+        event_type = event.get('type')
+        if event_type == 'error' or (channel.key == 'gpt' and event_type == 'response.failed'):
+            raise stream_error(event, response, channel, started)
+        if channel.key == 'gpt':
+            if event_type == 'response.incomplete':
+                raise ValueError
+            if event_type == 'response.completed':
+                output = read_model_output(event.get('response'), 'gpt')
+            continue
+
+        if event_type == 'message_start':
+            message = event.get('message')
+            if (not isinstance(message, dict) or message.get('type') != 'message'
+                    or message.get('role') != 'assistant' or message.get('error') is not None):
+                raise ValueError
+            started_ok = True
+        elif event_type == 'content_block_delta':
+            delta = event.get('delta')
+            if (isinstance(delta, dict) and delta.get('type') == 'text_delta'
+                    and isinstance(fragment := delta.get('text'), str)):
+                text_chars += len(fragment)
+                if text_chars > MAX_STREAM_TEXT_CHARS:
+                    raise ValueError
+                text.append(fragment)
+        elif event_type == 'message_delta':
+            delta = event.get('delta')
+            if isinstance(delta, dict) and delta.get('stop_reason'):
+                stop_reason = delta['stop_reason']
+        elif event_type == 'message_stop':
+            stopped = True
+
+    if channel.key == 'gpt':
+        if output is None:
+            raise ValueError
+        return output
+    if not (started_ok and stopped and stop_reason == 'end_turn'):
+        raise ValueError
+    output = ''.join(text)
+    if not output.strip():
+        raise ValueError
+    return strip_json_fence(output)
+
+
+def strip_json_fence(output):
+    output = output.strip()
+    fence = re.fullmatch(r'```json[ \t]*\r?\n(.*?)\r?\n```', output, flags=re.DOTALL | re.IGNORECASE)
+    return fence[1] if fence else output
 
 
 def read_model_output(result, key):
@@ -220,9 +389,7 @@ def read_model_output(result, key):
         if (result.get('stop_reason') != 'end_turn' or result.get('type') != 'message'
                 or result.get('role') != 'assistant'):
             raise ValueError
-        output = read_text_blocks(result.get('content'), 'text').strip()
-        fence = re.fullmatch(r'```json[ \t]*\r?\n(.*?)\r?\n```', output, flags=re.DOTALL | re.IGNORECASE)
-        return fence[1] if fence else output
+        return strip_json_fence(read_text_blocks(result.get('content'), 'text'))
 
     if result.get('status') != 'completed' or not isinstance(result.get('output'), list):
         raise ValueError
