@@ -39,6 +39,7 @@ function completed(overrides: Partial<AiQuoteJobDetail> = {}) {
 function mockApi(handler: (query: URLSearchParams, init: RequestInit) => Response | Promise<Response>) {
   const fetchMock = vi.fn(async (url: string, init: RequestInit) => {
     expect(url.split('?')[0]).toBe('/api/ai-quote');
+    expect(init.method).toBe('POST');
     expect(init).toMatchObject({ cache: 'no-store', redirect: 'error', headers: { Authorization: 'Bearer example' } });
     return handler(new URLSearchParams(url.split('?')[1]), init);
   });
@@ -76,7 +77,7 @@ it('keeps the form editable during background jobs and submits two model variant
   const gemini = job({ status: 'queued', stage: 'queued', startedAt: null });
   const gpt = job({ id: 'job-2', title: 'GPT 任务', modelKey: 'gpt', modelLabel: 'GPT · gpt-test', mode: 'bom', reasoningEffort: 'xhigh' });
   mockApi((query, init) => {
-    if (init.method === 'POST') {
+    if (!query.get('action')) {
       forms.push(init.body as FormData);
       if (forms.length === 1) return first.promise;
       jobs.unshift(gpt);
@@ -179,13 +180,13 @@ it('switches between history records and downloads with authorization, loading s
   const download = deferredResponse();
   let downloads = 0;
   let jobs = [latest, failed];
-  mockApi((query, init) => {
+  mockApi((query) => {
     const id = query.get('jobId');
-    if (init.method === 'DELETE') {
+    if (query.get('action') === 'delete') {
       jobs = jobs.filter(item => item.id !== id);
       return Response.json({ deleted: true });
     }
-    if (query.get('download') === 'workbook') {
+    if (query.get('action') === 'download') {
       expect(id).toBe(latest.id);
       downloads += 1;
       return downloads === 1 ? download.promise : new Response('xlsx', { headers: { 'Content-Type': workbookMime } });
@@ -225,9 +226,8 @@ it('only sends a cancellation when explicitly requested and leaves other jobs ac
   const second = job({ id: 'job-2', title: '第二份图纸' });
   let first = job();
   const pending = deferredResponse();
-  const fetchMock = mockApi((query, init) => {
-    if (init.method === 'POST') {
-      expect(query.get('action')).toBe('cancel');
+  const fetchMock = mockApi((query) => {
+    if (query.get('action') === 'cancel') {
       expect(query.get('jobId')).toBe(first.id);
       first = job({ status: 'cancelled', stage: 'cancelled', finishedAt: '2026-12-15T00:00:13.000Z' });
       return Response.json(first);
@@ -245,7 +245,7 @@ it('only sends a cancellation when explicitly requested and leaves other jobs ac
   mounted.unmount();
   expect(secondQuery?.[1].signal?.aborted).toBe(true);
   pending.resolve(Response.json(second));
-  expect(fetchMock.mock.calls.filter(([, init]) => init.method === 'POST')).toHaveLength(1);
+  expect(fetchMock.mock.calls.filter(([url]) => url.includes('action=cancel'))).toHaveLength(1);
 });
 
 it('rejects unsupported files and allows removing accepted files', async () => {
@@ -266,7 +266,7 @@ it.each([
   [503, null, '暂不可用'],
   [429, '你的拆图任务已达并发上限', '你的拆图任务已达并发上限'],
 ] as const)('keeps inputs after service error %s without resubmitting', async (status, error, message) => {
-  const fetchMock = mockApi((_query, init) => init.method === 'POST'
+  const fetchMock = mockApi((query) => !query.get('action')
     ? error ? Response.json({ error }, { status }) : new Response('<html>missing service</html>', { status })
     : Response.json({ jobs: [] }));
   render(<AiQuotePage userId="eng" />);
@@ -285,7 +285,7 @@ it.each([
   expect(form.quantity.value).toBe('350');
   expect(form.notes.value).toBe('按图纸长度裁线');
   expect(form.submit.disabled).toBe(false);
-  expect(fetchMock.mock.calls.filter(([, init]) => init.method === 'POST')).toHaveLength(1);
+  expect(fetchMock.mock.calls.filter(([url]) => !new URLSearchParams(url.split('?')[1]).get('action'))).toHaveLength(1);
 });
 
 it('rejects a mismatched authenticated session before sending any request', async () => {
@@ -317,7 +317,7 @@ it('shows purchasing sources and revises held totals while preserving a draft on
   let current = completed({ result: initial });
   let failed = false;
   mockApi((query, init) => {
-    if (query.get('resource') === 'extended-rates') return rateResponse([reference]);
+    if (query.get('action') === 'list-extended-rates') return rateResponse([reference]);
     if (query.get('action') === 'revise') {
       expect(init.headers).toMatchObject({ 'Content-Type': 'application/json' });
       const draft = JSON.parse(init.body as string) as AiQuoteRevisionPayload;
@@ -371,7 +371,7 @@ it('edits, adds, deletes and resets extended rates from the drawer', async () =>
   const removable = { name: '待删除', unit: '端', rate: 0.1, note: '', isCustom: false };
   mockApi((query, init) => {
     expect(query.get('jobId')).toBeNull();
-    if (query.get('resource') === 'extended-rates') return rateResponse([defaultRate, removable]);
+    if (query.get('action') === 'list-extended-rates') return rateResponse([defaultRate, removable]);
     if (query.get('action') === 'save-extended-rates') {
       expect(init.headers).toMatchObject({ 'Content-Type': 'application/json' });
       const { rates } = JSON.parse(init.body as string);

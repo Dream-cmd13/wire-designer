@@ -14,20 +14,20 @@
 
 服务不会自动读取或切换 CC Switch。配置时核对供应商实际请求地址和模型映射，列表中的官网、余额与分组名称不足以确定这些参数。Messages 的地址通常以 `/v1/messages` 结尾，Responses 通常以 `/v1/responses` 结尾。填写经确认的完整 HTTPS 地址，服务不再拼接路径。Gemini 通过 `ANTHROPIC_AUTH_TOKEN` 方式接入的渠道选择 `bearer`，需要 `x-api-key` 请求头的渠道选择 `x-api-key`。
 
-所有操作使用相同路径和 Bearer 令牌，响应使用 `Cache-Control: private, no-store`。
+所有浏览器请求均使用 `POST /api/ai-quote`（通过查询参数 `action` 区分操作，兼容仅放行 `POST` 的 Nginx 配置）和 Bearer 令牌，响应使用 `Cache-Control: private, no-store`（后端同时保留 `GET` / `DELETE` 兼容调用）。
 
 | 请求 | 响应 |
 | --- | --- |
 | `POST /api/ai-quote` | 校验并渲染图纸后返回 `202` 与任务详情。坏文件、加密 PDF 或超页返回 `422`。渠道配置缺失返回 `503`，达到配额返回 `429`。 |
-| `GET /api/ai-quote?limit=20` | 返回 `{ "jobs": [...] }`。默认 20 条，最多 50 条。 |
-| `GET /api/ai-quote?jobId=...` | 返回任务详情，含 `notes`、`error` 和 `result`。完成后提供结构化 `result`。 |
-| `GET /api/ai-quote?jobId=...&download=workbook` | 下载已完成任务的二进制 XLSX 附件。 |
+| `POST /api/ai-quote?action=list&limit=20`（亦兼容 `GET`） | 返回 `{ "jobs": [...] }`。默认 20 条，最多 50 条。 |
+| `POST /api/ai-quote?action=get&jobId=...`（亦兼容 `GET`） | 返回任务详情，含 `notes`、`error` 和 `result`。完成后提供结构化 `result`。 |
+| `POST /api/ai-quote?action=download&jobId=...`（亦兼容 `GET ?download=workbook`） | 下载已完成任务的二进制 XLSX 附件。 |
 | `POST /api/ai-quote?jobId=...&action=cancel` | 返回更新后的任务详情。 |
 | `POST /api/ai-quote?jobId=...&action=revise` | 提交产品名称、数量、长度、物料、工序和待确认疑点，返回更新后的任务详情。仅已完成任务可修订。 |
-| `GET /api/ai-quote?resource=extended-rates` | 返回当前工序、标准及后段工序名、默认基线数量。 |
+| `POST /api/ai-quote?action=list-extended-rates`（亦兼容 `GET ?resource=extended-rates`） | 返回当前工序、标准及后段工序名、默认基线数量。 |
 | `POST /api/ai-quote?action=save-extended-rates` | 以 JSON `{ "rates": [...] }` 保存整张扩展工价表。每行包含 `name`、`unit`、`rate`、`note`。重名、与系统工序同名或非法单价返回 `400`。 |
 | `POST /api/ai-quote?action=reset-extended-rates` | 恢复默认扩展工价并返回保存后的工序。 |
-| `DELETE /api/ai-quote?jobId=...` | 删除已结束任务，返回 `{ "deleted": true }`。进行中返回 `409`。 |
+| `POST /api/ai-quote?action=delete&jobId=...`（亦兼容 `DELETE`） | 删除已结束任务，返回 `{ "deleted": true }`。进行中返回 `409`。 |
 
 找不到任务或工作簿时返回 `404`。任务状态为 `queued`、`running`、`completed`、`failed`、`cancelled`。阶段为 `queued`、`analyzing`、`building`、`completed`、`failed`、`cancelled`。时间字段为 UTC ISO 8601。创建时同步校验并渲染图纸，只有 PyMuPDF 渲染经过进程锁。线程池并发执行模型识别与工作簿生成。历史记录支持刷新页面后继续查询。取消会结束本地任务和结果接收，已经送达中转站的请求仍可能计费。服务按所选渠道请求一次。手动重提前应核对用量记录，业务结果须由工程师复核。
 

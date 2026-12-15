@@ -104,7 +104,9 @@ def too_large(_error):
 def quote():
     job_id = request.args.get('jobId')
     action = request.args.get('action')
-    creating = request.method == 'POST' and not action and job_id is None
+    resource = request.args.get('resource')
+    download = request.args.get('download')
+    creating = request.method == 'POST' and not action and job_id is None and resource is None and download is None
     try:
         user_id, settings, error = read_actor(request.headers.get('Authorization', ''), creating)
     except pipeline.QuoteError as error:
@@ -117,8 +119,13 @@ def quote():
     if creating:
         return submit_job(user_id, settings)
     store = get_store()
-    if request.method in ('GET', 'HEAD') and job_id is None and request.args.get('resource') == 'extended-rates':
+    if (request.method in ('GET', 'HEAD') and job_id is None and resource == 'extended-rates') or (
+        request.method == 'POST' and job_id is None and action == 'list-extended-rates'
+    ):
         return extended_rate_response(list(store.extended_rates().values()))
+    if request.method == 'POST' and job_id is None and action == 'list':
+        limit = max(1, min(50, request.args.get('limit', 20, type=int)))
+        return {'jobs': store.list(user_id, limit)}
     if request.method == 'POST' and job_id is None and action in ('save-extended-rates', 'reset-extended-rates'):
         try:
             rates = (store.save_extended_rates(user_id, request.get_json(silent=True))
@@ -132,7 +139,6 @@ def quote():
         if job_id is None:
             limit = max(1, min(50, request.args.get('limit', 20, type=int)))
             return {'jobs': store.list(user_id, limit)}
-        download = request.args.get('download')
         if download == 'workbook':
             workbook = store.read_workbook(user_id, job_id)
             if not workbook:
@@ -145,6 +151,16 @@ def quote():
         job = store.get(user_id, job_id)
         return job if job else (NOT_FOUND, 404)
     if request.method == 'POST':
+        if action == 'get':
+            job = store.get(user_id, job_id)
+            return job if job else (NOT_FOUND, 404)
+        if action == 'download':
+            workbook = store.read_workbook(user_id, job_id)
+            if not workbook:
+                return NOT_FOUND, 404
+            contents, name = workbook
+            return send_file(contents, mimetype=WORKBOOK_MIME, as_attachment=True,
+                             download_name=name, etag=False)
         if action == 'revise':
             try:
                 return store.revise(user_id, job_id, request.get_json(silent=True), fallback_settings)
@@ -153,10 +169,11 @@ def quote():
             except Exception as error:
                 app.logger.error('AI quote revision failed (%s)', type(error).__name__)
                 return {'error': FAILURE_ERROR}, 500
-        if action != 'cancel':
+        if action == 'cancel':
+            job = store.cancel(user_id, job_id)
+            return job if job else (NOT_FOUND, 404)
+        if action != 'delete':
             return {'error': '不支持的任务操作。'}, 400
-        job = store.cancel(user_id, job_id)
-        return job if job else (NOT_FOUND, 404)
     status = store.delete(user_id, job_id)
     if status == 409:
         return {'error': '请先取消正在进行的任务后再删除。'}, 409

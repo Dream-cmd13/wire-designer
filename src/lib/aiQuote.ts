@@ -188,13 +188,13 @@ export async function submitAiQuoteJob(userId: string, form: FormData, signal?: 
 }
 
 export async function listAiQuoteJobs(userId: string, signal?: AbortSignal) {
-  const response = await requestQuote(userId, {}, { signal });
+  const response = await requestQuote(userId, { action: 'list' }, { method: 'POST', signal });
   const { jobs } = await readQuoteJson<{ jobs: AiQuoteJobSummary[] }>(response, 'jobs', Array.isArray);
   return jobs;
 }
 
 export async function getAiQuoteJob(userId: string, jobId: string, signal?: AbortSignal) {
-  const response = await requestQuote(userId, { jobId }, { signal });
+  const response = await requestQuote(userId, { action: 'get', jobId }, { method: 'POST', signal });
   return readQuoteJson<AiQuoteJobDetail>(response, 'id', isJobId);
 }
 
@@ -204,7 +204,7 @@ export async function cancelAiQuoteJob(userId: string, jobId: string, signal?: A
 }
 
 export async function deleteAiQuoteJob(userId: string, jobId: string, signal?: AbortSignal) {
-  const response = await requestQuote(userId, { jobId }, { method: 'DELETE', signal });
+  const response = await requestQuote(userId, { action: 'delete', jobId }, { method: 'POST', signal });
   await readQuoteJson<{ deleted: boolean }>(response, 'deleted', value => value === true);
 }
 
@@ -216,7 +216,7 @@ export async function reviseAiQuoteJob(userId: string, jobId: string, payload: A
 }
 
 export async function listExtendedLaborRates(userId: string, signal?: AbortSignal) {
-  const response = await requestQuote(userId, { resource: 'extended-rates' }, { signal });
+  const response = await requestQuote(userId, { action: 'list-extended-rates' }, { method: 'POST', signal });
   return readQuoteJson<ExtendedLaborRates>(response, 'rates', Array.isArray);
 }
 
@@ -233,7 +233,7 @@ export async function resetExtendedLaborRates(userId: string, signal?: AbortSign
 }
 
 export async function downloadAiQuoteWorkbook(userId: string, job: AiQuoteJobSummary, signal?: AbortSignal) {
-  const response = await requestQuote(userId, { jobId: job.id, download: 'workbook' }, { signal });
+  const response = await requestQuote(userId, { action: 'download', jobId: job.id }, { method: 'POST', signal });
   if (!response.headers.get('Content-Type')?.startsWith('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')) {
     throw new Error('工作簿下载失败，请稍后再试。');
   }

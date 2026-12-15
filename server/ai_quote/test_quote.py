@@ -755,3 +755,21 @@ class QuoteTest(TestCase):
         self.assertEqual(self.request(jobId='old-0').status_code, 404)
         self.assertFalse((self.store.workbooks / 'old-0.xlsx').exists())
         self.assertEqual(list(self.store.pending.iterdir()), [])
+
+    def test_post_action_endpoints_work_when_proxy_only_allows_post(self):
+        completed = self.complete().json
+        job_id = completed['id']
+        listed = self.request(method='POST', action='list', limit=10)
+        self.assertEqual(listed.status_code, 200)
+        self.assertEqual([item['id'] for item in listed.json['jobs']], [job_id])
+        detail = self.request(method='POST', action='get', jobId=job_id)
+        self.assertEqual(detail.status_code, 200)
+        self.assertEqual(detail.json['result']['title'], '试算')
+        rates = self.request(method='POST', action='list-extended-rates')
+        self.assertEqual(rates.status_code, 200)
+        self.assertEqual(rates.json['baselineCount'], len(BASELINE['extendedProcesses']))
+        workbook = self.request(method='POST', action='download', jobId=job_id)
+        self.assertEqual(workbook.status_code, 200)
+        self.assertTrue(workbook.mimetype.startswith('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'))
+        self.assertEqual(self.request(method='POST', action='delete', jobId=job_id).json, {'deleted': True})
+        self.assertEqual(self.request(method='POST', action='get', jobId=job_id).status_code, 404)
