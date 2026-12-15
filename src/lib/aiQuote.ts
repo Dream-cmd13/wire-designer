@@ -148,15 +148,14 @@ export interface AiQuoteResult {
   totals: { unitPrice: string; totalPrice: string } | null;
 }
 
-async function requestQuote(userId: string, query: Record<string, string>, options: RequestInit) {
+async function requestQuote(userId: string, options: RequestInit) {
   const session = await supabase?.auth.getSession();
   const userSession = session?.data.session;
   if (!userSession || session?.error || userSession.user.id !== userId) throw new Error('请重新登录后再拆图。');
   options.signal?.throwIfAborted();
-  const params = new URLSearchParams(query).toString();
   let response: Response;
   try {
-    response = await fetch(params ? `/api/ai-quote?${params}` : '/api/ai-quote', {
+    response = await fetch('/api/ai-quote', {
       ...options, cache: 'no-store', redirect: 'error',
       headers: {
         Authorization: `Bearer ${userSession.access_token}`,
@@ -174,6 +173,10 @@ async function requestQuote(userId: string, query: Record<string, string>, optio
   return response;
 }
 
+function postJsonAction(userId: string, payload: Record<string, unknown>, signal?: AbortSignal) {
+  return requestQuote(userId, { method: 'POST', body: JSON.stringify(payload), signal });
+}
+
 async function readQuoteJson<T>(response: Response, key: keyof T, isValid: (value: unknown) => boolean): Promise<T> {
   const body = await response.json().catch(() => null);
   if (!body || !isValid(body[key])) throw new Error('拆图服务响应无效，请稍后再试。');
@@ -183,57 +186,53 @@ async function readQuoteJson<T>(response: Response, key: keyof T, isValid: (valu
 const isJobId = (value: unknown) => typeof value === 'string' && value.length > 0;
 
 export async function submitAiQuoteJob(userId: string, form: FormData, signal?: AbortSignal) {
-  const response = await requestQuote(userId, {}, { method: 'POST', body: form, signal });
+  const response = await requestQuote(userId, { method: 'POST', body: form, signal });
   return readQuoteJson<AiQuoteJobDetail>(response, 'id', isJobId);
 }
 
 export async function listAiQuoteJobs(userId: string, signal?: AbortSignal) {
-  const response = await requestQuote(userId, { action: 'list' }, { method: 'POST', signal });
+  const response = await postJsonAction(userId, { action: 'list' }, signal);
   const { jobs } = await readQuoteJson<{ jobs: AiQuoteJobSummary[] }>(response, 'jobs', Array.isArray);
   return jobs;
 }
 
 export async function getAiQuoteJob(userId: string, jobId: string, signal?: AbortSignal) {
-  const response = await requestQuote(userId, { action: 'get', jobId }, { method: 'POST', signal });
+  const response = await postJsonAction(userId, { action: 'get', jobId }, signal);
   return readQuoteJson<AiQuoteJobDetail>(response, 'id', isJobId);
 }
 
 export async function cancelAiQuoteJob(userId: string, jobId: string, signal?: AbortSignal) {
-  const response = await requestQuote(userId, { jobId, action: 'cancel' }, { method: 'POST', signal });
+  const response = await postJsonAction(userId, { action: 'cancel', jobId }, signal);
   return readQuoteJson<AiQuoteJobDetail>(response, 'id', isJobId);
 }
 
 export async function deleteAiQuoteJob(userId: string, jobId: string, signal?: AbortSignal) {
-  const response = await requestQuote(userId, { action: 'delete', jobId }, { method: 'POST', signal });
+  const response = await postJsonAction(userId, { action: 'delete', jobId }, signal);
   await readQuoteJson<{ deleted: boolean }>(response, 'deleted', value => value === true);
 }
 
 export async function reviseAiQuoteJob(userId: string, jobId: string, payload: AiQuoteRevisionPayload, signal?: AbortSignal) {
-  const response = await requestQuote(userId, { jobId, action: 'revise' }, {
-    method: 'POST', body: JSON.stringify(payload), signal,
-  });
+  const response = await postJsonAction(userId, { action: 'revise', jobId, ...payload }, signal);
   return readQuoteJson<AiQuoteJobDetail>(response, 'id', isJobId);
 }
 
 export async function listExtendedLaborRates(userId: string, signal?: AbortSignal) {
-  const response = await requestQuote(userId, { action: 'list-extended-rates' }, { method: 'POST', signal });
+  const response = await postJsonAction(userId, { action: 'list-extended-rates' }, signal);
   return readQuoteJson<ExtendedLaborRates>(response, 'rates', Array.isArray);
 }
 
 export async function saveExtendedLaborRates(userId: string, rates: ExtendedLaborRateInput[], signal?: AbortSignal) {
-  const response = await requestQuote(userId, { action: 'save-extended-rates' }, {
-    method: 'POST', body: JSON.stringify({ rates }), signal,
-  });
+  const response = await postJsonAction(userId, { action: 'save-extended-rates', rates }, signal);
   return readQuoteJson<ExtendedLaborRates>(response, 'rates', Array.isArray);
 }
 
 export async function resetExtendedLaborRates(userId: string, signal?: AbortSignal) {
-  const response = await requestQuote(userId, { action: 'reset-extended-rates' }, { method: 'POST', signal });
+  const response = await postJsonAction(userId, { action: 'reset-extended-rates' }, signal);
   return readQuoteJson<ExtendedLaborRates>(response, 'rates', Array.isArray);
 }
 
 export async function downloadAiQuoteWorkbook(userId: string, job: AiQuoteJobSummary, signal?: AbortSignal) {
-  const response = await requestQuote(userId, { action: 'download', jobId: job.id }, { method: 'POST', signal });
+  const response = await postJsonAction(userId, { action: 'download', jobId: job.id }, signal);
   if (!response.headers.get('Content-Type')?.startsWith('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')) {
     throw new Error('工作簿下载失败，请稍后再试。');
   }

@@ -102,11 +102,20 @@ def too_large(_error):
 
 @app.route('/api/ai-quote', methods=['GET', 'POST', 'DELETE'])
 def quote():
+    payload = request.get_json(silent=True) if request.is_json else None
+    body = payload if isinstance(payload, dict) else {}
     job_id = request.args.get('jobId')
+    if job_id is None and isinstance(body.get('jobId'), str):
+        job_id = body['jobId']
     action = request.args.get('action')
+    if action is None and isinstance(body.get('action'), str):
+        action = body['action']
     resource = request.args.get('resource')
     download = request.args.get('download')
-    creating = request.method == 'POST' and not action and job_id is None and resource is None and download is None
+    creating = (
+        request.method == 'POST' and not request.is_json and not action
+        and job_id is None and resource is None and download is None
+    )
     try:
         user_id, settings, error = read_actor(request.headers.get('Authorization', ''), creating)
     except pipeline.QuoteError as error:
@@ -124,11 +133,15 @@ def quote():
     ):
         return extended_rate_response(list(store.extended_rates().values()))
     if request.method == 'POST' and job_id is None and action == 'list':
-        limit = max(1, min(50, request.args.get('limit', 20, type=int)))
+        raw_limit = request.args.get('limit', type=int)
+        if raw_limit is None and isinstance(body.get('limit'), int) and not isinstance(body.get('limit'), bool):
+            raw_limit = body['limit']
+        limit = max(1, min(50, raw_limit if raw_limit is not None else 20))
         return {'jobs': store.list(user_id, limit)}
     if request.method == 'POST' and job_id is None and action in ('save-extended-rates', 'reset-extended-rates'):
         try:
-            rates = (store.save_extended_rates(user_id, request.get_json(silent=True))
+            rate_payload = {'rates': body.get('rates')} if 'action' in body else payload
+            rates = (store.save_extended_rates(user_id, rate_payload)
                      if action == 'save-extended-rates' else store.reset_extended_rates(user_id))
             return extended_rate_response(rates)
         except pipeline.QuoteError as error:
@@ -163,7 +176,8 @@ def quote():
                              download_name=name, etag=False)
         if action == 'revise':
             try:
-                return store.revise(user_id, job_id, request.get_json(silent=True), fallback_settings)
+                revision_payload = {k: v for k, v in body.items() if k not in ('action', 'jobId')} if isinstance(payload, dict) else payload
+                return store.revise(user_id, job_id, revision_payload, fallback_settings)
             except pipeline.QuoteError as error:
                 return {'error': str(error)}, error.status
             except Exception as error:

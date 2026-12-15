@@ -38,10 +38,16 @@ function completed(overrides: Partial<AiQuoteJobDetail> = {}) {
 
 function mockApi(handler: (query: URLSearchParams, init: RequestInit) => Response | Promise<Response>) {
   const fetchMock = vi.fn(async (url: string, init: RequestInit) => {
-    expect(url.split('?')[0]).toBe('/api/ai-quote');
+    expect(url).toBe('/api/ai-quote');
     expect(init.method).toBe('POST');
     expect(init).toMatchObject({ cache: 'no-store', redirect: 'error', headers: { Authorization: 'Bearer example' } });
-    return handler(new URLSearchParams(url.split('?')[1]), init);
+    const params = new URLSearchParams();
+    if (typeof init.body === 'string') {
+      const parsed = JSON.parse(init.body) as Record<string, unknown>;
+      if (typeof parsed.action === 'string') params.set('action', parsed.action);
+      if (typeof parsed.jobId === 'string') params.set('jobId', parsed.jobId);
+    }
+    return handler(params, init);
   });
   vi.stubGlobal('fetch', fetchMock);
   return fetchMock;
@@ -240,12 +246,12 @@ it('only sends a cancellation when explicitly requested and leaves other jobs ac
   fireEvent.click(await detail().findByRole('button', { name: '停止等待并取消' }));
   expect(await detail().findByText(/任务已取消.*上游仍可能计费/)).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: /第二份图纸.*进行中/ }));
-  await waitFor(() => expect(fetchMock.mock.calls.some(([url]) => url.includes('jobId=job-2'))).toBe(true));
-  const secondQuery = fetchMock.mock.calls.find(([url]) => url.includes('jobId=job-2'));
+  await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => typeof init.body === 'string' && init.body.includes('"jobId":"job-2"'))).toBe(true));
+  const secondQuery = fetchMock.mock.calls.find(([, init]) => typeof init.body === 'string' && init.body.includes('"jobId":"job-2"'));
   mounted.unmount();
   expect(secondQuery?.[1].signal?.aborted).toBe(true);
   pending.resolve(Response.json(second));
-  expect(fetchMock.mock.calls.filter(([url]) => url.includes('action=cancel'))).toHaveLength(1);
+  expect(fetchMock.mock.calls.filter(([, init]) => typeof init.body === 'string' && init.body.includes('"action":"cancel"'))).toHaveLength(1);
 });
 
 it('rejects unsupported files and allows removing accepted files', async () => {
@@ -285,7 +291,7 @@ it.each([
   expect(form.quantity.value).toBe('350');
   expect(form.notes.value).toBe('按图纸长度裁线');
   expect(form.submit.disabled).toBe(false);
-  expect(fetchMock.mock.calls.filter(([url]) => !new URLSearchParams(url.split('?')[1]).get('action'))).toHaveLength(1);
+  expect(fetchMock.mock.calls.filter(([, init]) => init.body instanceof FormData)).toHaveLength(1);
 });
 
 it('rejects a mismatched authenticated session before sending any request', async () => {
