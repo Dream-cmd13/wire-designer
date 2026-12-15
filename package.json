@@ -13,7 +13,7 @@
     "build": "tsc -b && npm run build:frontend",
     "prebuild:frontend": "node scripts/prepare-dwg-viewer-assets.mjs && node scripts/prepare-model-viewer-assets.mjs",
     "build:frontend": "vite build",
-    "lint": "eslint . --max-warnings=0",
+    "lint": "eslint . --max-warnings=0 --cache --cache-location .tmp/eslintcache",
     "typecheck": "npm run typecheck:app && npm run typecheck:server && npm run typecheck:functions",
     "typecheck:app": "tsc -b",
     "typecheck:server": "tsc -p tsconfig.server.json",

@@ -35,13 +35,45 @@ function dropDuplicateLibredwgWasm(): Plugin {
   }
 }
 
+/**
+ * 本地开发镜像线上 Nginx 对 /api/ai-quote 的网关限制：
+ * 仅允许无查询参数的 POST 请求，提前在开发期拦截 GET/DELETE 或 ? 参数，避免上线返工。
+ */
+function guardAiQuoteDevProxy(): Plugin {
+  return {
+    name: 'guard-ai-quote-dev-proxy',
+    apply: 'serve',
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        const rawUrl = req.url ?? ''
+        const [pathname, query] = rawUrl.split('?', 2)
+        if (pathname !== '/api/ai-quote') {
+          next()
+          return
+        }
+        if (req.method !== 'POST') {
+          res.statusCode = 405
+          res.end('405 Not Allowed')
+          return
+        }
+        if (query !== undefined) {
+          res.statusCode = 400
+          res.end('400 Bad Request')
+          return
+        }
+        next()
+      })
+    },
+  }
+}
+
 // https://vite.dev/config/
 // Vitest 3 reads this file automatically for aliases and plugins.
 // Test-specific config (environment, globals) uses vitest defaults.
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, __dirname, ['VITE_SUPABASE_URL', 'QUOTE_REQUEST_FORWARD_SECRET']);
   const proxy: Record<string, string | ProxyOptions> = { '/api/dwg/edit': 'http://127.0.0.1:5198' };
-  proxy['^/api/ai-quote(\\?.*)?$'] = 'http://127.0.0.1:5199';
+  proxy['^/api/ai-quote$'] = 'http://127.0.0.1:5199';
   if (env.VITE_SUPABASE_URL && env.QUOTE_REQUEST_FORWARD_SECRET) {
     proxy['^/api/quote-request/(prepare|upload|finalize)$'] = {
       target: env.VITE_SUPABASE_URL,
@@ -53,7 +85,7 @@ export default defineConfig(({ mode }) => {
   return {
     server: { proxy },
     worker: { format: 'es' },
-    plugins: [react(), dropDuplicateLibredwgWasm()],
+    plugins: [react(), guardAiQuoteDevProxy(), dropDuplicateLibredwgWasm()],
     // PGlite 隔离数据库用例在并行负载下可能超过 5s 默认超时；统一提高超时而不跳过断言。
     test: {
       testTimeout: 30000,
