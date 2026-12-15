@@ -3,7 +3,7 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { afterEach, beforeEach, expect, test } from 'vitest'
-import { readRelease, verifyPushedRelease, writeRelease } from './deploy.mjs'
+import { publishRelease, readRelease, testWorkerEnv, verifyPushedRelease, writeRelease } from './deploy.mjs'
 
 const id = '20261119030818008'
 const source = { branch: 'dev', commit: 'a'.repeat(40) }
@@ -47,4 +47,18 @@ test('accepts only the commit at the tip of the pushed branch', () => {
   const commit = git('rev-parse', 'HEAD')
   expect(() => verifyPushedRelease(directory, { branch: 'dev', commit })).not.toThrow()
   expect(() => verifyPushedRelease(directory, source)).toThrow('分支尖端')
+})
+
+test('blocks legacy remote publish while preserving --verify-only local check', () => {
+  writeRelease(directory, { id, source, environment: 'b'.repeat(64) })
+  expect(() => publishRelease(id, false, directory)).toThrow('已停用')
+  expect(publishRelease(id, true, directory)).toMatchObject({ id, source })
+})
+
+test('bounds default Vitest worker counts for deploy:check and honors overrides', () => {
+  expect(testWorkerEnv({})).toEqual({ VITEST_MAX_FORKS: '4', VITEST_MAX_THREADS: '4' })
+  expect(testWorkerEnv({ VITEST_MAX_FORKS: '2', VITEST_MAX_THREADS: '3' })).toEqual({
+    VITEST_MAX_FORKS: '2',
+    VITEST_MAX_THREADS: '3',
+  })
 })

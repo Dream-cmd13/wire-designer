@@ -28,6 +28,8 @@ location ^~ /model-engine/ {
 
 ## 日常使用
 
+> **2026-12-15 迁站更新**：`https://designer.wltlink.com` 已正式迁移至新服务器并启用受限 SSH 自动化发布流程。仓库内的 [`scripts/deploy.mjs`](../scripts/deploy.mjs) 现仅用于**本地全量门禁打包**（`npm run deploy:check`，默认限制 Vitest 并发数为 4 防止 Windows 并行超时）和**发布包本地校验**（`--verify-only`）；旧服务器远端上传路径（`npm run deploy` 及不带 `--verify-only` 的 `deploy:publish`）已硬拦截禁用，避免误推旧机。
+
 在 Windows PowerShell 中进入项目目录：
 
 ```powershell
@@ -36,8 +38,7 @@ cd D:\wire-harness-designer
 npm run deploy:check
 $releaseId = Read-Host '输入上一步输出的发布 ID'
 npm run deploy:publish -- $releaseId --verify-only
-# 确认提交已推送到对应 origin 分支，并完成本次需要的 SQL 和云函数步骤后发布
-npm run deploy:publish -- $releaseId
+# 确认提交已推送到对应 origin 分支，并完成本次需要的 SQL 和云函数步骤后，使用本机受限发布工具推送至新服务器
 ```
 
 `deploy:check` 和 `--verify-only` 均在本地运行。存在未提交的受跟踪改动、未跟踪的构建输入或额外的忽略版 `public` 文件时，`deploy:check` 产出的包仅供本地验证。未跟踪的 `docs/` Markdown 文件可保留。`deploy:publish` 要求发布包中的提交与 `origin` 对应分支的最新提交一致。已推送且尚未打包时，可用 `npm run deploy` 连续完成准备与发布。

@@ -1,20 +1,15 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { loadEnv } from 'vite'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const identity = process.env.DEPLOY_SSH_KEY || join(homedir(), '.ssh', 'designer_deploy')
-const host = 'root@8.135.107.54'
-const base = '/www/wwwroot/designer.wltlink.com'
-const sshOptions = ['-i', identity, '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes',
-  '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=15']
 const sha256 = (contents) => createHash('sha256').update(contents).digest('hex')
 const isSha256 = (value) => typeof value === 'string' && value.length === 64 && /^[0-9a-f]+$/.test(value)
+const LEGACY_PUBLISH_BLOCKED = '旧服务器远端发布入口已停用；请先完成 deploy:check 与 --verify-only 本地校验，再使用新服务器受限发布流程上线'
 
 function git(directory, ...args) {
   return execFileSync('git', args, { cwd: directory, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
@@ -81,15 +76,28 @@ export function verifyPushedRelease(directory, { branch, commit }) {
   if (remoteRef !== `${commit}\t${ref}`) throw new Error(`发布包提交与 origin/${branch} 分支尖端不一致`)
 }
 
-function run(command, commandArgs, input) {
-  const result = spawnSync(command, commandArgs, { cwd: root, stdio: input ? ['pipe', 'inherit', 'inherit'] : 'inherit', input })
+function run(command, commandArgs, options = {}) {
+  const { input, env } = options
+  const result = spawnSync(command, commandArgs, {
+    cwd: root,
+    stdio: input ? ['pipe', 'inherit', 'inherit'] : 'inherit',
+    input,
+    env: env ? { ...process.env, ...env } : process.env,
+  })
   if (result.error) throw result.error
   if (result.status !== 0) throw new Error(`${command} 执行失败（${result.status}），已停止部署`)
 }
 
-function npm(...commandArgs) {
-  if (!process.env.npm_execpath) throw new Error('请使用 npm run deploy 启动')
-  run(process.execPath, [process.env.npm_execpath, ...commandArgs])
+function npm(commandArgs, env) {
+  if (!process.env.npm_execpath) throw new Error('请使用 npm run deploy:check 启动')
+  run(process.execPath, [process.env.npm_execpath, ...commandArgs], { env })
+}
+
+export function testWorkerEnv(currentEnv = process.env) {
+  return {
+    VITEST_MAX_FORKS: currentEnv.VITEST_MAX_FORKS || '4',
+    VITEST_MAX_THREADS: currentEnv.VITEST_MAX_THREADS || '4',
+  }
 }
 
 function timed(label, task) {
@@ -102,14 +110,14 @@ function timed(label, task) {
 }
 
 function prepareRelease(dryRun) {
-  console.log(dryRun ? '本地验证模式，服务器发布由独立命令触发' : `部署目标：${host}:${base}/dist`)
+  if (!dryRun) throw new Error(LEGACY_PUBLISH_BLOCKED)
+  console.log('本地验证模式，服务器发布由独立命令触发')
   const source = releaseSource()
-  if (!dryRun && !source) throw new Error('请从干净的 Git 分支构建发布包')
   const environment = buildEnvironment()
-  timed('ESLint', () => npm('run', 'lint'))
-  timed('Vitest', () => npm('test'))
-  timed('类型检查', () => npm('run', 'typecheck'))
-  timed('前端构建', () => npm('run', 'build:frontend'))
+  timed('ESLint', () => npm(['run', 'lint']))
+  timed('Vitest', () => npm(['test'], testWorkerEnv()))
+  timed('类型检查', () => npm(['run', 'typecheck']))
+  timed('前端构建', () => npm(['run', 'build:frontend']))
   if (!existsSync(join(root, 'dist/index.html'))) throw new Error('构建产物缺少 index.html')
   return timed('打包和校验', () => {
     const id = new Date().toISOString().replace(/[-:.TZ]/g, '')
@@ -128,21 +136,12 @@ function prepareRelease(dryRun) {
   })
 }
 
-function publishRelease(id, verifyOnly) {
+export function publishRelease(id, verifyOnly, directory = join(root, '.tmp', 'deploy', id)) {
   validateId(id)
-  const release = timed('产物校验', () => readRelease(join(root, '.tmp', 'deploy', id), id))
-  if (verifyOnly) {
-    console.log(`本地发布包校验通过：${release.id} (${release.source.branch}@${release.source.commit})`)
-    return
-  }
-  timed('Git 远端校验', () => verifyPushedRelease(root, release.source))
-  if (!existsSync(identity)) throw new Error(`找不到部署密钥：${identity}`)
-  const remoteArchive = `${base}/.deploy-${id}.tar.gz`
-  timed('SSH 预检', () => run('ssh', [...sshOptions, '-p', '22', host, `test -d ${base}/dist && test -f ${base}/dist/index.html && command -v flock && command -v sha256sum`]))
-  timed('上传', () => run('scp', [...sshOptions, '-P', '22', release.archive, `${host}:${remoteArchive}`]))
-  timed('切换与健康检查', () => run('ssh', [...sshOptions, '-p', '22', host, `bash -s -- ${base} ${id} ${release.sha256}`],
-    readFileSync(join(root, 'scripts/deploy-remote.sh'), 'utf8').replace(/\r\n/g, '\n')))
-  console.log(`部署完成：${id}`)
+  if (!verifyOnly) throw new Error(LEGACY_PUBLISH_BLOCKED)
+  const release = timed('产物校验', () => readRelease(directory, id))
+  console.log(`本地发布包校验通过：${release.id} (${release.source.branch}@${release.source.commit})`)
+  return release
 }
 
 function main() {
@@ -151,13 +150,12 @@ function main() {
   } })
   const dryRun = values['dry-run'] || process.env.npm_config_dry_run === 'true'
   if (values.publish) {
-    if (positionals.length !== 1) throw new Error('用法：npm run deploy:publish -- <发布ID> [--verify-only]')
+    if (positionals.length !== 1) throw new Error('用法：npm run deploy:publish -- <发布ID> --verify-only')
     publishRelease(positionals[0], Boolean(dryRun || values['verify-only']))
     return
   }
-  if (positionals.length || values['verify-only']) throw new Error('用法：npm run deploy 或 npm run deploy:check')
-  const id = prepareRelease(dryRun)
-  if (!dryRun) publishRelease(id, false)
+  if (positionals.length || values['verify-only']) throw new Error('用法：npm run deploy:check')
+  prepareRelease(dryRun)
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
