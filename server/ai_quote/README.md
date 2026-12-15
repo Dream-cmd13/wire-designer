@@ -2,7 +2,11 @@
 
 该服务为 `/ai-quote` 管理员和工程师提供异步图纸分析。每个任务处理一个产品，接受 PDF / JPG / PNG（最多 5 份，合计最多 20 MiB、6 页），可附加不超过 2000 字的文字说明。PDF 在服务器按最高 180 DPI、长边最多 3200 像素渲染，经配置的中转站交给本次选定的模型分析。输入同时包含补充说明、数量和工程审核规则。
 
-服务通过 Supabase 登录令牌确认用户 ID 和角色，仅提交时读取 `pricing_settings`。AI 材料估价均标 C 级类比估价，供内部参考。疑点、缺价、超 5 米或未知长度会拦截售价与订单总价。提交必须包含原始图纸。用户仅能查看、下载、取消或删除本人的任务。任务信息、补充说明及结构化结果保存在本地 SQLite，Excel 保存在本地且包含原图，渲染后的临时图页在任务收尾时清理。每位用户保留最近 50 条已结束记录，删除或清理历史时一并删除对应工作簿。请只上传获准外发的资料。
+服务通过 Supabase 登录令牌确认用户 ID 和角色。提交时读取系统报价参数及当前用户有权访问的物料采购价。精确型号唯一命中标 A，名称或强规格唯一命中标 B，缺价、歧义或查库失败时按所选模式回退为 C 级 AI 类比估价或待采购询价。米与件类采购单位分别匹配，克和毫升项目走回退流程。BOM 模式也带出已匹配的采购价。疑点和缺价会锁定售价与订单总价。
+
+用户可查看、下载、取消、修订及删除本人的任务。完成后可在页面修订数量、成品长度、材料、工序和工程疑点。服务保留报价参数快照，使用当前扩展工价并重新生成含公式和原图的 Excel，保存修订次数。补齐缺价并确认全部疑点后，可计算售价与订单总价。旧任务缺少参数快照时使用当前系统报价参数，缺少持久化图页时生成其余工作表。
+
+任务信息、结构化结果及非标扩展工价保存在本地 SQLite。扩展工价由管理员或工程师在页面维护，首次启动载入 20 项默认值，保存空表后重启仍保留空配置。保存后对新任务与在线修订生效。每位用户保留最近 50 条已结束任务，删除或清理历史时一并删除工作簿和对应图页。请只上传获准外发的资料。
 
 ## 渠道和请求约定
 
@@ -19,6 +23,10 @@
 | `GET /api/ai-quote?jobId=...` | 返回任务详情，含 `notes`、`error` 和 `result`。完成后提供结构化 `result`。 |
 | `GET /api/ai-quote?jobId=...&download=workbook` | 下载已完成任务的二进制 XLSX 附件。 |
 | `POST /api/ai-quote?jobId=...&action=cancel` | 返回更新后的任务详情。 |
+| `POST /api/ai-quote?jobId=...&action=revise` | 提交产品名称、数量、长度、物料、工序和待确认疑点，返回更新后的任务详情。仅已完成任务可修订。 |
+| `GET /api/ai-quote?resource=extended-rates` | 返回当前工序、标准及后段工序名、默认基线数量。 |
+| `POST /api/ai-quote?action=save-extended-rates` | 以 JSON `{ "rates": [...] }` 保存整张扩展工价表。每行包含 `name`、`unit`、`rate`、`note`。重名、与系统工序同名或非法单价返回 `400`。 |
+| `POST /api/ai-quote?action=reset-extended-rates` | 恢复默认扩展工价并返回保存后的工序。 |
 | `DELETE /api/ai-quote?jobId=...` | 删除已结束任务，返回 `{ "deleted": true }`。进行中返回 `409`。 |
 
 找不到任务或工作簿时返回 `404`。任务状态为 `queued`、`running`、`completed`、`failed`、`cancelled`。阶段为 `queued`、`analyzing`、`building`、`completed`、`failed`、`cancelled`。时间字段为 UTC ISO 8601。创建时同步校验并渲染图纸，只有 PyMuPDF 渲染经过进程锁。线程池并发执行模型识别与工作簿生成。历史记录支持刷新页面后继续查询。取消会结束本地任务和结果接收，已经送达中转站的请求仍可能计费。服务按所选渠道请求一次。手动重提前应核对用量记录，业务结果须由工程师复核。
@@ -58,7 +66,7 @@
 
    示例地址不可用，请替换为已确认的服务地址。旧版 `OPENAI_API_KEY` 和 `AI_QUOTE_MODEL` 不再用于报价。严禁将凭据写入仓库、Vite 环境变量、systemd unit 文本、客户端代码或日志。运行身份**不能**读取 Supabase `service_role` / secret key，也不能更改 RLS。
 
-   状态目录依次使用 `AI_QUOTE_DATA_DIR`、systemd 提供的 `STATE_DIRECTORY`、本地 `server/ai_quote/.data`。目录不可写时记录告警，降级至系统临时目录下的 `wire-harness-ai-quote`，其历史受临时目录清理策略影响。状态目录包含 `jobs.db`（WAL）、`workbooks/` 及渲染期间的 `pending/`。并发线程数由 `AI_QUOTE_MAX_CONCURRENT_JOBS` 控制，默认 4，范围 1 至 8。活动任务配额包括正在接收并渲染、排队和运行的任务，`AI_QUOTE_MAX_USER_ACTIVE_JOBS` 和 `AI_QUOTE_MAX_ACTIVE_JOBS` 分别默认 2 和 8。
+   状态目录依次使用 `AI_QUOTE_DATA_DIR`、systemd 提供的 `STATE_DIRECTORY`、本地 `server/ai_quote/.data`。目录不可写时记录告警，降级至系统临时目录下的 `wire-harness-ai-quote`，其历史受临时目录清理策略影响。状态目录包含 `jobs.db`（WAL）、`workbooks/`、已完成任务的 `pages/` 及渲染期间的 `pending/`。旧版 SQLite 启动时补齐修订字段并保留原记录。并发线程数由 `AI_QUOTE_MAX_CONCURRENT_JOBS` 控制，默认 4，范围 1 至 8。活动任务配额包括正在接收并渲染、排队和运行的任务，`AI_QUOTE_MAX_USER_ACTIVE_JOBS` 和 `AI_QUOTE_MAX_ACTIVE_JOBS` 分别默认 2 和 8。
 
 5. Nginx 代理示例（位于现有 HTTPS `server` 中）：
 

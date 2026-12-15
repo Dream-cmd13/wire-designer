@@ -14,6 +14,7 @@ import httpx
 import openpyxl
 from PIL import Image
 
+from server.ai_quote import catalog_match
 from server.ai_quote.app import app, reset_store
 from server.ai_quote.jobs import JobStore, RESTART_ERROR
 from server.ai_quote.pipeline import BASELINE
@@ -61,6 +62,10 @@ class QuoteTest(TestCase):
         reset_store(self.store)
         self.addCleanup(reset_store)
         self.settings_reads = 0
+        self.catalog_rows = []
+        self.price_rows = []
+        self.catalog_ranges = []
+        self.catalog_unavailable = False
 
     def database(self, request):
         if request.url.path == '/auth/v1/user':
@@ -70,6 +75,14 @@ class QuoteTest(TestCase):
             return httpx.Response(200, json={'id': token})
         if request.url.path == '/rest/v1/rpc/current_app_role':
             return httpx.Response(200, json=self.role)
+        if request.url.path in ('/rest/v1/catalog_items', '/rest/v1/material_prices'):
+            range_header = request.headers['range']
+            self.catalog_ranges.append((request.url.path, range_header))
+            if self.catalog_unavailable:
+                return httpx.Response(503)
+            start, end = map(int, range_header.split('-'))
+            rows = self.catalog_rows if request.url.path.endswith('catalog_items') else self.price_rows
+            return httpx.Response(200, json=rows[start:end + 1])
         self.assertEqual(request.url.path, '/rest/v1/pricing_settings')
         self.settings_reads += 1
         settings = {**BASELINE['formulaDefaults'], 'laborRates': {'裁线': '0.12'},
@@ -104,6 +117,214 @@ class QuoteTest(TestCase):
 
     def download(self, job_id, token='test'):
         return self.request(jobId=job_id, download='workbook', token=token)
+
+    def post_json(self, payload=None, token='test', **query):
+        return self.client.post('/api/ai-quote', query_string=query, json=payload,
+                                headers={'Authorization': f'Bearer {token}'})
+
+    def add_price(self, resource, model, name, kind='wire', price=2.457, spec=None, specification=None):
+        catalog_kind = 'overmold' if kind in ('inner-mold', 'outer-mold') else kind
+        if not any(row['id'] == resource for row in self.catalog_rows):
+            self.catalog_rows.append({'id': resource, 'kind': catalog_kind, 'code': model, 'model': model,
+                                      'name': name, 'spec': spec or {}})
+        self.price_rows.append({'resource_id': resource, 'kind': kind, 'name': name,
+                                'specification': json.dumps(specification or []),
+                                'unit': '元/米' if kind == 'wire' else '元/个',
+                                'tax_included_price': price, 'source_name': '采购底表'})
+
+    def draft(self, job, **changes):
+        result = job['result']
+        material_fields = ('category', 'spec', 'brand', 'colorOrCode', 'unit', 'netQty', 'cutQty',
+                           'unitPrice', 'customerSupplied', 'note')
+        labor_fields = ('name', 'points', 'unit', 'rate', 'desc')
+        return {'title': job['title'], 'quantity': job['quantity'], 'lengthMm': result.get('lengthMm'),
+                'expectedRevision': job['revisionCount'],
+                'materials': [{'originalIndex': index, **{key: row[key] for key in material_fields}}
+                              for index, row in enumerate(result['materials'])],
+                'labor': [{'originalIndex': index, **{key: row[key] for key in labor_fields}}
+                          for index, row in enumerate(result['labor'])],
+                'questions': result['questions'], **changes}
+
+    def test_catalog_model_pagination_and_bom_workbook(self):
+        self.add_price('a', 'WL-REF-01', '库存线1')
+        self.add_price('b', 'WL-REF-02', '库存线2', price=0)
+        self.add_price('c', 'WL-REF-03', '库存线3', price=4.125)
+        self.result['bomItems'][0]['spec'] = '采购料号 WL-REF-03 黑色'
+        self.result['bomItems'].append({**self.result['bomItems'][0], 'spec': 'WLREF02'})
+        self.result['bomItems'].append({**self.result['bomItems'][0], 'spec': 'WL-REF-030'})
+        with patch.object(catalog_match, 'PAGE_SIZE', 2):
+            job = self.complete(mode='bom').json
+        self.assertEqual({(path, bounds) for path, bounds in self.catalog_ranges},
+                         {(f'/rest/v1/{table}', bounds) for table in ('catalog_items', 'material_prices')
+                          for bounds in ('0-1', '2-3')})
+        result = job['result']
+        self.assertEqual([item['unitPrice'] for item in result['materials']], [4.125, 0, None])
+        self.assertEqual(result['materials'][0]['confidence'], 'A')
+        self.assertEqual(result['materials'][0]['matchedModel'], 'WL-REF-03')
+        self.assertIsNone(result['totals'])
+        book = openpyxl.load_workbook(io.BytesIO(self.download(job['id']).data))
+        sheet = book['成本分析与报价']
+        self.assertEqual([sheet[f'G{row}'].value for row in (7, 8, 9)], [4.125, 0, None])
+        self.assertEqual(sheet['H7'].data_type, 'f')
+
+    def test_catalog_features_generic_words_and_exact_collision(self):
+        self.add_price('wire-a', 'WL-SPEC-01', '四芯非屏蔽线',
+                       specification=['jacketed', 22, 4, False, 'PVC', 'black', 5, 'UL2464', [], 0.3])
+        self.add_price('wire-b', 'WL-SPEC-01', '四芯屏蔽线',
+                       specification=['jacketed', 22, 4, True, 'PVC', 'black', 5, 'UL2464', [], 0.3])
+        self.add_price('mold-a', '', '甲厂家弯模', kind='outer-mold', spec={'outerForm': 'bent'})
+        self.add_price('mold-b', '', '乙厂家直头模', kind='outer-mold', spec={'outerForm': 'straight'})
+        self.add_price('connector', 'ABC-456', '唯一接头', kind='connector')
+        source = self.result['bomItems'][0]
+        self.result['bomItems'] = [{**source, 'spec': spec, 'unit': unit, 'unitPrice': None}
+                                  for spec, unit in (
+                                      ('4C UL2464 非屏蔽 PVC 22AWG 0.3mm2', 'M'),
+                                      ('4 芯 UL2464 非屏蔽 WL-SPEC-01', 'M'),
+                                      ('线材 PVC UL2464', 'M'), ('ABC-456', 'M'),
+                                      ('外模直头', 'PCS'), ('唯 一接头', 'SET'),
+                                      ('ABC-456', 'G'),
+                                  )]
+        rows = self.complete().json['result']['materials']
+        self.assertEqual([row['confidence'] for row in rows], ['B', 'C', 'C', 'C', 'B', 'B', 'C'])
+        self.assertEqual(rows[0]['matchedName'], '四芯非屏蔽线')
+        self.assertEqual(rows[4]['matchedName'], '乙厂家直头模')
+        self.assertEqual(rows[5]['matchedName'], '唯一接头')
+        self.add_price('connector', 'ABC-456', '唯一接头另一规格', kind='connector', specification=['right'])
+        self.result['bomItems'] = [{**source, 'spec': '唯一接头 ABC-456', 'unit': 'PCS', 'unitPrice': None}]
+        self.assertIsNone(self.complete().json['result']['materials'][0]['unitPrice'])
+
+    def test_catalog_failure_falls_back_to_model_or_procurement(self):
+        self.catalog_unavailable = True
+        with self.assertLogs(catalog_match.logger, 'WARNING') as log:
+            estimated = self.complete().json['result']['materials'][0]
+            unpriced = self.complete(mode='bom').json['result']['materials'][0]
+        self.assertEqual(estimated['sourceType'], 'AI 类比估价，未联网')
+        self.assertEqual(estimated['unitPrice'], 2)
+        self.assertEqual((unpriced['sourceType'], unpriced['unitPrice']), ('待采购询价', None))
+        self.assertTrue(all('HTTPStatusError' in entry for entry in log.output))
+
+    def test_revision_unlocks_bom_after_prices_and_questions_and_keeps_original_drawing(self):
+        self.result['lengthMm'] = 5100
+        self.result['laborItems'] = self.result['laborItems'][:1]
+        job = self.complete(mode='bom').json
+        job_id = job['id']
+        pages = self.store.pages / job_id
+        self.assertTrue((pages / 'page-0.png').is_file())
+        payload = self.draft(job, quantity=25)
+        self.assertEqual(self.post_json(payload, token='other', jobId=job_id, action='revise').status_code, 404)
+        self.assertEqual(self.post_json({**payload, 'quantity': '25'}, jobId=job_id, action='revise').status_code, 400)
+        payload['materials'][0]['unitPrice'] = 1.35
+        first = self.post_json(payload, jobId=job_id, action='revise').json
+        self.assertEqual(first['result']['materials'][0]['sourceType'], '人工修订')
+        self.assertIsNone(first['result']['totals'])
+        self.assertEqual(self.post_json(payload, jobId=job_id, action='revise').status_code, 409)
+        second_draft = self.draft(first, questions=[], title='修订版')
+        second_draft['materials'].append({**second_draft['materials'][0], 'spec': '新物料', 'unitPrice': 0.55})
+        del second_draft['materials'][-1]['originalIndex']
+        second_draft['materials'].pop(0)
+        second_draft['labor'] = [{'name': '现场复核', 'points': 3, 'rate': 0.42, 'unit': '组', 'desc': '=1+1'}]
+        second = self.post_json(second_draft, jobId=job_id, action='revise').json
+        self.assertEqual(second['revisionCount'], 2)
+        self.assertEqual(second['mode'], 'bom')
+        self.assertEqual(second['title'], '修订版')
+        self.assertEqual(second['quantity'], 25)
+        self.assertIsNotNone(second['result']['totals'])
+        self.assertEqual(second['result']['labor'][0]['source'], '人工修订')
+        self.assertEqual(self.settings_reads, 1)
+        workbook = self.download(job_id)
+        self.assertIn('-25', workbook.headers['Content-Disposition'])
+        book = openpyxl.load_workbook(io.BytesIO(workbook.data))
+        self.assertEqual(len(book['原始图纸']._images), 1)
+        self.assertEqual(book['成本分析与报价']['G7'].value, 0.55)
+        self.assertEqual(book['成本分析与报价']['H7'].data_type, 'f')
+        self.assertEqual(self.request(method='DELETE', jobId=job_id).status_code, 200)
+        self.assertFalse(pages.exists())
+
+    def test_revision_uses_current_rate_on_rename_and_keeps_explicit_units(self):
+        job = self.complete().json
+        request = self.draft(job)
+        row = request['labor'][0]
+        row['unit'] = '组'
+        first = self.post_json(request, jobId=job['id'], action='revise').json
+        second = self.post_json(self.draft(first), jobId=job['id'], action='revise').json
+        self.assertEqual(second['result']['labor'][0]['unit'], '组')
+        renamed = self.draft(second)
+        renamed['labor'][0]['name'] = '裁线特殊'
+        third = self.post_json(renamed, jobId=job['id'], action='revise').json
+        self.assertEqual(third['result']['labor'][0]['source'], '待人工核价')
+        self.assertIsNone(third['result']['totals'])
+        known = self.draft(third)
+        known['labor'][0]['name'] = '电测'
+        fourth = self.post_json(known, jobId=job['id'], action='revise').json
+        self.assertEqual(fourth['result']['labor'][0]['rate'], 0.10)
+        self.assertEqual(fourth['result']['labor'][0]['unit'], '条')
+        self.assertIsNotNone(fourth['result']['totals'])
+
+    def test_failed_transition_after_moving_pages_cleans_originals(self):
+        transition = self.store.transition
+
+        def intercept(row, current, assignments, values=()):
+            if "status = 'completed'" in assignments:
+                self.assertTrue((self.store.pages / row['id'] / 'page-0.png').exists())
+                raise OSError('test failure')
+            return transition(row, current, assignments, values)
+
+        with patch.object(self.store, 'transition', side_effect=intercept):
+            with self.assertLogs('server.ai_quote.jobs', 'ERROR'):
+                job = self.complete().json
+        self.assertEqual(job['status'], 'failed')
+        self.assertEqual(self.post_json({}, jobId=job['id'], action='revise').status_code, 409)
+        self.assertEqual(list(self.store.pages.iterdir()), [])
+        self.assertEqual(list(self.store.workbooks.iterdir()), [])
+
+    def test_extended_rates_write_affects_task_and_reset_restores_baseline(self):
+        response = self.request(resource='extended-rates')
+        self.assertEqual(response.json['baselineCount'], 20)
+        self.assertEqual(len(response.json['rates']), 20)
+        self.assertEqual(len(response.json['standardProcessNames']), 11)
+        entry = {'name': '压接端子', 'unit': '组', 'rate': 0.125001, 'note': '现场'}
+        added = {**entry, 'name': '手工定位', 'rate': 0}
+        for invalid in ([entry, entry], [{**entry, 'name': ' 电测 '}], [{**entry, 'rate': 0.0000003}],
+                        [{**entry, 'rate': True}], [{**entry, 'rate': -1}]):
+            self.assertEqual(self.post_json({'rates': invalid}, action='save-extended-rates').status_code, 400)
+        saved = self.post_json({'rates': [entry, added]}, action='save-extended-rates')
+        self.assertEqual(len(saved.json['rates']), 2)
+        self.assertTrue(all(row['isCustom'] for row in saved.json['rates']))
+        self.result['laborItems'] = [{'name': '压接端子', 'points': 2, 'desc': '压接'}]
+        job = self.complete().json
+        labor = job['result']['labor'][0]
+        self.assertEqual((labor['rate'], labor['unit'], labor['source'], labor['confidence']),
+                         (0.125001, '组', '扩展工价库', 'B'))
+        prompt = self.model.call_args.kwargs['json']['instructions']
+        self.assertIn('手工定位', prompt)
+        self.assertNotIn('压管型端子', prompt)
+        self.assertEqual(self.post_json({'rates': []}, action='save-extended-rates').json['rates'], [])
+        with TemporaryDirectory() as folder:
+            empty_store = JobStore(folder)
+            empty_store.save_extended_rates('test', {'rates': []})
+            empty_store.close()
+            reopened = JobStore(folder)
+            self.addCleanup(reopened.close)
+            self.assertEqual(reopened.extended_rates(), {})
+            reopened.close()
+        restored = self.post_json(action='reset-extended-rates').json['rates']
+        self.assertEqual(len(restored), 20)
+        self.assertFalse(any(row['isCustom'] for row in restored))
+
+    def test_legacy_job_can_revise_using_current_settings_and_no_retained_pages(self):
+        job = self.complete().json
+        pages = self.store.pages / job['id']
+        for page in pages.iterdir():
+            page.unlink()
+        pages.rmdir()
+        with self.store.connection() as connection:
+            connection.execute('UPDATE ai_quote_jobs SET settings_json = NULL, meta_json = NULL WHERE id = ?', (job['id'],))
+        payload = self.draft(job)
+        revised = self.post_json(payload, jobId=job['id'], action='revise')
+        self.assertEqual(revised.status_code, 200)
+        self.assertEqual(self.settings_reads, 2)
+        book = openpyxl.load_workbook(io.BytesIO(self.download(job['id']).data))
+        self.assertNotIn('原始图纸', book.sheetnames)
 
     def test_image_only_uses_system_rates_and_rounds_unit_first(self):
         result = self.complete()

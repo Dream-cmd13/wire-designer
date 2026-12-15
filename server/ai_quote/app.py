@@ -6,8 +6,8 @@ import httpx
 from flask import Flask, request, send_file
 from werkzeug.exceptions import RequestEntityTooLarge
 
-from . import pipeline
-from .jobs import FAILURE_ERROR, JobStore
+from . import catalog_match, pipeline
+from .jobs import FAILURE_ERROR, STANDARD_NAMES, JobStore
 
 app = Flask(__name__)
 app.config.update(MAX_CONTENT_LENGTH=21 * 1024 * 1024, MAX_FORM_PARTS=12)
@@ -58,12 +58,35 @@ def read_actor(authorization, include_settings=False):
             return None, None, ({'error': '仅管理员和工程师可以拆图报价。'}, 403)
         if not include_settings:
             return user_id, None, None
-        response = client.get('/rest/v1/pricing_settings', params={'id': 'eq.1', 'select': 'settings'})
-        response.raise_for_status()
-        rows = response.json()
-        if len(rows) != 1:
-            return None, None, ({'error': '当前无法读取系统报价参数。'}, 503)
-        return user_id, rows[0]['settings'], None
+        return user_id, read_settings(client), None
+
+
+def read_settings(client):
+    response = client.get('/rest/v1/pricing_settings', params={'id': 'eq.1', 'select': 'settings'})
+    response.raise_for_status()
+    rows = response.json()
+    if len(rows) != 1:
+        raise pipeline.QuoteError('当前无法读取系统报价参数。', 503)
+    return rows[0]['settings']
+
+
+def authenticated_client():
+    headers = {'apikey': os.environ['SUPABASE_PUBLISHABLE_KEY'],
+               'Authorization': request.headers.get('Authorization', '')}
+    return httpx.Client(base_url=os.environ['SUPABASE_URL'].rstrip('/'), headers=headers, timeout=10)
+
+
+def fallback_settings():
+    try:
+        with authenticated_client() as client:
+            return read_settings(client)
+    except (httpx.HTTPError, ValueError, TypeError, KeyError):
+        raise pipeline.QuoteError('当前无法读取系统报价参数。', 503) from None
+
+
+def extended_rate_response(rates):
+    return {'rates': rates, 'standardProcessNames': list(STANDARD_NAMES),
+            'baselineCount': len(pipeline.BASELINE['extendedProcesses'])}
 
 
 @app.after_request
@@ -84,6 +107,8 @@ def quote():
     creating = request.method == 'POST' and not action and job_id is None
     try:
         user_id, settings, error = read_actor(request.headers.get('Authorization', ''), creating)
+    except pipeline.QuoteError as error:
+        return {'error': str(error)}, error.status
     except (httpx.HTTPError, ValueError, TypeError, KeyError):
         return {'error': '暂时无法验证报价权限或读取系统工价。'}, 503
     if error:
@@ -91,9 +116,18 @@ def quote():
 
     if creating:
         return submit_job(user_id, settings)
+    store = get_store()
+    if request.method in ('GET', 'HEAD') and job_id is None and request.args.get('resource') == 'extended-rates':
+        return extended_rate_response(list(store.extended_rates().values()))
+    if request.method == 'POST' and job_id is None and action in ('save-extended-rates', 'reset-extended-rates'):
+        try:
+            rates = (store.save_extended_rates(user_id, request.get_json(silent=True))
+                     if action == 'save-extended-rates' else store.reset_extended_rates(user_id))
+            return extended_rate_response(rates)
+        except pipeline.QuoteError as error:
+            return {'error': str(error)}, error.status
     if request.method not in ('GET', 'HEAD') and not job_id:
         return {'error': '请指定拆图任务。'}, 400
-    store = get_store()
     if request.method in ('GET', 'HEAD'):
         if job_id is None:
             limit = max(1, min(50, request.args.get('limit', 20, type=int)))
@@ -111,6 +145,14 @@ def quote():
         job = store.get(user_id, job_id)
         return job if job else (NOT_FOUND, 404)
     if request.method == 'POST':
+        if action == 'revise':
+            try:
+                return store.revise(user_id, job_id, request.get_json(silent=True), fallback_settings)
+            except pipeline.QuoteError as error:
+                return {'error': str(error)}, error.status
+            except Exception as error:
+                app.logger.error('AI quote revision failed (%s)', type(error).__name__)
+                return {'error': FAILURE_ERROR}, 500
         if action != 'cancel':
             return {'error': '不支持的任务操作。'}, 400
         job = store.cancel(user_id, job_id)
@@ -151,8 +193,12 @@ def submit_job(user_id, settings):
         upload.stream.seek(0)
     try:
         channel = pipeline.load_channel(model_keys[0])
-        return get_store().submit(
+        store = get_store()
+        with authenticated_client() as client:
+            catalog = catalog_match.fetch_catalog_prices(client)
+        return store.submit(
             user_id, files, model_keys[0], channel, reasoning_effort, notes, quantity, mode, settings,
+            catalog, store.extended_rates(),
         ), 202
     except pipeline.QuoteError as error:
         return {'error': str(error)}, error.status

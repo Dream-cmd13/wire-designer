@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { listAiQuoteJobs, type AiQuoteJobDetail, type AiQuoteResult } from '@/lib/aiQuote';
+import { listAiQuoteJobs, type AiQuoteJobDetail, type AiQuoteResult, type AiQuoteRevisionPayload, type ExtendedLaborRateItem } from '@/lib/aiQuote';
 import AiQuotePage from '@/pages/AiQuotePage';
 
 vi.mock('@/lib/supabaseClient', () => ({ supabase: { auth: { getSession: async () => ({
@@ -193,9 +193,10 @@ it('switches between history records and downloads with authorization, loading s
     return Response.json(id ? jobs.find(item => item.id === id) : { jobs });
   });
   const createObjectURL = vi.fn(() => 'blob:excel');
+  const revokeObjectURL = vi.fn();
   vi.stubGlobal('URL', class extends URL {
     static createObjectURL = createObjectURL;
-    static revokeObjectURL = vi.fn();
+    static revokeObjectURL = revokeObjectURL;
   });
   const filenames: string[] = [];
   vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
@@ -217,6 +218,7 @@ it('switches between history records and downloads with authorization, loading s
   fireEvent.click(screen.getByRole('button', { name: '删除 产品 001' }));
   expect(await detail().findByText('等待上传产品图纸')).toBeTruthy();
   expect(screen.queryByRole('button', { name: /产品 001.*已完成/ })).toBeNull();
+  await waitFor(() => expect(revokeObjectURL).toHaveBeenCalledWith('blob:excel'), { timeout: 2000 });
 });
 
 it('only sends a cancellation when explicitly requested and leaves other jobs active on unmount', async () => {
@@ -290,4 +292,119 @@ it('rejects a mismatched authenticated session before sending any request', asyn
   const fetchMock = mockApi(() => Response.json({ jobs: [] }));
   await expect(listAiQuoteJobs('different-user')).rejects.toThrow('请重新登录后再拆图。');
   expect(fetchMock).not.toHaveBeenCalled();
+});
+
+
+const materials = [{
+  category: '连接器', spec: 'WL-SOCK-01', brand: '品牌 X', colorOrCode: '黑', unit: 'PCS' as const, cutQty: 1,
+  netQty: 1, customerSupplied: false, unitPrice: 1.5, sourceChannel: '系统物料库（精确匹配 WL-SOCK-01）',
+  sourceType: '系统物料库', confidence: 'A' as const, matchedModel: 'WL-SOCK-01', note: 'A 端',
+}, {
+  category: '胶壳', spec: 'WL-HOUSING', brand: '', colorOrCode: '', unit: 'PCS' as const, cutQty: 1,
+  netQty: 1, customerSupplied: false, unitPrice: null, sourceChannel: '待采购询价', sourceType: '待采购询价', note: '',
+}];
+
+const reference = { name: '手工定位', unit: '组', rate: 0.123, note: '内测', isCustom: true };
+const rateResponse = (rates: ExtendedLaborRateItem[]) => Response.json({
+  rates, standardProcessNames: ['裁线', '电测'], baselineCount: 20,
+});
+
+it('shows purchasing sources and revises held totals while preserving a draft on failure', async () => {
+  const initial: AiQuoteResult = {
+    ...result, materials, lengthMm: 750,
+    labor: [{ name: '裁线', points: 2, unit: '半米', rate: 0.05, source: '系统工价', desc: '按长度' }],
+  };
+  let current = completed({ result: initial });
+  let failed = false;
+  mockApi((query, init) => {
+    if (query.get('resource') === 'extended-rates') return rateResponse([reference]);
+    if (query.get('action') === 'revise') {
+      expect(init.headers).toMatchObject({ 'Content-Type': 'application/json' });
+      const draft = JSON.parse(init.body as string) as AiQuoteRevisionPayload;
+      expect(draft).toMatchObject({
+        expectedRevision: 0, quantity: 80, lengthMm: 800, questions: [],
+        materials: [{ unitPrice: 1.5 }, { unitPrice: 0.75, priceEdited: true }],
+        labor: [{ name: '手工定位', unit: '组', rate: 0.123 }],
+      });
+      if (!failed) {
+        failed = true;
+        return Response.json({ error: '重算暂未完成。' }, { status: 503 });
+      }
+      current = completed({ quantity: 80, revisionCount: 1, result: {
+        ...initial, quantity: 80, revisionCount: 1, questions: [],
+        materials: [materials[0], { ...materials[1], unitPrice: 0.75, sourceType: '人工修订', confidence: 'A' }],
+        totals: { unitPrice: '3.00', totalPrice: '240.00' },
+      } });
+      return Response.json(current);
+    }
+    return Response.json(query.has('jobId') ? current : { jobs: [current] });
+  });
+  render(<AiQuotePage userId="eng" />);
+  fireEvent.click(await screen.findByRole('button', { name: /产品 001.*已完成/ }));
+  expect(await detail().findByText('系统物料库 · A')).toBeTruthy();
+  expect(detail().getByText('已匹配系统采购价 1/2 项')).toBeTruthy();
+  expect(detail().getByText('待采购询价')).toBeTruthy();
+  fireEvent.click(detail().getByRole('button', { name: '在线修订' }));
+  fireEvent.change(detail().getByLabelText('修订订单数量'), { target: { value: '80' } });
+  fireEvent.change(detail().getByLabelText('成品长度（mm）'), { target: { value: '800' } });
+  fireEvent.click(detail().getByRole('button', { name: '已确认 / 移除' }));
+  fireEvent.change(within(detail().getByRole('group', { name: '物料 2' })).getByLabelText('含税单价'), {
+    target: { value: '0.75' },
+  });
+  fireEvent.click(detail().getByRole('button', { name: '删除工序 1' }));
+  fireEvent.click(detail().getByRole('button', { name: '+ 添加工序' }));
+  await waitFor(() => expect(document.querySelector('datalist option[value="手工定位"]')).toBeTruthy());
+  fireEvent.change(detail().getByLabelText('工序名'), { target: { value: '手工定位' } });
+  expect(detail().getByLabelText<HTMLInputElement>('工序单价').value).toBe('0.123');
+  fireEvent.click(detail().getByRole('button', { name: '保存修订并重算' }));
+  expect(await detail().findByText('重算暂未完成。')).toBeTruthy();
+  expect(detail().getByLabelText<HTMLInputElement>('修订订单数量').value).toBe('80');
+  fireEvent.click(detail().getByRole('button', { name: '保存修订并重算' }));
+  expect(await detail().findByText('¥240.00')).toBeTruthy();
+  expect(detail().getByText('人工修订 · A')).toBeTruthy();
+  expect(detail().getByText('已修订 1 次')).toBeTruthy();
+  expect(screen.getByRole('button', { name: /产品 001.*已完成.*80 件/ })).toBeTruthy();
+});
+
+it('edits, adds, deletes and resets extended rates from the drawer', async () => {
+  const defaultRate = { name: '压接端子', unit: '点', rate: 0.05, note: '', isCustom: false };
+  const removable = { name: '待删除', unit: '端', rate: 0.1, note: '', isCustom: false };
+  mockApi((query, init) => {
+    expect(query.get('jobId')).toBeNull();
+    if (query.get('resource') === 'extended-rates') return rateResponse([defaultRate, removable]);
+    if (query.get('action') === 'save-extended-rates') {
+      expect(init.headers).toMatchObject({ 'Content-Type': 'application/json' });
+      const { rates } = JSON.parse(init.body as string);
+      expect(rates).toEqual([
+        { name: defaultRate.name, unit: '点', rate: 0.22, note: '' },
+        { name: '新工价', unit: '点', rate: 0.33, note: '复核' },
+      ]);
+      return rateResponse(rates.map((rate: ExtendedLaborRateItem) => ({ ...rate, isCustom: true })));
+    }
+    if (query.get('action') === 'reset-extended-rates') return rateResponse([defaultRate, removable]);
+    return Response.json({ jobs: [] });
+  });
+  render(<AiQuotePage userId="eng" />);
+  fireEvent.click(screen.getByRole('button', { name: '非标扩展工价' }));
+  const drawer = within(screen.getByRole('dialog', { name: '非标扩展工价' }));
+  const original = within(await drawer.findByRole('group', { name: '压接端子' }));
+  fireEvent.change(drawer.getByLabelText('搜索工价'), { target: { value: '压接' } });
+  expect(drawer.queryByRole('group', { name: '待删除' })).toBeNull();
+  fireEvent.change(original.getByLabelText('扩展单价'), { target: { value: '0.22' } });
+  fireEvent.change(drawer.getByLabelText('搜索工价'), { target: { value: '' } });
+  fireEvent.click(drawer.getByRole('button', { name: '删除扩展工序 待删除' }));
+  fireEvent.click(drawer.getByRole('button', { name: '+ 新增工序' }));
+  const added = within(drawer.getByRole('group', { name: /新增工序/ }));
+  fireEvent.change(added.getByLabelText('工序名称'), { target: { value: '新工价' } });
+  fireEvent.change(added.getByLabelText('扩展单价'), { target: { value: '0.33' } });
+  fireEvent.change(added.getByLabelText('说明'), { target: { value: '复核' } });
+  fireEvent.click(drawer.getByRole('button', { name: '保存配置' }));
+  expect(await drawer.findByText('扩展工价已保存。')).toBeTruthy();
+  expect(drawer.getAllByText('已自定义')).toHaveLength(2);
+  fireEvent.click(drawer.getByRole('button', { name: '恢复默认 20 项' }));
+  expect(await drawer.findByText('已恢复默认扩展工价。')).toBeTruthy();
+  expect(drawer.getByRole('group', { name: '待删除' })).toBeTruthy();
+  expect(drawer.queryByLabelText('删除扩展工序 新工价')).toBeNull();
+  fireEvent.click(drawer.getByRole('button', { name: '关闭' }));
+  expect(screen.queryByRole('dialog')).toBeNull();
 });

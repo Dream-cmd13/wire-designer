@@ -1,0 +1,221 @@
+"""Read purchasing prices with the caller's RLS and match only unique candidates."""
+import json
+import logging
+import math
+import re
+import unicodedata
+from dataclasses import dataclass
+
+import httpx
+
+logger = logging.getLogger(__name__)
+PAGE_SIZE = 1000
+MAX_PAGES = 10
+
+
+@dataclass(frozen=True)
+class CatalogPriceEntry:
+    resource_id: str
+    kind: str
+    code: str
+    name: str
+    model: str
+    spec: dict
+    unit: str
+    price: float
+    source_name: str
+    specification: list | dict | None = None
+    price_name: str = ''
+
+
+@dataclass(frozen=True)
+class MaterialMatch:
+    price: float
+    confidence: str
+    source_channel: str
+    source_type: str
+    review_advice: str
+    model: str
+    name: str
+
+
+def fetch_pages(client, table, params):
+    rows = []
+    for index in range(MAX_PAGES):
+        start = index * PAGE_SIZE
+        response = client.get(f'/rest/v1/{table}', params={**params, 'order': 'id.asc'},
+                              headers={'Range': f'{start}-{start + PAGE_SIZE - 1}', 'Prefer': 'count=exact'})
+        response.raise_for_status()
+        page = response.json()
+        if not isinstance(page, list) or any(not isinstance(row, dict) for row in page):
+            raise ValueError('invalid catalog response')
+        rows.extend(page)
+        total = response.headers.get('Content-Range', '').rsplit('/', 1)[-1]
+        if total.isdecimal():
+            if len(rows) >= int(total):
+                return rows
+        elif len(page) < PAGE_SIZE:
+            return rows
+    # Never use a partial index to prove that a match is unique.
+    raise ValueError('catalog pagination limit reached')
+
+
+def fetch_catalog_prices(client):
+    try:
+        catalog = fetch_pages(client, 'catalog_items', {
+            'select': 'id,kind,code,name,model,description,spec',
+            'kind': 'in.(connector,wire,overmold)',
+        })
+        prices = fetch_pages(client, 'material_prices', {
+            'select': 'resource_id,kind,name,specification,unit,tax_included_price,source_name,quote_date,moq_note',
+        })
+        by_id = {row['id']: row for row in catalog}
+        entries = []
+        for row in prices:
+            item = by_id.get(row['resource_id'])
+            raw_price = row['tax_included_price']
+            if not item or raw_price is None or isinstance(raw_price, bool):
+                continue
+            price = float(raw_price)
+            if not math.isfinite(price) or price < 0:
+                continue
+            kind = row['kind']
+            if item['kind'] != ('overmold' if kind in ('inner-mold', 'outer-mold') else kind):
+                continue
+            specification = row.get('specification')
+            if isinstance(specification, str):
+                specification = json.loads(specification)
+            entries.append(CatalogPriceEntry(
+                row['resource_id'], kind, item.get('code') or '', item.get('name') or '',
+                item.get('model') or '', item.get('spec') or {}, row['unit'], price,
+                row.get('source_name') or '', specification, row.get('name') or '',
+            ))
+        return entries
+    except (httpx.HTTPError, AttributeError, KeyError, TypeError, ValueError, OverflowError) as error:
+        logger.warning('AI quote purchasing catalog unavailable (%s)', type(error).__name__)
+        return []
+
+
+def normalize(value):
+    return unicodedata.normalize('NFKC', value).strip().upper()
+
+
+def compact_model(value):
+    return re.sub(r'[-_]', '', value)
+
+
+def exact_model(item, entry):
+    fields = [normalize(value) for value in (item.spec, item.colorOrCode)]
+    text = ' '.join([*fields, normalize(item.note)])
+    for value in (entry.model, entry.code):
+        token = normalize(value)
+        if len(token) < 5 or not re.search('[A-Z]', token) or not re.search('[0-9]', token):
+            continue
+        if re.search(rf'(?<![A-Z0-9]){re.escape(token)}(?![A-Z0-9])', text):
+            return True
+        if any(compact_model(field) == compact_model(token) for field in fields):
+            return True
+    return False
+
+
+def wire_features(text):
+    signals = {}
+    for key, pattern, parse in (
+        ('coreCount', r'(?<![0-9])(\d+)\s*(?:芯|C(?![A-Z0-9]))', int),
+        ('ulNumber', r'(?<![A-Z0-9])(UL\s*\d{4})(?![A-Z0-9])', lambda value: value.replace(' ', '')),
+        ('awg', r'(?<![0-9])(\d+)\s*AWG(?![A-Z0-9])', int),
+        ('conductorAreaMm2', r'(?<![0-9.])(\d+(?:\.\d+)?)\s*(?:平方|MM\^?2)', float),
+        ('jacketMaterial', r'(?<![A-Z])(PVC|PUR|TPE|硅胶)(?![A-Z])', str),
+    ):
+        values = {parse(value) for value in re.findall(pattern, text)}
+        if len(values) > 1:
+            return {}
+        if values:
+            signals[key] = values.pop()
+    bare = re.sub(r'(?:非|无|不)屏蔽', '', text)
+    unshielded = bare != text
+    shielded = '屏蔽' in bare
+    if unshielded and shielded:
+        return {}
+    if unshielded or shielded:
+        signals['shielded'] = shielded
+    return signals
+
+
+def wires_match(entry, features):
+    keys = ('kind', 'awg', 'coreCount', 'shielded', 'jacketMaterial', 'jacketColor',
+            'outerDiameterMm', 'ulNumber', 'coreColors', 'conductorAreaMm2')
+    spec = entry.spec
+    if isinstance(entry.specification, dict):
+        spec = {**spec, **entry.specification}
+    if isinstance(entry.specification, list):
+        spec = {**spec, **dict(zip(keys, entry.specification))}
+    parsed = wire_features(normalize(entry.price_name))
+    for key, expected in features.items():
+        actual = spec.get(key)
+        if actual is None or actual == '':
+            actual = parsed.get(key)
+        if key == 'ulNumber':
+            if normalize(str(actual)).replace(' ', '').removeprefix('UL') != expected.removeprefix('UL'):
+                return False
+        elif key == 'jacketMaterial':
+            if normalize(str(actual)).replace('硅胶', 'SILICONE') != expected.replace('硅胶', 'SILICONE'):
+                return False
+        elif type(expected) is bool:
+            if actual is not expected:
+                return False
+        elif actual != expected:
+            return False
+    return True
+
+
+def format_match(entry, confidence):
+    model = entry.model or entry.code
+    label = '精确' if confidence == 'A' else '规格'
+    reference = f'（{entry.source_name}）' if entry.source_name else ''
+    return MaterialMatch(entry.price, confidence, f'系统物料库（{label}匹配 {model or entry.name}）',
+                         '系统物料库', f'已命中系统采购价{reference}，复核用量即可', model, entry.name)
+
+
+def match_material(item, entries):
+    if item.unit == 'M':
+        allowed = [entry for entry in entries if entry.unit == '元/米' and entry.kind == 'wire']
+    elif item.unit in ('PCS', 'SET'):
+        allowed = [entry for entry in entries if entry.unit == '元/个'
+                   and entry.kind in ('connector', 'inner-mold', 'outer-mold')]
+    else:
+        return None
+
+    # Preserve distinct purchasing specifications even when a resource has the same name and model.
+    candidates = []
+    for entry in allowed:
+        if entry not in candidates:
+            candidates.append(entry)
+    exact = [entry for entry in candidates if exact_model(item, entry)]
+    if exact:
+        return format_match(exact[0], 'A') if len(exact) == 1 else None
+
+    names = {re.sub(r'\s+', '', normalize(value)) for value in (item.category, item.spec)}
+    generic = {'线', '线材', '连接器', '外模', '内模', '插头', '端子', '电缆', '模具', '导线',
+               'WIRE', 'CONNECTOR', 'CABLE', 'PVC', 'PUR', 'TPE', '硅胶'}
+    named = [entry for entry in candidates if any(
+        (key := re.sub(r'\s+', '', normalize(label))) in names and key not in generic
+        for label in (entry.name, entry.price_name) if label
+    )]
+    if len(named) == 1:
+        return format_match(named[0], 'B')
+
+    text = normalize(' '.join((item.category, item.spec, item.colorOrCode, item.note)))
+    if item.unit == 'M':
+        features = wire_features(text)
+        if not {'coreCount', 'shielded'} <= features.keys() or not {'ulNumber', 'awg', 'conductorAreaMm2'} & features.keys():
+            return None
+        hits = [entry for entry in candidates if wires_match(entry, features)]
+    else:
+        kinds = [value for value, marker in (('outer-mold', '外模'), ('inner-mold', '内模')) if marker in text]
+        forms = [value for value, marker in (('straight', '直头'), ('bent', '弯头')) if marker in text]
+        if len(kinds) != 1 or len(forms) != 1:
+            return None
+        form_name = 'outerForm' if kinds[0] == 'outer-mold' else 'innerForm'
+        hits = [entry for entry in candidates if entry.kind == kinds[0] and entry.spec.get(form_name) == forms[0]]
+    return format_match(hits[0], 'B') if len(hits) == 1 else None

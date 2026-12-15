@@ -46,6 +46,7 @@ export interface AiQuoteJobSummary {
   startedAt: string | null;
   finishedAt: string | null;
   updatedAt: string;
+  revisionCount?: number;
 }
 
 export interface AiQuoteJobDetail extends AiQuoteJobSummary {
@@ -58,17 +59,91 @@ export function isActiveAiQuoteJob(job: AiQuoteJobSummary) {
   return job.status === 'queued' || job.status === 'running';
 }
 
+export const AI_QUOTE_MATERIAL_UNITS = ['M', 'PCS', 'SET', 'G', 'ML'] as const;
+export type AiQuoteMaterialUnit = typeof AI_QUOTE_MATERIAL_UNITS[number];
+
+export interface AiQuoteMaterialItem {
+  category: string;
+  spec: string;
+  brand: string;
+  colorOrCode: string;
+  unit: AiQuoteMaterialUnit;
+  netQty?: number;
+  cutQty: number;
+  unitPrice: number | null;
+  customerSupplied?: boolean;
+  note: string;
+  sourceChannel: string;
+  sourceType?: string;
+  confidence?: 'A' | 'B' | 'C';
+  matchedName?: string;
+  matchedModel?: string;
+}
+
+export interface AiQuoteLaborItem {
+  name: string;
+  points: number;
+  unit: string;
+  rate: number;
+  source: string;
+  desc: string;
+  confidence?: 'A' | 'B' | 'C';
+  status?: string;
+}
+
+export interface AiQuoteRevisionMaterial extends Omit<AiQuoteMaterialItem,
+  'sourceChannel' | 'sourceType' | 'confidence' | 'matchedModel' | 'matchedName'> {
+  originalIndex?: number;
+  netQty: number;
+  customerSupplied: boolean;
+  priceEdited?: boolean;
+}
+
+export interface AiQuoteRevisionLabor extends Omit<AiQuoteLaborItem, 'rate' | 'source' | 'confidence' | 'status'> {
+  originalIndex?: number;
+  rate: number | null;
+  rateEdited?: boolean;
+  unitEdited?: boolean;
+}
+
+export interface AiQuoteRevisionPayload {
+  expectedRevision?: number;
+  title: string;
+  quantity: number;
+  lengthMm: number | null;
+  materials: AiQuoteRevisionMaterial[];
+  labor: AiQuoteRevisionLabor[];
+  questions: string[];
+}
+
+export interface ExtendedLaborRateInput {
+  name: string;
+  unit: string;
+  rate: number;
+  note: string;
+}
+
+export interface ExtendedLaborRateItem extends ExtendedLaborRateInput {
+  isCustom: boolean;
+}
+
+interface ExtendedLaborRates {
+  rates: ExtendedLaborRateItem[];
+  standardProcessNames: string[];
+  baselineCount: number;
+}
+
 export interface AiQuoteResult {
   title: string;
   model: string;
   reasoningEffort?: AiQuoteReasoningEffort;
   quantity: number;
   pricing: boolean;
-  materials: Array<{
-    category: string; spec: string; brand: string; colorOrCode: string; unit: string; cutQty: number;
-    unitPrice: number | null; sourceChannel: string; note: string;
-  }>;
-  labor: Array<{ name: string; points: number; unit: string; rate: number; source: string; desc: string }>;
+  materials: AiQuoteMaterialItem[];
+  labor: AiQuoteLaborItem[];
+  lengthMm?: number | null;
+  techRequirements?: string[];
+  revisionCount?: number;
   questions: string[];
   totals: { unitPrice: string; totalPrice: string } | null;
 }
@@ -83,7 +158,10 @@ async function requestQuote(userId: string, query: Record<string, string>, optio
   try {
     response = await fetch(params ? `/api/ai-quote?${params}` : '/api/ai-quote', {
       ...options, cache: 'no-store', redirect: 'error',
-      headers: { Authorization: `Bearer ${userSession.access_token}` },
+      headers: {
+        Authorization: `Bearer ${userSession.access_token}`,
+        ...(typeof options.body === 'string' ? { 'Content-Type': 'application/json' } : {}),
+      },
     });
   } catch (error) {
     if (options.signal?.aborted) throw error;
@@ -128,6 +206,30 @@ export async function cancelAiQuoteJob(userId: string, jobId: string, signal?: A
 export async function deleteAiQuoteJob(userId: string, jobId: string, signal?: AbortSignal) {
   const response = await requestQuote(userId, { jobId }, { method: 'DELETE', signal });
   await readQuoteJson<{ deleted: boolean }>(response, 'deleted', value => value === true);
+}
+
+export async function reviseAiQuoteJob(userId: string, jobId: string, payload: AiQuoteRevisionPayload, signal?: AbortSignal) {
+  const response = await requestQuote(userId, { jobId, action: 'revise' }, {
+    method: 'POST', body: JSON.stringify(payload), signal,
+  });
+  return readQuoteJson<AiQuoteJobDetail>(response, 'id', isJobId);
+}
+
+export async function listExtendedLaborRates(userId: string, signal?: AbortSignal) {
+  const response = await requestQuote(userId, { resource: 'extended-rates' }, { signal });
+  return readQuoteJson<ExtendedLaborRates>(response, 'rates', Array.isArray);
+}
+
+export async function saveExtendedLaborRates(userId: string, rates: ExtendedLaborRateInput[], signal?: AbortSignal) {
+  const response = await requestQuote(userId, { action: 'save-extended-rates' }, {
+    method: 'POST', body: JSON.stringify({ rates }), signal,
+  });
+  return readQuoteJson<ExtendedLaborRates>(response, 'rates', Array.isArray);
+}
+
+export async function resetExtendedLaborRates(userId: string, signal?: AbortSignal) {
+  const response = await requestQuote(userId, { action: 'reset-extended-rates' }, { method: 'POST', signal });
+  return readQuoteJson<ExtendedLaborRates>(response, 'rates', Array.isArray);
 }
 
 export async function downloadAiQuoteWorkbook(userId: string, job: AiQuoteJobSummary, signal?: AbortSignal) {

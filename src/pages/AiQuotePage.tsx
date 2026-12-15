@@ -4,6 +4,7 @@ import {
   AI_QUOTE_JOB_STAGE_LABELS,
   AI_QUOTE_JOB_STATUS_LABELS,
   AI_QUOTE_MODEL_LABELS,
+  AI_QUOTE_MATERIAL_UNITS,
   AI_QUOTE_REASONING_EFFORT_LABELS,
   DEFAULT_AI_QUOTE_REASONING_EFFORT,
   cancelAiQuoteJob,
@@ -13,16 +14,24 @@ import {
   isActiveAiQuoteJob,
   isAiQuoteReasoningEffort,
   listAiQuoteJobs,
+  listExtendedLaborRates,
+  resetExtendedLaborRates,
+  reviseAiQuoteJob,
+  saveExtendedLaborRates,
   submitAiQuoteJob,
   type AiQuoteJobDetail,
   type AiQuoteJobSummary,
   type AiQuoteModelKey,
   type AiQuoteReasoningEffort,
   type AiQuoteResult,
+  type AiQuoteMaterialUnit,
+  type AiQuoteRevisionPayload,
+  type ExtendedLaborRateItem,
 } from '@/lib/aiQuote';
 
 const panel = 'min-w-0 bg-white';
 const action = 'inline-flex items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-slate-300';
+const secondary = 'rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium hover:bg-slate-50 disabled:opacity-50';
 const field = 'mt-2 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-normal outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100';
 
 const modeLabels = { estimate: 'AI 参考估价', bom: '留空采购价' };
@@ -97,33 +106,52 @@ function Progress({ job, currentTime, cancelling, onCancel }: {
   </div>;
 }
 
-function Review({ job, result, currentTime, downloading, onDownload }: {
+function Review({ job, result, currentTime, downloading, onDownload, userId, onRevised }: {
   job: AiQuoteJobSummary; result: AiQuoteResult; currentTime: number; downloading: boolean; onDownload: () => void;
+  userId: string; onRevised: (next: AiQuoteJobDetail) => void;
 }) {
+  const [editing, setEditing] = useState(false);
   const { materials, labor, questions, totals } = result;
+  const revisionCount = result.revisionCount ?? job.revisionCount ?? 0;
+  const catalogCount = materials.filter(item => item.sourceType === '系统物料库').length;
+  const purchasingCount = materials.filter(item => item.cutQty && !item.customerSupplied && !item.sourceChannel.startsWith('客供')).length;
+  if (editing) return <RevisionEditor userId={userId} jobId={job.id} result={result}
+    onClose={() => setEditing(false)} onSaved={next => { onRevised(next); setEditing(false); }} />;
   return <div className="space-y-5 p-5">
     <div className="flex flex-wrap items-center justify-between gap-3">
       <JobHeading job={job} currentTime={currentTime} />
+      <div className="flex flex-wrap gap-2">
+      <button type="button" className={secondary} onClick={() => setEditing(true)}>在线修订</button>
       <button type="button" className={action} disabled={downloading} onClick={onDownload}>
         {downloading ? <LoaderCircle size={16} className="animate-spin" /> : <Download size={16} />}
         {downloading ? '正在下载…' : '下载 Excel'}
       </button>
+      </div>
     </div>
+    {revisionCount > 0 && <p className="text-sm font-medium text-blue-800">已修订 {revisionCount} 次</p>}
     {totals ? <div className="grid grid-cols-2 gap-3 rounded-lg bg-blue-50 p-4 text-xs text-blue-800">
       {[['参考含税含运单价', totals.unitPrice], ['订单参考总价', totals.totalPrice]].map(([label, value]) =>
         <div key={label}>{label}<strong className="mt-1 block text-lg tabular-nums wrap-anywhere">¥{value}</strong></div>)}
-    </div> : <p className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">{result.pricing ? '有待核价或待确认项，暂不提供总价。' : '材料单价已留空，供采购询价。'}</p>}
+    </div> : <p className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">{result.pricing || revisionCount ? '有待核价或待确认项，暂不提供总价。' : '未匹配的材料单价留空，供采购询价。'}</p>}
     {questions.length > 0 && <section className="rounded-lg border border-amber-200 p-4 text-sm text-amber-900">
       <h3 className="font-semibold">待工程确认 · {questions.length}</h3>
       <ol className="mt-2 list-decimal space-y-1 pl-5 wrap-anywhere">{questions.map((q, i) => <li key={i}>{q}</li>)}</ol>
     </section>}
     <section><h3 className="mb-2 text-sm font-semibold">物料清单 · {materials.length}</h3>
+      {purchasingCount > 0 && <p className="mb-2 text-xs text-slate-600">已匹配系统采购价 {catalogCount}/{purchasingCount} 项</p>}
       <div className="overflow-x-auto"><table className="w-full text-left text-xs tabular-nums">
         <thead className="bg-slate-50 text-slate-600"><tr><th className="p-2">物料与规格</th><th>用量 / 件</th><th>含税单价</th></tr></thead>
         <tbody>{materials.map((item, i) => <tr key={i} className="border-b border-slate-100">
           <td className="min-w-36 p-2 wrap-anywhere">{item.category} · {item.spec}<p className="mt-1 text-slate-500">{item.brand} · {item.colorOrCode} · {item.note}</p></td>
           <td className="whitespace-nowrap pr-3">{item.cutQty} {item.unit}</td>
-          <td className="whitespace-nowrap">{item.unitPrice == null ? '—' : `¥${item.unitPrice}`}<p className="mt-1 text-slate-500">{item.sourceChannel}</p></td>
+          <td className="whitespace-nowrap">{item.unitPrice == null ? '—' : `¥${item.unitPrice}`}<div><span title={item.sourceChannel} className={`mt-1 inline-block rounded-full px-2 py-0.5 ${
+              item.sourceType === '系统物料库' ? (item.confidence === 'A' ? 'bg-emerald-100 text-emerald-800' : 'bg-cyan-100 text-cyan-900')
+                : item.sourceType === '人工修订' ? 'bg-blue-100 text-blue-900'
+                  : item.sourceChannel === '待采购询价' ? 'bg-amber-100 text-amber-900' : 'bg-slate-100 text-slate-700'
+            }`}>{item.customerSupplied ? '客供'
+              : item.sourceType === '系统物料库' || item.sourceType === '人工修订' ? `${item.sourceType} · ${item.confidence}`
+                : item.sourceChannel.startsWith('AI 类比估价') ? 'AI 类比估价 · C' : item.sourceChannel}</span></div>
+            {item.matchedModel && <p className="text-slate-500">{item.matchedModel}</p>}</td>
         </tr>)}</tbody>
       </table></div>
     </section>
@@ -137,12 +165,280 @@ function Review({ job, result, currentTime, downloading, onDownload }: {
   </div>;
 }
 
+
+function initialRevision(result: AiQuoteResult): AiQuoteRevisionPayload {
+  return {
+    expectedRevision: result.revisionCount ?? 0,
+    title: result.title, quantity: result.quantity, lengthMm: result.lengthMm ?? null,
+    materials: result.materials.map((item, originalIndex) => ({
+      originalIndex, category: item.category, spec: item.spec, brand: item.brand, colorOrCode: item.colorOrCode,
+      unit: item.unit, netQty: item.netQty ?? item.cutQty, cutQty: item.cutQty, unitPrice: item.unitPrice,
+      customerSupplied: item.customerSupplied ?? item.sourceChannel.startsWith('客供'), note: item.note,
+    })),
+    labor: result.labor.map((item, originalIndex) => ({
+      originalIndex, name: item.name, points: item.points, unit: item.unit, rate: item.rate, desc: item.desc,
+    })),
+    questions: [...result.questions],
+  };
+}
+
+function replaceRow<T>(rows: T[], index: number, row: T) {
+  return rows.map((item, i) => i === index ? row : item);
+}
+
+function TextField({ label, value, onChange, max = 800, required = false, list }: {
+  label: string; value: string; onChange: (value: string) => void; max?: number; required?: boolean; list?: string;
+}) {
+  return <label className="block text-sm">{label}<input className={field} value={value} maxLength={max} list={list}
+    required={required} onChange={event => onChange(event.target.value)} /></label>;
+}
+
+function NumberField({ label, value, onChange, min = 0, max = 1000000, step = 1, disabled = false, required = false }: {
+  label: string; value: number | null; onChange: (value: number | null) => void; min?: number; max?: number;
+  step?: number | 'any'; disabled?: boolean; required?: boolean;
+}) {
+  return <label className="block text-sm">{label}<input className={field} type="number" value={value ?? ''} min={min}
+    max={max} step={step} disabled={disabled} required={required}
+    onChange={event => onChange(event.target.value === '' ? null : event.target.valueAsNumber)} /></label>;
+}
+
+function RevisionEditor({ jobId, userId, result, onClose, onSaved }: {
+  jobId: string; userId: string; result: AiQuoteResult; onClose: () => void; onSaved: (job: AiQuoteJobDetail) => void;
+}) {
+  const [draft, setDraft] = useState(() => initialRevision(result));
+  const [references, setReferences] = useState<Awaited<ReturnType<typeof listExtendedLaborRates>> | null>(null);
+  const [referenceError, setReferenceError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const request = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void listExtendedLaborRates(userId, controller.signal).then(data => {
+      if (!controller.signal.aborted) setReferences(data);
+    }).catch(problem => {
+      if (!controller.signal.aborted) setReferenceError(message(problem));
+    });
+    return () => { controller.abort(); request.current?.abort(); };
+  }, [userId]);
+
+  async function save(event: SubmitEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setSaving(true);
+    setError('');
+    try {
+      const next = await reviseAiQuoteJob(userId, jobId, {
+        ...draft, questions: draft.questions.map(question => question.trim()).filter(Boolean),
+      }, controller.signal);
+      if (!controller.signal.aborted) onSaved(next);
+    } catch (problem) {
+      if (!controller.signal.aborted) setError(message(problem));
+    } finally {
+      request.current = null;
+      if (!controller.signal.aborted) setSaving(false);
+    }
+  }
+
+  return <form className="space-y-4 p-5" onSubmit={event => { void save(event); }}>
+    <h2 className="font-semibold">在线修订</h2>
+    {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
+    <fieldset disabled={saving} className="min-w-0 space-y-4">
+      <div className="grid gap-3 sm:grid-cols-3">
+        <TextField label="产品名称" value={draft.title} required onChange={title => setDraft({ ...draft, title })} />
+        <NumberField label="修订订单数量" value={draft.quantity || null} min={1} required onChange={quantity => setDraft({ ...draft, quantity: quantity ?? 0 })} />
+        <NumberField label="成品长度（mm）" value={draft.lengthMm} min={1} onChange={lengthMm => setDraft({ ...draft, lengthMm })} />
+      </div>
+      <section className="space-y-2">
+        <h3 className="text-sm font-semibold">待工程确认</h3>
+        {draft.questions.map((question, index) => <div key={index} className="grid items-end gap-2 sm:grid-cols-[1fr_auto]">
+          <TextField label={`疑点 ${index + 1}`} value={question}
+            onChange={value => setDraft({ ...draft, questions: replaceRow(draft.questions, index, value) })} />
+          <button type="button" className={secondary} onClick={() => setDraft({ ...draft, questions: draft.questions.filter((_, i) => i !== index) })}>已确认 / 移除</button>
+        </div>)}
+        <button type="button" className={secondary} disabled={draft.questions.length >= 50}
+          onClick={() => setDraft({ ...draft, questions: [...draft.questions, ''] })}>+ 添加疑点</button>
+      </section>
+      <section className="space-y-2">
+        <h3 className="text-sm font-semibold">物料清单</h3>
+        {draft.materials.map((item, index) => {
+          const update = (changes: Partial<typeof item>) => setDraft({ ...draft, materials: replaceRow(draft.materials, index, { ...item, ...changes }) });
+          return <fieldset key={index} className="grid min-w-0 gap-2 rounded-lg border border-slate-200 p-3 sm:grid-cols-2 xl:grid-cols-3">
+            <legend className="px-1 text-sm font-medium">物料 {index + 1}</legend>
+            <TextField label="品类" value={item.category} required onChange={category => update({ category })} />
+            <TextField label="规格" value={item.spec} required onChange={spec => update({ spec })} />
+            <TextField label="品牌" value={item.brand} onChange={brand => update({ brand })} />
+            <TextField label="颜色 / 料号" value={item.colorOrCode} onChange={colorOrCode => update({ colorOrCode })} />
+            <label className="text-sm">计量单位<select className={field} value={item.unit}
+              onChange={event => update({ unit: event.target.value as AiQuoteMaterialUnit })}>
+              {AI_QUOTE_MATERIAL_UNITS.map(unit => <option key={unit}>{unit}</option>)}
+            </select></label>
+            <NumberField label="净用量" value={item.netQty} max={item.cutQty} step="any" required onChange={netQty => update({ netQty: netQty ?? 0 })} />
+            <NumberField label="含余量用量" value={item.cutQty} max={100000} step="any" required onChange={cutQty => update({ cutQty: cutQty ?? 0 })} />
+            <NumberField label="含税单价" value={item.unitPrice} step="any" disabled={item.customerSupplied || !item.cutQty}
+              onChange={unitPrice => update({ unitPrice, priceEdited: true })} />
+            <TextField label="备注" value={item.note} onChange={note => update({ note })} />
+            <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={item.customerSupplied}
+              onChange={event => update({ customerSupplied: event.target.checked, unitPrice: null, priceEdited: true })} />客供</label>
+            <button type="button" className={secondary} disabled={draft.materials.length <= 1} aria-label={`删除物料 ${index + 1}`}
+              onClick={() => setDraft({ ...draft, materials: draft.materials.filter((_, i) => i !== index) })}>删除物料</button>
+          </fieldset>;
+        })}
+        <button type="button" className={secondary} disabled={draft.materials.length >= 100}
+          onClick={() => setDraft({ ...draft, materials: [...draft.materials, {
+            category: '', spec: '', brand: '', colorOrCode: '', unit: 'PCS', netQty: 1, cutQty: 1,
+            unitPrice: null, customerSupplied: false, note: '',
+          }] })}>+ 添加物料</button>
+      </section>
+      <section className="space-y-2">
+        <h3 className="text-sm font-semibold">加工工艺</h3>
+        {referenceError && <p className="text-sm text-amber-800">工序联想暂不可用。{referenceError}</p>}
+        <datalist id="ai-quote-process-names">
+          {references?.standardProcessNames?.map(name => <option key={name} value={name} />)}
+          {references?.rates.map(rate => <option key={rate.name} value={rate.name} />)}
+        </datalist>
+        {draft.labor.map((item, index) => {
+          const update = (changes: Partial<typeof item>) => setDraft({ ...draft, labor: replaceRow(draft.labor, index, { ...item, ...changes }) });
+          return <fieldset key={index} className="grid min-w-0 gap-2 rounded-lg border border-slate-200 p-3 sm:grid-cols-2 xl:grid-cols-3">
+            <legend className="px-1 text-sm font-medium">工序 {index + 1}</legend>
+            <TextField label="工序名" value={item.name} list="ai-quote-process-names" required onChange={name => {
+              const reference = references?.rates.find(rate => rate.name === name);
+              update({ name, ...(reference && !item.rateEdited ? { unit: reference.unit, rate: reference.rate, unitEdited: false } : {}) });
+            }} />
+            <NumberField label="点数" value={item.points || null} min={1} max={100000} required onChange={points => update({ points: points ?? 0 })} />
+            <TextField label="工序单位" value={item.unit} max={16} required onChange={unit => update({ unit, unitEdited: true })} />
+            <NumberField label="工序单价" value={item.rate} step="any" onChange={rate => update({ rate, rateEdited: true })} />
+            <TextField label="说明" value={item.desc} onChange={desc => update({ desc })} />
+            <button type="button" className={secondary} aria-label={`删除工序 ${index + 1}`}
+              onClick={() => setDraft({ ...draft, labor: draft.labor.filter((_, i) => i !== index) })}>删除工序</button>
+          </fieldset>;
+        })}
+        <button type="button" className={secondary} disabled={draft.labor.length >= 100}
+          onClick={() => setDraft({ ...draft, labor: [...draft.labor, { name: '', points: 1, unit: '点', rate: 0, desc: '' }] })}>+ 添加工序</button>
+      </section>
+      <div className="flex flex-wrap gap-2">
+        <button type="submit" className={action}>{saving ? '正在重算…' : '保存修订并重算'}</button>
+        <button type="button" className={secondary} onClick={onClose}>取消修订</button>
+      </div>
+    </fieldset>
+  </form>;
+}
+
+type RateDraft = Omit<ExtendedLaborRateItem, 'rate'> & { rate: number | null };
+
+function ExtendedRatesDrawer({ userId, onClose }: { userId: string; onClose: () => void }) {
+  const [rates, setRates] = useState<RateDraft[] | null>(null);
+  const [baselineCount, setBaselineCount] = useState(20);
+  const [search, setSearch] = useState('');
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [pending, setPending] = useState(false);
+  const request = useRef<AbortController | null>(null);
+
+  const load = useCallback(async (signal: AbortSignal) => {
+    try {
+      const next = await listExtendedLaborRates(userId, signal);
+      if (!signal.aborted) { setRates(next.rates); setBaselineCount(next.baselineCount); }
+    } catch (problem) {
+      if (!signal.aborted) setError(message(problem));
+    }
+  }, [userId]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const initial = window.setTimeout(() => { void load(controller.signal); }, 0);
+    return () => {
+      window.clearTimeout(initial);
+      controller.abort();
+      request.current?.abort();
+    };
+  }, [load]);
+
+  async function updateRates(operation: 'retry' | 'save' | 'reset') {
+    if (request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setPending(true);
+    setError('');
+    setNotice('');
+    try {
+      if (operation === 'retry') {
+        await load(controller.signal);
+        return;
+      }
+      const data = operation === 'reset' ? await resetExtendedLaborRates(userId, controller.signal)
+        : await saveExtendedLaborRates(userId, (rates ?? []).map(({ name, unit, rate, note }) => {
+          if (rate === null) throw new Error('请填写每项扩展工价的单价。');
+          return { name, unit, rate, note };
+        }), controller.signal);
+      if (!controller.signal.aborted) {
+        setRates(data.rates);
+        setBaselineCount(data.baselineCount);
+        setNotice(operation === 'save' ? '扩展工价已保存。' : '已恢复默认扩展工价。');
+      }
+    } catch (problem) {
+      if (!controller.signal.aborted) setError(message(problem));
+    } finally {
+      request.current = null;
+      if (!controller.signal.aborted) setPending(false);
+    }
+  }
+
+  const keyword = search.trim().toLowerCase();
+  return <div className="fixed inset-0 z-50 flex justify-end bg-slate-900/40">
+    <aside role="dialog" aria-modal="true" aria-labelledby="extended-rates-title"
+      className="h-full w-full max-w-2xl overflow-y-auto bg-white p-5 shadow-xl"
+      onKeyDown={event => { if (event.key === 'Escape' && !pending) onClose(); }}>
+      <div className="flex items-center justify-between gap-2">
+        <h2 id="extended-rates-title" className="font-semibold">非标扩展工价</h2>
+        <button type="button" className={secondary} disabled={pending} onClick={onClose}>关闭</button>
+      </div>
+      {error && <p role="alert" className="my-3 text-sm text-red-700">{error}</p>}
+      {notice && <p role="status" className="my-3 text-sm text-emerald-800">{notice}</p>}
+      {rates === null ? (error
+        ? <button type="button" className={secondary} disabled={pending} onClick={() => { void updateRates('retry'); }}>重试读取工价</button>
+        : <p role="status" className="text-sm text-slate-600">正在读取扩展工价…</p>)
+        : <form onSubmit={event => { event.preventDefault(); void updateRates('save'); }}>
+          <fieldset disabled={pending} className="mt-3 space-y-3">
+            <TextField label="搜索工价" value={search} onChange={setSearch} />
+            {rates.map((item, index) => {
+              const update = (changes: Partial<RateDraft>) => { setRates(replaceRow(rates, index, { ...item, ...changes })); setNotice(''); };
+              return <fieldset key={index} hidden={!!keyword && !`${item.name} ${item.unit} ${item.note}`.toLowerCase().includes(keyword)}
+                className="min-w-0 space-y-2 rounded-lg border border-slate-200 p-3 text-sm">
+                <legend className="px-1">{item.name || '新增工序'} {item.isCustom && <span className="rounded bg-blue-100 px-1 text-xs text-blue-800">已自定义</span>}</legend>
+                <div className="grid gap-2 sm:grid-cols-3">
+                  <TextField label="工序名称" value={item.name} max={60} required onChange={name => update({ name })} />
+                  <TextField label="计价单位" value={item.unit} max={16} required onChange={unit => update({ unit })} />
+                  <NumberField label="扩展单价" value={item.rate} max={10000} step={0.000001} required onChange={rate => update({ rate })} />
+                </div>
+                <TextField label="说明" value={item.note} max={200} onChange={note => update({ note })} />
+                <button type="button" className={secondary} aria-label={`删除扩展工序 ${item.name || index + 1}`}
+                  onClick={() => { setRates(rates.filter((_, i) => i !== index)); setNotice(''); }}>删除</button>
+              </fieldset>;
+            })}
+            {rates.length === 0 && <p className="text-sm text-slate-500">暂无扩展工价。</p>}
+            <div className="flex flex-wrap gap-2">
+              <button type="button" className={secondary} disabled={rates.length >= 100} onClick={() => {
+                setSearch(''); setNotice(''); setRates([...rates, { name: '', unit: '点', rate: null, note: '', isCustom: true }]);
+              }}>+ 新增工序</button>
+              <button type="button" className={secondary} onClick={() => { void updateRates('reset'); }}>恢复默认 {baselineCount} 项</button>
+              <button type="submit" className={action}>保存配置</button>
+            </div>
+          </fieldset>
+        </form>}
+    </aside>
+  </div>;
+}
+
 export default function AiQuotePage({ userId }: { userId: string }) {
   return <QuoteWorkspace key={userId} userId={userId} />;
 }
 
 function QuoteWorkspace({ userId }: { userId: string }) {
   const [files, setFiles] = useState<File[]>([]);
+  const [showExtendedRates, setShowExtendedRates] = useState(false);
   const [modelKey, setModelKey] = useState<AiQuoteModelKey | ''>('');
   const [reasoningEffort, setReasoningEffort] = useState<AiQuoteReasoningEffort>(DEFAULT_AI_QUOTE_REASONING_EFFORT);
   const [error, setError] = useState('');
@@ -325,7 +621,10 @@ function QuoteWorkspace({ userId }: { userId: string }) {
     <div className="mx-auto grid min-h-full max-w-7xl lg:grid-cols-[minmax(320px,2fr)_minmax(0,3fr)]">
       <div className={`${panel} border-b border-slate-200 lg:border-r lg:border-b-0`}>
       <form className="p-4 sm:p-6" onSubmit={submit}>
-        <h2 className="text-base font-semibold">产品资料</h2>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-base font-semibold">产品资料</h2>
+          <button type="button" className={secondary} onClick={() => setShowExtendedRates(true)}>非标扩展工价</button>
+        </div>
         <p className="mt-1 text-xs leading-5 text-slate-500">每次分析一个产品，可合并同一产品的图纸、照片和询价截图。</p>
         <fieldset className="mt-5 min-w-0 space-y-4">
           <label className="flex cursor-pointer flex-col items-center gap-2 rounded-lg border border-dashed border-blue-300 bg-blue-50/50 p-5 text-center hover:bg-blue-50 focus-within:ring-2 focus-within:ring-blue-500"
@@ -366,7 +665,7 @@ function QuoteWorkspace({ userId }: { userId: string }) {
               {Object.entries(AI_QUOTE_REASONING_EFFORT_LABELS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
             </select>
           </label>
-          <p className="text-xs leading-5 text-slate-500">图纸、补充说明和订单数量将经 SHUAI API 转交所选模型服务处理。请确认资料允许外发。材料估价未经查库或联网核实，结果仅供内部复核。重新提交可能再次计费。</p>
+          <p className="text-xs leading-5 text-slate-500">图纸、补充说明和订单数量将经 SHUAI API 转交所选模型服务处理。请确认资料允许外发。优先匹配系统采购价，AI 类比估价仅供内部复核。重新提交可能再次计费。</p>
           <button type="submit" disabled={!files.length || !modelKey || pending} className={`${action} w-full`}><ScanLine size={17} />{pending ? '正在上传并解析图纸…' : '开始拆图报价'}</button>
         </fieldset>
         {error && <p role="alert" className="mt-3 text-sm text-red-700">{error}</p>}
@@ -408,7 +707,13 @@ function QuoteWorkspace({ userId }: { userId: string }) {
         </div>}
         {selected && isActiveAiQuoteJob(selected) && <Progress job={selected} currentTime={currentTime}
           cancelling={busyAction?.id === selected.id && busyAction.type === 'cancel'} onCancel={() => { void runAction(selected, 'cancel'); }} />}
-        {selected?.status === 'completed' && currentDetail?.result && <Review job={selected} result={currentDetail.result} currentTime={currentTime}
+        {selected?.status === 'completed' && currentDetail?.result && <Review key={selected.id} job={selected} result={currentDetail.result} currentTime={currentTime} userId={userId}
+          onRevised={next => {
+            detailRequest.current?.abort();
+            detailRequest.current = null;
+            updateJob(next);
+            reloadHistory();
+          }}
           downloading={busyAction?.id === selected.id && busyAction.type === 'download'} onDownload={() => { void runAction(selected, 'download'); }} />}
         {(selected?.status === 'failed' || selected?.status === 'cancelled') && <div className="space-y-4 p-5 sm:p-6">
           <JobHeading job={selected} currentTime={currentTime} />
@@ -426,5 +731,6 @@ function QuoteWorkspace({ userId }: { userId: string }) {
         </div>}
       </section>
     </div>
+    {showExtendedRates && <ExtendedRatesDrawer userId={userId} onClose={() => setShowExtendedRates(false)} />}
   </div>;
 }

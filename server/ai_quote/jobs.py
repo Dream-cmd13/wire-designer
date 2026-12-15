@@ -14,6 +14,8 @@ from pathlib import Path
 from threading import Condition, Lock
 from uuid import uuid4
 
+from pydantic import Field, ValidationError
+
 from . import pipeline
 
 logger = logging.getLogger(__name__)
@@ -51,7 +53,7 @@ def serialize(row, detail=False):
         'mode': 'mode', 'modelKey': 'model_key', 'modelLabel': 'model_label',
         'reasoningEffort': 'reasoning_effort', 'status': 'status', 'stage': 'stage',
         'createdAt': 'created_at', 'startedAt': 'started_at', 'finishedAt': 'finished_at',
-        'updatedAt': 'updated_at',
+        'updatedAt': 'updated_at', 'revisionCount': 'revision_count',
     }
     result = {key: row[column] for key, column in fields.items()}
     result['fileNames'] = json.loads(row['file_names_json'])
@@ -61,8 +63,24 @@ def serialize(row, detail=False):
     return result
 
 
+FINISHING_NAMES = tuple(pipeline.BASELINE['finishingByLengthMm']['500'])
+STANDARD_NAMES = (*pipeline.BASELINE['standardProcesses'], *FINISHING_NAMES)
+
+
+class ExtendedRate(pipeline.RevisionFields):
+    name: str = Field(min_length=1, max_length=60)
+    unit: str = Field(min_length=1, max_length=16)
+    rate: float = Field(ge=0, le=10000)
+    note: str = Field(default='', max_length=200)
+
+
+class ExtendedRates(pipeline.Fields):
+    rates: list[ExtendedRate] = Field(max_length=100)
+
+
 class JobStore:
     def __init__(self, directory=None):
+        self.job_locks = [Lock() for _ in range(64)]
         self.directory = Path(directory) if directory is not None else data_directory()
         try:
             self.initialize()
@@ -95,9 +113,11 @@ class JobStore:
     def initialize(self):
         self.workbooks = self.directory / 'workbooks'
         self.pending = self.directory / 'pending'
+        self.pages = self.directory / 'pages'
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.workbooks.mkdir(mode=0o700, exist_ok=True)
         self.pending.mkdir(mode=0o700, exist_ok=True)
+        self.pages.mkdir(mode=0o700, exist_ok=True)
         with tempfile.TemporaryFile(dir=self.workbooks):
             pass
         with self.connection() as connection:
@@ -117,12 +137,44 @@ class JobStore:
                 CREATE INDEX IF NOT EXISTS idx_ai_quote_jobs_user_created
                 ON ai_quote_jobs (user_id, created_at DESC)
             """)
+            columns = {row['name'] for row in connection.execute('PRAGMA table_info(ai_quote_jobs)')}
+            for name, definition in (
+                ('settings_json', 'TEXT'), ('meta_json', 'TEXT'), ('revision_count', 'INTEGER NOT NULL DEFAULT 0'),
+            ):
+                if name not in columns:
+                    connection.execute(f'ALTER TABLE ai_quote_jobs ADD COLUMN {name} {definition}')
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS ai_quote_extended_rates (
+                    name TEXT PRIMARY KEY, unit TEXT NOT NULL, rate REAL NOT NULL,
+                    note TEXT NOT NULL DEFAULT '', is_custom INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL, updated_by TEXT
+                )
+            """)
+            connection.execute('CREATE TABLE IF NOT EXISTS ai_quote_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+            if connection.execute("""
+                INSERT OR IGNORE INTO ai_quote_kv (key, value) VALUES ('extended_rates_seeded', '1')
+            """).rowcount:
+                self.write_rates(connection, pipeline.baseline_extended_rates().values(), None)
             timestamp = now()
             recovered = connection.execute("""
                 UPDATE ai_quote_jobs SET status = 'failed', stage = 'failed', error = ?,
                     finished_at = ?, updated_at = ? WHERE status IN ('queued', 'running')
                 RETURNING id, user_id
             """, (RESTART_ERROR, timestamp, timestamp)).fetchall()
+            completed = {row['id']: row['revision_count'] for row in connection.execute(
+                "SELECT id, revision_count FROM ai_quote_jobs WHERE status = 'completed'"
+            )}
+        for folder in self.pages.iterdir():
+            if folder.is_dir() and folder.name not in completed:
+                shutil.rmtree(folder, ignore_errors=True)
+        for backup in self.workbooks.glob('*.revision-*.bak'):
+            job_id, revision = backup.stem.split('.revision-', 1)
+            if job_id in completed and revision.isdecimal() and completed[job_id] < int(revision):
+                os.replace(backup, self.workbooks / f'{job_id}.xlsx')
+            else:
+                self.remove_file(backup)
+        for temporary in self.workbooks.glob('*.revision-*.tmp'):
+            self.remove_file(temporary)
         for folder in self.pending.glob('ai_quote_*'):
             shutil.rmtree(folder, ignore_errors=True)
         for row in recovered:
@@ -132,6 +184,51 @@ class JobStore:
                 self.remove_file(path.with_suffix('.tmp'))
         for user_id in {row['user_id'] for row in recovered}:
             self.prune(user_id)
+
+    def job_lock(self, job_id):
+        return self.job_locks[hash(job_id) % len(self.job_locks)]
+
+    @staticmethod
+    def write_rates(connection, rates, user_id):
+        timestamp = now()
+        connection.execute('DELETE FROM ai_quote_extended_rates')
+        connection.executemany("""
+            INSERT INTO ai_quote_extended_rates (name, unit, rate, note, is_custom, updated_at, updated_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, [(row['name'], row['unit'], row['rate'], row['note'], row['isCustom'], timestamp, user_id)
+              for row in rates])
+
+    def extended_rates(self):
+        with self.connection() as connection:
+            rows = connection.execute('SELECT * FROM ai_quote_extended_rates ORDER BY name').fetchall()
+        return {row['name']: {'name': row['name'], 'unit': row['unit'], 'rate': row['rate'], 'note': row['note'],
+                              'isCustom': bool(row['is_custom'])} for row in rows}
+
+    def save_extended_rates(self, user_id, payload):
+        try:
+            entries = ExtendedRates.model_validate(payload).rates
+        except ValidationError:
+            raise pipeline.QuoteError('扩展工价无效，请检查名称、单位、单价和说明。', 400) from None
+        baseline = pipeline.baseline_extended_rates()
+        rates = {}
+        for item in entries:
+            if item.name in rates or item.name in STANDARD_NAMES:
+                raise pipeline.QuoteError(f'工序名称重复或属于系统工价：{item.name}', 400)
+            if round(item.rate, 6) != item.rate:
+                raise pipeline.QuoteError('扩展工价最多保留 6 位小数。', 400)
+            default = baseline.get(item.name)
+            rates[item.name] = {**item.model_dump(), 'isCustom': not default or
+                                item.unit != default['unit'] or item.rate != default['rate']}
+        return self.replace_extended_rates(user_id, rates)
+
+    def replace_extended_rates(self, user_id, rates):
+        ordered = [rates[name] for name in sorted(rates)]
+        with self.connection() as connection:
+            self.write_rates(connection, ordered, user_id)
+        return ordered
+
+    def reset_extended_rates(self, user_id):
+        return self.replace_extended_rates(user_id, pipeline.baseline_extended_rates())
 
     def reserve(self, user_id):
         with self.admission_lock, self.connection() as connection:
@@ -145,7 +242,8 @@ class JobStore:
                 raise pipeline.QuoteError('拆图任务队列已满，请稍后再提交。', 429)
             self.reserved[user_id] += 1
 
-    def submit(self, user_id, files, model_key, channel, reasoning_effort, notes, quantity, mode, settings):
+    def submit(self, user_id, files, model_key, channel, reasoning_effort, notes, quantity, mode, settings,
+               catalog_prices=(), extended_rates=None):
         self.reserve(user_id)
         reserved = True
         folder = future = None
@@ -171,7 +269,7 @@ class JobStore:
                 reserved = False
             try:
                 with self.futures_changed:
-                    future = self.executor.submit(self.run, row, pages, channel, settings)
+                    future = self.executor.submit(self.run, row, pages, channel, settings, catalog_prices, extended_rates)
                     self.futures[job_id] = future
             except RuntimeError:
                 self.fail(row, FAILURE_ERROR)
@@ -203,37 +301,44 @@ class JobStore:
                                (message, now())):
                 break
 
-    def run(self, row, pages, channel, settings):
+    def run(self, row, pages, channel, settings, catalog_prices, extended_rates):
         job_id = row['id']
         workbook = self.workbooks / f'{job_id}.xlsx'
         temporary = workbook.with_suffix('.tmp')
+        page_directory = self.pages / job_id
+        completed = False
         try:
             if not self.transition(row, 'queued', "status = 'running', stage = 'analyzing', started_at = ?", (now(),)):
                 return
             notes, quantity, effort = row['notes'], row['quantity'], row['reasoning_effort']
             pricing = row['mode'] == 'estimate'
-            drawing = pipeline.extract(pages, notes, quantity, pricing, channel, effort)
+            drawing = pipeline.extract(pages, notes, quantity, pricing, channel, effort, extended_rates)
             if not self.transition(row, 'running', "stage = 'building'"):
                 return
             result, contents = pipeline.build_quote(drawing, pages, notes, quantity, pricing, settings,
-                                                    channel.label, effort)
+                                                    channel.label, effort, catalog_prices, extended_rates)
+            page_directory.mkdir(mode=0o700)
+            for page in pages:
+                page.replace(page_directory / page.name)
             temporary.write_bytes(contents)
             os.replace(temporary, workbook)
             completed = self.transition(
                 row, 'running',
-                "status = 'completed', stage = 'completed', title = ?, result_json = ?, workbook_name = ?, finished_at = ?",
-                (result['title'], json.dumps(result, ensure_ascii=False), workbook.name, now()),
+                """status = 'completed', stage = 'completed', title = ?, result_json = ?, workbook_name = ?,
+                   finished_at = ?, settings_json = ?, meta_json = ?""",
+                (result['title'], json.dumps(result, ensure_ascii=False), workbook.name, now(), json.dumps(settings),
+                 json.dumps({'techRequirements': result.get('techRequirements', [])}, ensure_ascii=False)),
             )
-            if not completed:
-                self.remove_file(workbook)
         except pipeline.QuoteError as error:
             self.fail(row, str(error))
         except Exception as error:
             logger.error('AI quote processing failed (%s)', type(error).__name__)
-            self.remove_file(workbook)
             self.fail(row, FAILURE_ERROR)
         finally:
             self.remove_file(temporary)
+            if not completed:
+                self.remove_file(workbook)
+                shutil.rmtree(page_directory, ignore_errors=True)
 
     def finish(self, future, user_id, job_id, folder):
         try:
@@ -285,6 +390,10 @@ class JobStore:
         return candidate if candidate.resolve().parent == self.workbooks.resolve() else None
 
     def read_workbook(self, user_id, job_id):
+        with self.job_lock(job_id):
+            return self.read_workbook_locked(user_id, job_id)
+
+    def read_workbook_locked(self, user_id, job_id):
         with self.connection() as connection:
             row = connection.execute("""
                 SELECT workbook_name, quantity, mode, model_key FROM ai_quote_jobs
@@ -300,7 +409,60 @@ class JobStore:
             return contents, f"线束{kind}-内部复核-{row['quantity']}件-{row['model_key']}.xlsx"
         return None
 
+    def revise(self, user_id, job_id, payload, fallback_settings):
+        with self.job_lock(job_id):
+            with self.connection() as connection:
+                row = connection.execute(
+                    'SELECT * FROM ai_quote_jobs WHERE id = ? AND user_id = ?', (job_id, user_id),
+                ).fetchone()
+            if not row:
+                raise pipeline.QuoteError('未找到该拆图任务。', 404)
+            if row['status'] != 'completed':
+                raise pipeline.QuoteError('只有已完成的拆图任务可以修订。', 409)
+            if not (workbook := self.workbook_path(row['workbook_name'], job_id)):
+                raise pipeline.QuoteError('该任务的工作簿路径无效。', 409)
+            settings = json.loads(row['settings_json']) if row['settings_json'] else fallback_settings()
+            original = json.loads(row['result_json'])
+            original['revisionCount'] = row['revision_count']
+            if row['meta_json']:
+                original.update(json.loads(row['meta_json']))
+            pages = sorted((self.pages / job_id).glob('page-*.png'))
+            result, contents = pipeline.rebuild_quote(payload, original, pages, settings, self.extended_rates())
+            revision = result['revisionCount']
+            temporary = workbook.with_suffix(f'.revision-{revision}.tmp')
+            backup = workbook.with_suffix(f'.revision-{revision}.bak')
+            replaced = False
+            try:
+                temporary.write_bytes(contents)
+                if workbook.exists():
+                    os.link(workbook, backup)
+                with self.connection() as connection:
+                    updated = connection.execute("""
+                        UPDATE ai_quote_jobs SET title = ?, quantity = ?, result_json = ?, revision_count = ?,
+                            updated_at = ?, settings_json = ?
+                        WHERE id = ? AND user_id = ? RETURNING *
+                    """, (result['title'], result['quantity'], json.dumps(result, ensure_ascii=False),
+                          revision, now(), json.dumps(settings), job_id, user_id)).fetchone()
+                    os.replace(temporary, workbook)
+                    replaced = True
+            except Exception:
+                if replaced:
+                    if backup.exists():
+                        os.replace(backup, workbook)
+                    else:
+                        self.remove_file(workbook)
+                self.remove_file(backup)
+                raise
+            finally:
+                self.remove_file(temporary)
+            self.remove_file(backup)
+            return serialize(updated, detail=True)
+
     def delete(self, user_id, job_id):
+        with self.job_lock(job_id):
+            return self.delete_locked(user_id, job_id)
+
+    def delete_locked(self, user_id, job_id):
         with self.connection() as connection:
             row = connection.execute("""
                 DELETE FROM ai_quote_jobs WHERE id = ? AND user_id = ?
@@ -316,18 +478,17 @@ class JobStore:
     def prune(self, user_id):
         with self.connection() as connection:
             rows = connection.execute("""
-                DELETE FROM ai_quote_jobs WHERE user_id = ? AND id IN (
-                    SELECT id FROM ai_quote_jobs WHERE user_id = ? AND status NOT IN ('queued', 'running')
-                    ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 50
-                ) RETURNING id, workbook_name
-            """, (user_id, user_id)).fetchall()
+                SELECT id FROM ai_quote_jobs WHERE user_id = ? AND status NOT IN ('queued', 'running')
+                ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 50
+            """, (user_id,)).fetchall()
         for row in rows:
-            self.remove_workbook(row)
+            self.delete(user_id, row['id'])
 
     def remove_workbook(self, row):
         path = self.workbook_path(row['workbook_name'], row['id'])
         if path:
             self.remove_file(path)
+        shutil.rmtree(self.pages / row['id'], ignore_errors=True)
 
     @staticmethod
     def remove_file(path):
