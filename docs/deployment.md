@@ -45,13 +45,14 @@ npm run deploy:publish -- $releaseId --verify-only
 
 `npm run build` 仍包含 `tsc -b` 和 Vite 构建。部署预检在 `typecheck` 阶段完成应用类型检查，再调用 `build:frontend` 生成 Vite 产物，省去第二次 `tsc -b`。
 
-### AI 拆图报价接口网关与发布记录（2026-12-15）
+### 2026-12-15 迁站与 AI 拆图报价发布记录
 
+- **站点迁移与定时任务交接**：`https://designer.wltlink.com` 已完成从旧宝塔到新纯静态站点的迁移并切换正式域名 DNS（共用原有 Supabase 正式数据库，全程未迁库、未清空数据）。新站已完整保留 SPA 路由、3D 模型（`/model-engine/`）与 DWG（`/libredwg/`）WASM MIME、公开询价代理（`/api/quote-request/{prepare,upload,finalize}` 限流与日志告警）以及 AI 拆图反向代理；旧站 `designer-quote-request.timer` 定时清理任务已停用并交接至新站运行（避免双跑），旧宝塔站点短期保留作热回退兜底。
 - **网关契约**：线上 Nginx 对 `/api/ai-quote` 仅放行**无查询参数的 `POST`** 请求（非 `POST` 返回 `405`，携带 `?` 参数返回 `400`）。浏览器端上传图纸使用 multipart `POST /api/ai-quote`，列表/详情/下载/取消/删除/修订/扩展工价维护统一使用无查询参数 JSON `POST /api/ai-quote`（`{"action": "..."}`）。本地 `vite.config.ts` 的 `guardAiQuoteDevProxy` 插件已镜像上述限制，开发期即可提前暴露违规请求。
-- **发布基线**：已同步发布 AI 拆图报价 P0（异步任务、细粒度渲染锁、本地 SQLite 历史与等待体验）与 P1（物料库查价、页面在线修订重算、非标扩展工价维护）至 `https://designer.wltlink.com`（线上生效提交 `dev@b4bbba5`），公网抽检首页、`/ai-quote`、`/request-quote` 均返回 `200`，无查询参数 `POST /api/ai-quote` 全部操作均正常抵达后端返回 `401`，服务错误计数为 `0`。后续工作流优化提交 `dev@b574b0e` 补齐了 ESLint 缓存与本地代理守卫。
+- **发布基线**：已先后完成 SHUAI API 双模型与 7 档推理强度（默认 `high`）、AI 拆图报价 P0（异步任务、细粒度渲染锁、本地 SQLite 历史与等待体验）与 P1（物料库查价、页面在线修订重算、非标扩展工价维护）至 `https://designer.wltlink.com`（线上生效提交 `dev@b4bbba5`），公网抽检首页、`/ai-quote`、`/request-quote` 均返回 `200`，无查询参数 `POST /api/ai-quote` 返回 `401`，公开询价空请求返回 `400`，服务错误计数为 `0`。后续工作流优化提交 `dev@b574b0e` 补齐了 ESLint 缓存与本地代理守卫。
 - **运维备注**：若宿主机 systemd 单元启用了只读文件系统且尚未配置 `StateDirectory=wire-harness-ai-quote`，AI 拆图服务会自动降级至系统临时目录运行；建议由管理员在 systemd 单元补充该配置以跨宿主机重启持久保留历史记录与自定义扩展工价。
 
-## 已确认的连接配置
+## 旧服务器历史连接配置（2026-12-15 迁站前归档，已停用远端发布）
 
 | 配置 | 值 |
 | --- | --- |

@@ -86,6 +86,14 @@
 
    生产 Nginx 仅放行无查询参数的 `POST /api/ai-quote`（非 `POST` 返回 `405`，携带 `?` 查询字符串返回 `400`），浏览器端所有上传与任务/工价操作均通过无查询参数 `POST`（multipart 表单或 JSON Body `action`）完成。前端开发模式由 `vite.config.ts` 的 `guardAiQuoteDevProxy` 插件镜像同一限制并精确代理 `^/api/ai-quote$` 到 `localhost:5199`，便于在开发期提前暴露网关不兼容问题。上线后可用登录的工程师或管理员账号验证提交、轮询、修订、扩展工价维护与工作簿下载。
 
+## 本地开发与一键启动
+
+Windows 开发机可直接双击项目根目录的 [`启动线束设计系统.cmd`](../../启动线束设计系统.cmd)（底层执行 [`scripts/start-local-system.ps1`](../../scripts/start-local-system.ps1)）：
+
+1. 首次运行会自动检查 Node.js、npm、Python 与 `server/ai_quote/requirements.txt` 依赖，并从 [`scripts/ai-quote.env.example`](../../scripts/ai-quote.env.example) 在项目根目录生成受 `.gitignore` 忽略的 `.env.ai-quote.local`；
+2. `.env.ai-quote.local` 仅保存 AI 拆图服务所需的 9 个运行变量（与线上服务端独立环境文件一一对应，避免与根目录 `.env` 中高权限 Supabase 管理密钥混放）；留空 `SUPABASE_URL` / `SUPABASE_PUBLISHABLE_KEY` 时会自动复用根目录 `.env` 的公开 `VITE_SUPABASE_*` 配置；
+3. 脚本会将该配置仅注入本地 `5199` 后端子进程（不写入系统环境变量、不向前端进程透传），依次拉起 `127.0.0.1:5199` 与 `localhost:5173`，完成后端/页面/代理三项连通性检查后自动打开 `http://localhost:5173/ai-quote`；也支持传入 `-CheckOnly -NoPause` 做只读依赖与脱敏配置核验。
+
 ## 首轮模型验证
 
 先取得获准外发的历史线束图纸和人工确认版 BOM、工艺与实际询价记录，建立固定的脱敏对照集。统计物料及用量、关键规格、工序、图文冲突和工程疑点的识别准确率，以及耗时和费用。记录模型 ID、日期、页码和人工修订。运行 `python -B -m unittest server.ai_quote.test_quote` 使用模拟 API 响应验证权限、流程和 Excel，不能替代模型实测。

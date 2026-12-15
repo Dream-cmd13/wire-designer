@@ -49,7 +49,7 @@ npm run build
 - **异步任务与并发**：提交后先校验并渲染图页（仅 PyMuPDF 渲染持有短锁），随即返回 `202` 由后台线程池并发调用模型与生成工作簿；任务进度、实时耗时与最近 50 条历史记录持久化保存在服务本地 SQLite，刷新或切换页面后自动恢复，支持主动取消、重复下载 Excel 与删除历史。
 - **系统物料查库匹配**：提交时按调用人权限分页读取 `catalog_items` 与 `material_prices`，实行 A 级精确型号匹配与 B 级强规格唯一匹配，命中即带出系统采购价；未命中或存在歧义时按模式回退 C 级 AI 估价或待采购询价。
 - **在线修订与非标扩展工价维护**：已完成复核稿支持在页面内原地修改数量、成品长度、物料、工序及确认/移除工程疑点，提交后由服务端重算单价/总价并重新生成含原图的 Excel；20 项非标扩展工价支持在页面抽屉内搜索、增删改与一键恢复默认基线。
-- **网关约定**：全部浏览器请求均走无查询参数的 `POST /api/ai-quote`（上传用 multipart，其余操作用 JSON Body `action`），`vite.config.ts` 在开发模式镜像同一网关限制。详见 [AI 拆图报价服务说明](server/ai_quote/README.md)。
+- **网关约定与本地联调**：全部浏览器请求均走无查询参数的 `POST /api/ai-quote`（上传用 multipart，其余操作用 JSON Body `action`），`vite.config.ts` 在开发模式镜像同一网关限制。Windows 本地联调可直接双击根目录 `启动线束设计系统.cmd`（配合受 `.gitignore` 忽略的 `.env.ai-quote.local`）一键启动 `5199` 后端与 `5173` 前端并自动校验连通性。详见 [AI 拆图报价服务说明](server/ai_quote/README.md)。
 
 ## DWG 图纸页（`/dwg-viewer`）
 
