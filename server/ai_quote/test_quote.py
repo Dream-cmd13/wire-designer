@@ -2,6 +2,10 @@ import base64
 import io
 import json
 import os
+import sqlite3
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -10,7 +14,8 @@ import httpx
 import openpyxl
 from PIL import Image
 
-from server.ai_quote.app import app, busy
+from server.ai_quote.app import app, reset_store
+from server.ai_quote.jobs import JobStore, RESTART_ERROR
 from server.ai_quote.pipeline import BASELINE
 
 
@@ -51,11 +56,22 @@ class QuoteTest(TestCase):
         self.enterContext(patch('httpx.Client', side_effect=lambda **kwargs: client(
             transport=httpx.MockTransport(self.database), **kwargs)))
         self.model = self.enterContext(patch('httpx.post', side_effect=self.respond))
+        self.directory = Path(self.enterContext(TemporaryDirectory()))
+        self.store = JobStore(self.directory)
+        reset_store(self.store)
+        self.addCleanup(reset_store)
+        self.settings_reads = 0
 
     def database(self, request):
+        if request.url.path == '/auth/v1/user':
+            token = request.headers['authorization'].removeprefix('Bearer ')
+            if token == 'expired':
+                return httpx.Response(403)
+            return httpx.Response(200, json={'id': token})
         if request.url.path == '/rest/v1/rpc/current_app_role':
             return httpx.Response(200, json=self.role)
         self.assertEqual(request.url.path, '/rest/v1/pricing_settings')
+        self.settings_reads += 1
         settings = {**BASELINE['formulaDefaults'], 'laborRates': {'裁线': '0.12'},
                     'finishingLaborRates': BASELINE['finishingByLengthMm']}
         return httpx.Response(200, json=[{'settings': settings}])
@@ -70,18 +86,32 @@ class QuoteTest(TestCase):
         return httpx.Response(200, request=httpx.Request('POST', url), json={
             'status': 'completed', 'output': [{'type': 'message', 'content': [output]}]})
 
-    def submit(self, **changes):
-        return self.client.post('/api/ai-quote', headers={'Authorization': 'Bearer test'}, data={
+    def request(self, method='GET', token='test', **query):
+        return self.client.open('/api/ai-quote', method=method, query_string=query,
+                                headers={'Authorization': f'Bearer {token}'})
+
+    def submit(self, token='test', **changes):
+        return self.client.post('/api/ai-quote', headers={'Authorization': f'Bearer {token}'}, data={
             'drawings': [image()], 'quantity': '100', 'mode': 'estimate', 'modelKey': 'gpt', **changes,
         })
 
+    def complete(self, **changes):
+        response = self.submit(**changes)
+        if response.status_code != 202:
+            return response
+        self.assertTrue(self.store.wait_for_idle())
+        return self.request(jobId=response.json['id'], token=changes.get('token', 'test'))
+
+    def download(self, job_id, token='test'):
+        return self.request(jobId=job_id, download='workbook', token=token)
+
     def test_image_only_uses_system_rates_and_rounds_unit_first(self):
-        result = self.submit()
+        result = self.complete()
         self.assertEqual(result.status_code, 200, result.json.get('error'))
-        self.assertEqual(result.json['totals'], {'unitPrice': '2.58', 'totalPrice': '258.00'})
-        self.assertEqual(result.json['labor'][0]['rate'], 0.12)
-        self.assertEqual(result.json['materials'][0]['confidence'], 'C')
-        book = openpyxl.load_workbook(io.BytesIO(base64.b64decode(result.json['workbook'])))
+        self.assertEqual(result.json['result']['totals'], {'unitPrice': '2.58', 'totalPrice': '258.00'})
+        self.assertEqual(result.json['result']['labor'][0]['rate'], 0.12)
+        self.assertEqual(result.json['result']['materials'][0]['confidence'], 'C')
+        book = openpyxl.load_workbook(io.BytesIO(self.download(result.json['id']).data))
         self.assertEqual(len(book['原始图纸']._images), 1)
         text = [cell.value for row in book.worksheets[0] for cell in row]
         self.assertIn("'=1+1", text)
@@ -94,7 +124,7 @@ class QuoteTest(TestCase):
     def test_admin_pdf_and_notes_keep_conflicts_in_workbook(self):
         self.role = 'admin'
         self.result['questions'] = ['图纸和备注长度不一致']
-        result = self.submit(drawings=[pdf(2), image()], notes='改 800 mm')
+        result = self.complete(drawings=[pdf(2), image()], notes='改 800 mm')
         self.assertEqual(result.status_code, 200, result.json.get('error'))
         body = self.model.call_args.kwargs['json']
         self.assertEqual(body['model'], 'gpt-test')
@@ -102,8 +132,8 @@ class QuoteTest(TestCase):
         content = body['input'][0]['content']
         self.assertIn('改 800 mm', content[0]['text'])
         self.assertEqual(len(content), 4)
-        self.assertIsNone(result.json['totals'])
-        book = openpyxl.load_workbook(io.BytesIO(base64.b64decode(result.json['workbook'])))
+        self.assertIsNone(result.json['result']['totals'])
+        book = openpyxl.load_workbook(io.BytesIO(self.download(result.json['id']).data))
         self.assertEqual(len(book['原始图纸']._images), 3)
         self.assertIn('补充要求：改 800 mm', [cell.value for row in book.worksheets[0] for cell in row])
         self.assertEqual(sum(cell.value == '待核价' for row in book.worksheets[1] for cell in row), 4)
@@ -113,21 +143,21 @@ class QuoteTest(TestCase):
             for key, name in [('gemini', 'Gemini'), ('gpt', 'GPT')]:
                 with self.subTest(key=key, mode=mode):
                     self.model.reset_mock()
-                    result = self.submit(modelKey=key, mode=mode, drawings=[pdf(2)], notes='核对两页')
+                    result = self.complete(modelKey=key, mode=mode, drawings=[pdf(2)], notes='核对两页')
                     self.assertEqual(result.status_code, 200, result.json.get('error'))
                     self.model.assert_called_once()
                     label = f'{name} ({key}-test)'
-                    self.assertEqual(result.json['model'], label)
+                    self.assertEqual(result.json['result']['model'], label)
                     self.assertEqual(result.json['reasoningEffort'], 'high')
-                    book = openpyxl.load_workbook(io.BytesIO(base64.b64decode(result.json['workbook'])))
+                    book = openpyxl.load_workbook(io.BytesIO(self.download(result.json['id']).data))
                     sheet_values = [cell.value for row in book.worksheets[0] for cell in row]
                     self.assertIn(label, sheet_values)
                     self.assertIn('high', sheet_values)
                     self.assertEqual(len(book['原始图纸']._images), 2)
-                    self.assertEqual(result.json['labor'][0]['rate'], 0.12)
-                    self.assertEqual(result.json['totals'], {'unitPrice': '2.58', 'totalPrice': '258.00'}
+                    self.assertEqual(result.json['result']['labor'][0]['rate'], 0.12)
+                    self.assertEqual(result.json['result']['totals'], {'unitPrice': '2.58', 'totalPrice': '258.00'}
                                      if mode == 'estimate' else None)
-                    self.assertEqual(result.json['materials'][0]['unitPrice'], 2 if mode == 'estimate' else None)
+                    self.assertEqual(result.json['result']['materials'][0]['unitPrice'], 2 if mode == 'estimate' else None)
                     request = self.model.call_args.kwargs
                     headers = httpx.Headers(request['headers'])
                     self.assertEqual(headers['authorization'], f'Bearer mock-{key}')
@@ -157,7 +187,7 @@ class QuoteTest(TestCase):
             for effort in ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'):
                 with self.subTest(key=key, effort=effort):
                     self.model.reset_mock()
-                    result = self.submit(modelKey=key, reasoningEffort=effort)
+                    result = self.complete(modelKey=key, reasoningEffort=effort)
                     self.assertEqual(result.status_code, 200, result.json.get('error'))
                     self.assertEqual(result.json['reasoningEffort'], effort)
                     body = self.model.call_args.kwargs['json']
@@ -166,33 +196,31 @@ class QuoteTest(TestCase):
                         self.assertEqual(body['output_config'], {'effort': effort})
                     else:
                         self.assertEqual(body['reasoning'], {'effort': effort})
-                    book = openpyxl.load_workbook(io.BytesIO(base64.b64decode(result.json['workbook'])))
+                    book = openpyxl.load_workbook(io.BytesIO(self.download(result.json['id']).data))
                     self.assertIn(effort, [cell.value for row in book.worksheets[0] for cell in row])
         self.model.reset_mock()
         for invalid in ('ultra', ['low', 'high'], (io.BytesIO(b'x'), 'effort.txt')):
             with self.subTest(invalid=invalid):
-                self.assertEqual(self.submit(reasoningEffort=invalid).status_code, 400)
+                self.assertEqual(self.complete(reasoningEffort=invalid).status_code, 400)
         self.model.assert_not_called()
 
     def test_only_selected_channel_is_required(self):
         with patch.dict(os.environ, AI_QUOTE_GPT_API_KEY='', AI_QUOTE_GEMINI_AUTH='x-api-key'):
-            self.assertEqual(self.submit().status_code, 503)
+            self.assertEqual(self.complete().status_code, 503)
             self.model.assert_not_called()
-            self.assertEqual(self.submit(modelKey='gemini').status_code, 200)
+            self.assertEqual(self.complete(modelKey='gemini').status_code, 200)
             headers = httpx.Headers(self.model.call_args.kwargs['headers'])
             self.assertEqual(headers['x-api-key'], 'mock-gemini')
             self.assertNotIn('authorization', headers)
         with patch.dict(os.environ, AI_QUOTE_GEMINI_ENDPOINT='http://example.invalid'):
-            self.assertEqual(self.submit(modelKey='gemini').status_code, 503)
-            self.assertEqual(self.submit().status_code, 200)
+            self.assertEqual(self.complete(modelKey='gemini').status_code, 503)
+            self.assertEqual(self.complete().status_code, 200)
         self.assertEqual(self.model.call_count, 2)
 
-    def test_invalid_selection_and_busy_do_not_call_model(self):
+    def test_invalid_selection_does_not_call_model(self):
         for key in (None, '', 'unknown', ['gpt', 'gemini'], ['gpt', 'gpt']):
             with self.subTest(key=key):
-                self.assertEqual(self.submit(modelKey=key).status_code, 400)
-        with busy:
-            self.assertEqual(self.submit(modelKey='gemini').status_code, 429)
+                self.assertEqual(self.complete(modelKey=key).status_code, 400)
         self.model.assert_not_called()
 
     def test_upstream_failures_do_not_retry_or_return_raw_errors(self):
@@ -204,8 +232,8 @@ class QuoteTest(TestCase):
                 with self.subTest(key=key, status=status):
                     self.model.reset_mock()
                     self.model.side_effect = [failure]
-                    result = self.submit(modelKey=key)
-                    self.assertEqual(result.status_code, status)
+                    result = self.complete(modelKey=key)
+                    self.assertEqual(result.json['status'], 'failed')
                     self.assertNotIn('private detail', result.json['error'])
                     self.assertNotIn('workbook', result.json)
                     self.model.assert_called_once()
@@ -221,8 +249,8 @@ class QuoteTest(TestCase):
                     body['status'] = 'incomplete'
                 self.model.reset_mock()
                 self.model.side_effect = [httpx.Response(200, json=body, request=request)]
-                result = self.submit(modelKey=key)
-                self.assertEqual(result.status_code, 502)
+                result = self.complete(modelKey=key)
+                self.assertEqual(result.json['status'], 'failed')
                 self.assertNotIn('workbook', result.json)
                 self.model.assert_called_once()
 
@@ -237,8 +265,8 @@ class QuoteTest(TestCase):
                     del body[field]
                 self.model.reset_mock()
                 self.model.side_effect = [httpx.Response(200, json=body, request=response.request)]
-                result = self.submit(modelKey=key)
-                self.assertEqual(result.status_code, 502)
+                result = self.complete(modelKey=key)
+                self.assertEqual(result.json['status'], 'failed')
                 self.assertNotIn('workbook', result.json)
                 self.assertNotIn('private detail', result.json['error'])
                 self.model.assert_called_once()
@@ -246,42 +274,263 @@ class QuoteTest(TestCase):
     def test_inconsistent_usage_rejected_for_both_models(self):
         self.result['bomItems'][0]['cutQty'] = 0.2
         for key in ('gemini', 'gpt'):
-            self.assertEqual(self.submit(modelKey=key).status_code, 422)
+            self.assertEqual(self.complete(modelKey=key).json['status'], 'failed')
 
     def test_bom_only(self):
-        result = self.submit(mode='bom')
-        self.assertIsNone(result.json['materials'][0]['unitPrice'])
-        self.assertIsNone(result.json['totals'])
+        result = self.complete(mode='bom')
+        self.assertIsNone(result.json['result']['materials'][0]['unitPrice'])
+        self.assertIsNone(result.json['result']['totals'])
 
     def test_missing_prices(self):
         self.result['bomItems'][0]['unitPrice'] = None
-        result = self.submit()
-        self.assertIsNone(result.json['totals'])
+        result = self.complete()
+        self.assertIsNone(result.json['result']['totals'])
 
     def test_long_wire(self):
         self.result['lengthMm'] = 5100
-        result = self.submit()
-        self.assertIsNone(result.json['totals'])
-        self.assertIn('5 米', result.json['questions'][0])
+        result = self.complete()
+        self.assertIsNone(result.json['result']['totals'])
+        self.assertIn('5 米', result.json['result']['questions'][0])
 
     def test_model_cannot_set_local_file_paths(self):
         self.result['sources'] = [{'path': 'not-allowed'}]
-        self.assertEqual(self.submit().status_code, 422)
+        self.assertEqual(self.complete().json['status'], 'failed')
 
     def test_anonymous_and_sales_denied(self):
         self.assertEqual(self.client.post('/api/ai-quote').status_code, 401)
         self.role = 'sales'
-        self.assertEqual(self.submit().status_code, 403)
+        self.assertEqual(self.complete().status_code, 403)
         self.model.assert_not_called()
 
     def test_rejects_too_many_pages(self):
-        self.assertEqual(self.submit(drawings=[pdf(7)]).status_code, 422)
+        self.assertEqual(self.complete(drawings=[pdf(7)]).status_code, 422)
         self.model.assert_not_called()
 
     def test_rejects_invalid_files(self):
-        self.assertEqual(self.submit(drawings=[(io.BytesIO(b'bad'), 'bad.png')]).status_code, 422)
+        self.assertEqual(self.complete(drawings=[(io.BytesIO(b'bad'), 'bad.png')]).status_code, 422)
+        self.model.assert_not_called()
+
+    def test_rejects_encrypted_pdf_without_creating_history(self):
+        with fitz.open() as doc:
+            doc.new_page()
+            encrypted = doc.tobytes(encryption=fitz.PDF_ENCRYPT_AES_256, user_pw='example')
+        response = self.submit(drawings=[(io.BytesIO(encrypted), '加密.pdf')])
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(self.request().json, {'jobs': []})
+        self.assertEqual(list(self.store.pending.iterdir()), [])
         self.model.assert_not_called()
 
     def test_requires_drawing(self):
-        self.assertEqual(self.submit(drawings=[], notes='仅文字').status_code, 400)
+        self.assertEqual(self.complete(drawings=[], notes='仅文字').status_code, 400)
         self.model.assert_not_called()
+
+    def test_async_workers_overlap_and_enforce_active_quotas(self):
+        entered = {key: Event() for key in ('gpt', 'gemini')}
+        release = Event()
+        self.store.active_limit = 2
+        self.store.user_limit = 1
+
+        def blocking(url, **kwargs):
+            entered['gpt' if 'gpt.invalid' in url else 'gemini'].set()
+            self.assertTrue(release.wait(10))
+            return self.respond(url, **kwargs)
+
+        self.model.side_effect = blocking
+        try:
+            first = self.submit()
+            self.assertEqual(first.status_code, 202)
+            self.assertEqual(first.json['status'], 'queued')
+            self.assertEqual(first.json['pageCount'], 1)
+            self.assertIsNone(first.json['result'])
+            self.assertTrue(entered['gpt'].wait(5))
+            first_id = first.json['id']
+            analyzing = self.request(jobId=first_id).json
+            self.assertEqual(analyzing['stage'], 'analyzing')
+            self.assertIsNotNone(analyzing['startedAt'])
+            self.assertEqual(self.submit().status_code, 429)
+            second = self.submit(token='other', modelKey='gemini')
+            self.assertEqual(second.status_code, 202)
+            self.assertTrue(entered['gemini'].wait(5))
+            self.assertEqual(self.submit(token='third').status_code, 429)
+            self.assertEqual(self.download(first_id).status_code, 404)
+            self.assertEqual(self.request(method='DELETE', jobId=first_id).status_code, 409)
+        finally:
+            release.set()
+        self.assertTrue(self.store.wait_for_idle())
+        self.assertEqual(self.model.call_count, 2)
+        self.assertEqual(self.request(jobId=first_id).json['status'], 'completed')
+        self.assertEqual(self.request(token='other', jobId=second.json['id']).json['status'], 'completed')
+        self.assertEqual(list(self.store.pending.iterdir()), [])
+
+    def test_download_and_history_are_scoped_to_verified_user(self):
+        job = self.complete()
+        job_id = job.json['id']
+        self.assertEqual(job.json['status'], 'completed')
+        self.assertNotIn('workbook', job.json['result'])
+        self.assertEqual(self.request().json['jobs'][0]['id'], job_id)
+        self.assertNotIn('result', self.request().json['jobs'][0])
+        self.assertEqual(self.request(token='other').json, {'jobs': []})
+        self.assertEqual(self.request(jobId=job_id, token='other').status_code, 404)
+        self.assertEqual(self.download(job_id, token='other').status_code, 404)
+        self.assertEqual(self.request(method='POST', action='cancel', jobId=job_id, token='other').status_code, 404)
+        self.assertEqual(self.request(method='DELETE', jobId=job_id, token='other').status_code, 404)
+        self.assertEqual(self.request(token='expired').status_code, 401)
+        response = self.download(job_id)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.mimetype, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        self.assertIn("filename*=UTF-8''%E7%BA%BF", response.headers['Content-Disposition'])
+        self.assertEqual(response.headers['Cache-Control'], 'private, no-store')
+        self.assertEqual(self.settings_reads, 1)
+        with self.store.connection() as connection:
+            connection.execute("UPDATE ai_quote_jobs SET workbook_name = '../jobs.db' WHERE id = ?", (job_id,))
+        self.assertEqual(self.download(job_id).status_code, 404)
+        with self.store.connection() as connection:
+            connection.execute("UPDATE ai_quote_jobs SET workbook_name = ? WHERE id = ?", (f'{job_id}.xlsx', job_id))
+        self.assertEqual(self.request(method='DELETE').status_code, 400)
+        self.assertEqual(self.request(method='DELETE', jobId=job_id).json, {'deleted': True})
+        self.assertEqual(self.request(jobId=job_id).status_code, 404)
+        self.assertEqual(list(self.store.workbooks.iterdir()), [])
+
+    def test_cancel_queued_and_running_without_extracting_or_retaining_workbooks(self):
+        self.store.close()
+        with patch.dict(os.environ, AI_QUOTE_MAX_CONCURRENT_JOBS='1'):
+            self.store = JobStore(self.directory)
+            reset_store(self.store)
+        entered = Event()
+        release = Event()
+
+        def blocking(url, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(10))
+            return self.respond(url, **kwargs)
+
+        self.model.side_effect = blocking
+        with patch('server.ai_quote.pipeline.build_quote') as build:
+            try:
+                running = self.submit()
+                self.assertTrue(entered.wait(5))
+                queued = self.submit()
+                for job in (queued, running):
+                    job_id = job.json['id']
+                    cancelled = self.request(method='POST', jobId=job_id, action='cancel')
+                    self.assertEqual(cancelled.json['status'], 'cancelled')
+                    self.assertIsNotNone(cancelled.json['finishedAt'])
+                self.assertEqual(self.request(method='DELETE', jobId=running.json['id']).status_code, 200)
+                self.assertEqual(self.settings_reads, 2)
+            finally:
+                release.set()
+            self.assertTrue(self.store.wait_for_idle())
+            build.assert_not_called()
+        self.model.assert_called_once()
+        self.assertEqual(self.request(jobId=queued.json['id']).json['status'], 'cancelled')
+        self.assertEqual(list(self.store.pending.iterdir()), [])
+        self.assertEqual(list(self.store.workbooks.iterdir()), [])
+
+    def test_cancel_during_build_discards_workbook_and_preserves_cancelled_state(self):
+        entered = Event()
+        release = Event()
+
+        def build(*_args):
+            entered.set()
+            self.assertTrue(release.wait(10))
+            return {'title': '不应保留'}, b'workbook'
+
+        with patch('server.ai_quote.pipeline.build_quote', side_effect=build):
+            try:
+                job_id = self.submit().json['id']
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(self.request(jobId=job_id).json['stage'], 'building')
+                self.assertEqual(self.request(method='POST', jobId=job_id, action='cancel').status_code, 200)
+            finally:
+                release.set()
+            self.assertTrue(self.store.wait_for_idle())
+        job = self.request(jobId=job_id).json
+        self.assertEqual(job['status'], 'cancelled')
+        self.assertIsNone(job['result'])
+        self.assertEqual(list(self.store.workbooks.iterdir()), [])
+
+    def test_startup_marks_active_rows_failed_and_removes_abandoned_files(self):
+        completed = self.complete().json
+        self.store.close()
+        abandoned = self.store.pending / 'ai_quote_abandoned'
+        abandoned.mkdir()
+        (abandoned / 'page-0.png').touch()
+        with self.store.connection() as connection:
+            for job_id, state in [('queued-id', 'queued'), ('running-id', 'running')]:
+                connection.execute("""
+                    INSERT INTO ai_quote_jobs (id, user_id, title, file_names_json, page_count,
+                      notes, quantity, mode, model_key, model_label, reasoning_effort,
+                      status, stage, created_at, updated_at)
+                    VALUES (?, 'test', '中断任务', '[]', 1, '', 100, 'estimate', 'gpt',
+                      'GPT', 'high', ?, 'queued', '2000-01-01', '2000-01-01')
+                """, (job_id, state))
+                (self.store.workbooks / f'{job_id}.tmp').touch()
+        reset_store(JobStore(self.directory))
+        for job_id in ('queued-id', 'running-id'):
+            job = self.request(jobId=job_id).json
+            self.assertEqual((job['status'], job['stage'], job['error']), ('failed', 'failed', RESTART_ERROR))
+            self.assertIsNotNone(job['finishedAt'])
+        self.assertEqual(self.request(jobId=completed['id']).json['status'], 'completed')
+        self.assertEqual(self.download(completed['id']).status_code, 200)
+        self.assertEqual(list(self.store.pending.iterdir()), [])
+        self.assertEqual(list(self.store.workbooks.glob('*.tmp')), [])
+        self.model.assert_called_once()
+
+    def test_readonly_state_directory_uses_fallback_and_limits_worker_count(self):
+        initialize = JobStore.initialize
+        preferred = self.directory / 'configured'
+
+        def readonly(store):
+            if store.directory == preferred:
+                error = sqlite3.OperationalError('read-only state directory')
+                error.sqlite_errorcode = sqlite3.SQLITE_READONLY_DIRECTORY
+                raise error
+            initialize(store)
+
+        with patch.dict(os.environ, AI_QUOTE_DATA_DIR=str(preferred),
+                        STATE_DIRECTORY=str(self.directory / 'systemd'), AI_QUOTE_MAX_CONCURRENT_JOBS='99'), \
+                patch.object(JobStore, 'initialize', readonly), \
+                patch('server.ai_quote.jobs.tempfile.gettempdir', return_value=str(self.directory)), \
+                self.assertLogs('server.ai_quote.jobs', level='WARNING'):
+            fallback = JobStore()
+        self.addCleanup(fallback.close)
+        self.assertEqual(fallback.directory, self.directory / 'wire-harness-ai-quote')
+        self.assertEqual(fallback.worker_count, 8)
+        self.assertTrue((fallback.directory / 'jobs.db').is_file())
+
+    def test_idle_wait_includes_pruning_and_cleanup(self):
+        entered = Event()
+        release = Event()
+        prune = self.store.prune
+
+        def blocking_prune(user_id):
+            entered.set()
+            self.assertTrue(release.wait(10))
+            prune(user_id)
+
+        with self.store.connection() as connection:
+            for index in range(50):
+                name = f'old-{index}.xlsx'
+                connection.execute("""
+                    INSERT INTO ai_quote_jobs (id, user_id, title, file_names_json, page_count,
+                      notes, quantity, mode, model_key, model_label, reasoning_effort,
+                      status, stage, workbook_name, created_at, updated_at)
+                    VALUES (?, 'test', '旧任务', '[]', 1, '', 100, 'estimate', 'gpt',
+                      'GPT', 'high', 'completed', 'completed', ?, ?, '2000-01-01')
+                """, (f'old-{index}', name, f'2000-01-01T00:00:{index:02d}'))
+                (self.store.workbooks / name).touch()
+
+        with patch.object(self.store, 'prune', side_effect=blocking_prune):
+            try:
+                job_id = self.submit().json['id']
+                self.assertTrue(entered.wait(5))
+                self.assertFalse(self.store.wait_for_idle(timeout=0.01))
+            finally:
+                release.set()
+            self.assertTrue(self.store.wait_for_idle())
+        jobs = self.request(limit=120).json['jobs']
+        self.assertEqual(len(jobs), 50)
+        self.assertEqual(jobs[0]['id'], job_id)
+        self.assertEqual(self.request(jobId='old-0').status_code, 404)
+        self.assertFalse((self.store.workbooks / 'old-0.xlsx').exists())
+        self.assertEqual(list(self.store.pending.iterdir()), [])

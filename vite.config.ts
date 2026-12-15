@@ -41,7 +41,7 @@ function dropDuplicateLibredwgWasm(): Plugin {
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, __dirname, ['VITE_SUPABASE_URL', 'QUOTE_REQUEST_FORWARD_SECRET']);
   const proxy: Record<string, string | ProxyOptions> = { '/api/dwg/edit': 'http://127.0.0.1:5198' };
-  proxy['^/api/ai-quote$'] = 'http://127.0.0.1:5199';
+  proxy['^/api/ai-quote(\\?.*)?$'] = 'http://127.0.0.1:5199';
   if (env.VITE_SUPABASE_URL && env.QUOTE_REQUEST_FORWARD_SECRET) {
     proxy['^/api/quote-request/(prepare|upload|finalize)$'] = {
       target: env.VITE_SUPABASE_URL,

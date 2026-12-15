@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import type { AiQuoteResult } from '@/lib/aiQuote';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { listAiQuoteJobs, type AiQuoteJobDetail, type AiQuoteResult } from '@/lib/aiQuote';
 import AiQuotePage from '@/pages/AiQuotePage';
 
 vi.mock('@/lib/supabaseClient', () => ({ supabase: { auth: { getSession: async () => ({
@@ -9,194 +9,285 @@ vi.mock('@/lib/supabaseClient', () => ({ supabase: { auth: { getSession: async (
 }) } } }));
 afterEach(() => {
   cleanup();
-  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
+
+const workbookMime = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+const result: AiQuoteResult = {
+  title: '产品 001', model: 'Gemini · gemini-test', reasoningEffort: 'high', quantity: 350, pricing: true,
+  questions: ['核实端子'], materials: [], labor: [], totals: null,
+};
+
+function job(overrides: Partial<AiQuoteJobDetail> = {}): AiQuoteJobDetail {
+  return {
+    id: 'job-1', title: '线束.pdf', fileNames: ['线束.pdf'], pageCount: 3, quantity: 350,
+    mode: 'estimate', modelKey: 'gemini', modelLabel: result.model, reasoningEffort: 'high',
+    status: 'running', stage: 'analyzing', notes: '', error: null, result: null,
+    createdAt: '2026-12-15T00:00:00.000Z', startedAt: '2026-12-15T00:00:02.000Z',
+    finishedAt: null, updatedAt: '2026-12-15T00:00:02.000Z', ...overrides,
+  };
+}
+
+function completed(overrides: Partial<AiQuoteJobDetail> = {}) {
+  return job({
+    title: result.title, status: 'completed', stage: 'completed', result,
+    finishedAt: '2026-12-15T00:00:14.000Z', updatedAt: '2026-12-15T00:00:14.000Z', ...overrides,
+  });
+}
+
+function mockApi(handler: (query: URLSearchParams, init: RequestInit) => Response | Promise<Response>) {
+  const fetchMock = vi.fn(async (url: string, init: RequestInit) => {
+    expect(url.split('?')[0]).toBe('/api/ai-quote');
+    expect(init).toMatchObject({ cache: 'no-store', redirect: 'error', headers: { Authorization: 'Bearer example' } });
+    return handler(new URLSearchParams(url.split('?')[1]), init);
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  return fetchMock;
+}
+
+function deferredResponse() {
+  let resolve!: (response: Response) => void;
+  const promise = new Promise<Response>(finish => { resolve = finish; });
+  return { promise, resolve };
+}
 
 function upload(name: string) {
   fireEvent.change(screen.getByLabelText('上传图纸'), { target: { files: [new File(['file'], name)] } });
 }
 
-function quoteResponse(overrides: Partial<AiQuoteResult> = {}) {
-  return Response.json({
-    title: '产品 001', model: 'Gemini · gemini-mock-id', reasoningEffort: 'high', quantity: 350, pricing: true,
-    questions: ['核实端子'], materials: [], labor: [], totals: null, workbook: 'YWJj',
-    ...overrides,
-  });
+function getForm() {
+  return {
+    submit: screen.getByRole<HTMLButtonElement>('button', { name: '开始拆图报价' }),
+    model: screen.getByRole<HTMLSelectElement>('combobox', { name: '分析模型' }),
+    mode: screen.getByRole<HTMLSelectElement>('combobox', { name: '报价模式' }),
+    effort: screen.getByRole<HTMLSelectElement>('combobox', { name: /推理强度/ }),
+    quantity: screen.getByRole<HTMLInputElement>('spinbutton'),
+    notes: screen.getByRole<HTMLTextAreaElement>('textbox'),
+  };
 }
 
-it.each([
-  ['gemini', 'Gemini', 'estimate', ''],
-  ['gemini', 'Gemini', 'bom', 'B 端只压接不插壳'],
-  ['gpt', 'GPT', 'estimate', 'B 端只压接不插壳'],
-  ['gpt', 'GPT', 'bom', ''],
-])('submits %s with %s and %s, and retains the input after review', async (modelKey, modelLabel, mode, notes) => {
-  const model = `${modelLabel} · ${modelKey}-mock-id`;
-  const fetchMock = vi.fn<(path: string, request: RequestInit) => Promise<Response>>()
-    .mockResolvedValue(quoteResponse({ model, pricing: mode === 'estimate' }));
-  vi.stubGlobal('fetch', fetchMock);
+const detail = () => within(screen.getByRole('region', { name: '拆图结果' }));
+
+it('keeps the form editable during background jobs and submits two model variants with retained inputs', async () => {
+  const first = deferredResponse();
+  const jobs: AiQuoteJobDetail[] = [];
+  const forms: FormData[] = [];
+  const gemini = job({ status: 'queued', stage: 'queued', startedAt: null });
+  const gpt = job({ id: 'job-2', title: 'GPT 任务', modelKey: 'gpt', modelLabel: 'GPT · gpt-test', mode: 'bom', reasoningEffort: 'xhigh' });
+  mockApi((query, init) => {
+    if (init.method === 'POST') {
+      forms.push(init.body as FormData);
+      if (forms.length === 1) return first.promise;
+      jobs.unshift(gpt);
+      return Response.json(gpt, { status: 202 });
+    }
+    const id = query.get('jobId');
+    return Response.json(id ? jobs.find(item => item.id === id) : { jobs });
+  });
+
   render(<AiQuotePage userId="eng" />);
-  const button = screen.getByRole('button', { name: '开始拆图报价' });
-  const modelSelect = screen.getByRole<HTMLSelectElement>('combobox', { name: '分析模型' });
-  const modeSelect = screen.getByRole<HTMLSelectElement>('combobox', { name: '报价模式' });
-  const effortSelect = screen.getByRole<HTMLSelectElement>('combobox', { name: /推理强度/ });
-  const quantity = screen.getByRole<HTMLInputElement>('spinbutton');
-  const notesField = screen.getByRole<HTMLTextAreaElement>('textbox');
-  expect(button.hasAttribute('disabled')).toBe(true);
-  expect(modelSelect.value).toBe('');
-  expect(effortSelect.value).toBe('high');
-  expect(Array.from(effortSelect.options, option => option.value)).toEqual([
-    'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max',
-  ]);
-  expect(Array.from(modelSelect.options, option => option.text)).toEqual(['请选择分析模型', 'Gemini', 'GPT']);
-  expect(screen.getByText(/图纸、补充说明和订单数量将经 SHUAI API/).textContent).toContain('重新提交可能再次计费');
+  await screen.findByText('暂无拆图记录');
+  const form = getForm();
+  expect(form.submit.disabled).toBe(true);
+  expect(form.model.value).toBe('');
+  expect(Array.from(form.effort.options, option => option.value)).toEqual(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
   upload('线束.pdf');
-  expect(button.hasAttribute('disabled')).toBe(true);
-  fireEvent.submit(button.closest('form')!);
-  fireEvent.change(modelSelect, { target: { value: modelKey } });
-  fireEvent.change(modeSelect, { target: { value: mode } });
-  fireEvent.change(notesField, { target: { value: notes } });
-  fireEvent.change(quantity, { target: { value: '350' } });
-  expect(fetchMock).not.toHaveBeenCalled();
-  expect(button.hasAttribute('disabled')).toBe(false);
-  fireEvent.click(button);
-  expect(await screen.findByText('核实端子')).toBeTruthy();
-  expect(screen.getByText(`分析模型：${model}`)).toBeTruthy();
-  expect(screen.getByText('推理强度：高 (high · 默认)')).toBeTruthy();
-  expect(screen.getByText(mode === 'estimate' ? /暂不提供总价/ : /材料单价已留空/)).toBeTruthy();
-  expect(fetchMock).toHaveBeenCalledOnce();
-  const [url, init] = fetchMock.mock.calls[0];
-  expect(url).toBe('/api/ai-quote');
-  const body = init.body as FormData;
-  expect(body.getAll('modelKey')).toEqual([modelKey]);
-  expect(body.getAll('reasoningEffort')).toEqual(['high']);
-  expect(body.get('mode')).toBe(mode);
-  expect(body.get('notes')).toBe(notes);
-  expect(body.get('quantity')).toBe('350');
-  expect((body.get('drawings') as File).name).toBe('线束.pdf');
-  fireEvent.click(screen.getByRole('button', { name: '返回修改资料' }));
-  expect(screen.queryByText('核实端子')).toBeNull();
-  expect(screen.getByText('线束.pdf')).toBeTruthy();
-  expect(notesField.value).toBe(notes);
-  expect(quantity.value).toBe('350');
-  expect(modeSelect.value).toBe(mode);
-  expect(modelSelect.value).toBe(modelKey);
-  expect(effortSelect.value).toBe('high');
-  expect(fetchMock).toHaveBeenCalledOnce();
+  expect(form.submit.disabled).toBe(true);
+  fireEvent.change(form.model, { target: { value: 'gemini' } });
+  fireEvent.change(form.quantity, { target: { value: '350' } });
+  fireEvent.change(form.notes, { target: { value: '按图纸长度裁线' } });
+  expect(screen.getByText(/图纸、补充说明和订单数量将经 SHUAI API/).textContent).toContain('重新提交可能再次计费');
+  fireEvent.click(form.submit);
+  fireEvent.submit(form.submit.closest('form')!);
+  await waitFor(() => expect(forms).toHaveLength(1));
+  expect(form.submit.disabled).toBe(true);
+  expect(form.model.disabled).toBe(false);
+  jobs.unshift(gemini);
+  first.resolve(Response.json(gemini, { status: 202 }));
+  expect(await detail().findByText('等待模型识别')).toBeTruthy();
+  expect(form.submit.disabled).toBe(false);
+  expect(detail().getByText(/可安全切换其他页面或刷新浏览器/)).toBeTruthy();
+  fireEvent.change(form.model, { target: { value: 'gpt' } });
+  fireEvent.change(form.mode, { target: { value: 'bom' } });
+  fireEvent.change(form.effort, { target: { value: 'xhigh' } });
+  fireEvent.click(form.submit);
+  expect(await detail().findByRole('heading', { name: 'GPT 任务' })).toBeTruthy();
+  expect(detail().getByText('推理强度：超高 (xhigh)')).toBeTruthy();
+  expect(form.submit.disabled).toBe(false);
+  expect(forms.map(body => body.getAll('modelKey'))).toEqual([['gemini'], ['gpt']]);
+  expect(forms.map(body => body.getAll('reasoningEffort'))).toEqual([['high'], ['xhigh']]);
+  expect(forms.map(body => body.get('mode'))).toEqual(['estimate', 'bom']);
+  for (const body of forms) {
+    expect(body.get('notes')).toBe('按图纸长度裁线');
+    expect(body.get('quantity')).toBe('350');
+    expect((body.get('drawings') as File).name).toBe('线束.pdf');
+  }
 });
 
-it('locks the form during analysis and downloads the workbook for each submitted model', async () => {
-  let finishFirstRequest!: (response: Response) => void;
-  const firstResponse = new Promise<Response>(resolve => { finishFirstRequest = resolve; });
-  const fetchMock = vi.fn<(path: string, request: RequestInit) => Promise<Response>>()
-    .mockReturnValueOnce(firstResponse)
-    .mockResolvedValueOnce(quoteResponse({ model: 'GPT · gpt-mock-id', reasoningEffort: 'xhigh', pricing: false, workbook: 'ZGVm' }));
-  vi.stubGlobal('fetch', fetchMock);
-  const createObjectURL = vi.fn<(blob: Blob) => string>()
-    .mockReturnValueOnce('blob:gemini')
-    .mockReturnValueOnce('blob:gpt');
-  const revokeObjectURL = vi.fn();
+it('restores active jobs, ticks elapsed time, advances stages and refreshes terminal history', async () => {
+  const startedAt = new Date(Date.now() - 20_000).toISOString();
+  let current = job({ startedAt });
+  mockApi(query => Response.json(query.has('jobId') ? current : { jobs: [current] }));
+  render(<AiQuotePage userId="eng" />);
+  expect(await detail().findByText(/已解析 3 页/)).toBeTruthy();
+  expect(detail().getByText('00:20')).toBeTruthy();
+  expect(detail().getByRole('list', { name: '拆图进度' }).querySelector('[aria-current=step]')?.textContent).toContain('模型识别图纸');
+  current = job({ startedAt, stage: 'building', updatedAt: '2026-12-15T00:00:03.000Z' });
+  await waitFor(() => {
+    expect(detail().getByText('00:21')).toBeTruthy();
+  }, { timeout: 1800 });
+  await waitFor(() => {
+    expect(detail().getByRole('list', { name: '拆图进度' }).querySelector('[aria-current=step]')?.textContent).toContain('匹配工价与生成 Excel');
+  }, { timeout: 2500 });
+  current = completed();
+  expect(await detail().findByText('核实端子', {}, { timeout: 3000 })).toBeTruthy();
+  expect(detail().getByText('00:12')).toBeTruthy();
+  expect(screen.getByRole('button', { name: /产品 001.*已完成/ })).toBeTruthy();
+}, 10000);
+
+it('recovers from the initial list error and from an interrupted terminal detail request', async () => {
+  let failList = true;
+  let failDetail = false;
+  let current = job();
+  mockApi(query => {
+    if (query.has('jobId')) {
+      return failDetail ? Response.json({ error: '暂时无法读取任务' }, { status: 503 }) : Response.json(current);
+    }
+    return failList ? new Response(null, { status: 503 }) : Response.json({ jobs: [current] });
+  });
+  render(<AiQuotePage userId="eng" />);
+  expect(await screen.findByRole('alert')).toBeTruthy();
+  failList = false;
+  fireEvent.click(screen.getByRole('button', { name: '刷新历史记录' }));
+  expect(await detail().findByRole('button', { name: '停止等待并取消' })).toBeTruthy();
+  current = completed();
+  failDetail = true;
+  expect(await detail().findByText('暂时无法读取任务', {}, { timeout: 3500 })).toBeTruthy();
+  failDetail = false;
+  fireEvent.click(detail().getByRole('button', { name: '重试读取任务' }));
+  expect(await detail().findByText('核实端子')).toBeTruthy();
+  expect(detail().queryByRole('alert')).toBeNull();
+}, 7000);
+
+it('switches between history records and downloads with authorization, loading state and error recovery', async () => {
+  const latest = completed();
+  const failed = job({
+    id: 'failed', title: '失败样本', status: 'failed', stage: 'failed',
+    error: '模型服务响应超时。', finishedAt: '2026-12-15T00:00:15.000Z',
+  });
+  const download = deferredResponse();
+  let downloads = 0;
+  let jobs = [latest, failed];
+  mockApi((query, init) => {
+    const id = query.get('jobId');
+    if (init.method === 'DELETE') {
+      jobs = jobs.filter(item => item.id !== id);
+      return Response.json({ deleted: true });
+    }
+    if (query.get('download') === 'workbook') {
+      expect(id).toBe(latest.id);
+      downloads += 1;
+      return downloads === 1 ? download.promise : new Response('xlsx', { headers: { 'Content-Type': workbookMime } });
+    }
+    return Response.json(id ? jobs.find(item => item.id === id) : { jobs });
+  });
+  const createObjectURL = vi.fn(() => 'blob:excel');
   vi.stubGlobal('URL', class extends URL {
     static createObjectURL = createObjectURL;
-    static revokeObjectURL = revokeObjectURL;
+    static revokeObjectURL = vi.fn();
   });
-  const downloads: { filename: string; url: string }[] = [];
+  const filenames: string[] = [];
   vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
-    downloads.push({ filename: this.download, url: this.href });
+    filenames.push(this.download);
   });
-
   render(<AiQuotePage userId="eng" />);
-  upload('线束.pdf');
-  const modelSelect = screen.getByRole<HTMLSelectElement>('combobox', { name: '分析模型' });
-  const button = screen.getByRole('button', { name: '开始拆图报价' });
-  const form = button.closest('form')!;
-  fireEvent.change(modelSelect, { target: { value: 'gemini' } });
-  fireEvent.change(screen.getByRole('spinbutton'), { target: { value: '350' } });
-  fireEvent.click(button);
-  fireEvent.click(button);
-  fireEvent.submit(form);
-  expect(screen.getByRole('status').textContent).toContain('正在使用 Gemini 分析图纸');
-  expect(form.querySelector('fieldset')?.disabled).toBe(true);
-  await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
-  finishFirstRequest(quoteResponse());
-  expect(await screen.findByText('分析模型：Gemini · gemini-mock-id')).toBeTruthy();
-  fireEvent.submit(form);
-
-  function clickDownload() {
-    vi.useFakeTimers();
-    fireEvent.click(screen.getByRole('button', { name: '下载 Excel' }));
-    vi.runOnlyPendingTimers();
-    vi.useRealTimers();
-  }
-
-  clickDownload();
-  fireEvent.click(screen.getByRole('button', { name: '返回修改资料' }));
-  expect(screen.queryByRole('button', { name: '下载 Excel' })).toBeNull();
-  fireEvent.change(modelSelect, { target: { value: 'gpt' } });
-  fireEvent.change(screen.getByRole('combobox', { name: '报价模式' }), { target: { value: 'bom' } });
-  fireEvent.change(screen.getByRole('combobox', { name: /推理强度/ }), { target: { value: 'xhigh' } });
-  expect(fetchMock).toHaveBeenCalledOnce();
-  fireEvent.click(screen.getByRole('button', { name: '开始拆图报价' }));
-  expect(screen.getByRole('status').textContent).toContain('正在使用 GPT 分析图纸');
-  expect(await screen.findByText('分析模型：GPT · gpt-mock-id')).toBeTruthy();
-  expect(screen.getByText('推理强度：超高 (xhigh)')).toBeTruthy();
-  clickDownload();
-  expect(downloads).toEqual([
-    { filename: '线束估价-内部复核-350件-gemini.xlsx', url: 'blob:gemini' },
-    { filename: '线束BOM-内部复核-350件-gpt.xlsx', url: 'blob:gpt' },
-  ]);
-  const workbooks = await Promise.all(createObjectURL.mock.calls.map(([blob]) => new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(reader.error);
-    reader.readAsText(blob);
-  })));
-  expect(workbooks).toEqual(['abc', 'def']);
-  expect(fetchMock.mock.calls.map(([, init]) => (init.body as FormData).get('modelKey'))).toEqual(['gemini', 'gpt']);
-  expect(fetchMock.mock.calls.map(([, init]) => (init.body as FormData).get('reasoningEffort'))).toEqual(['high', 'xhigh']);
+  fireEvent.click(await screen.findByRole('button', { name: /失败样本.*已失败/ }));
+  expect(await detail().findByText('模型服务响应超时。')).toBeTruthy();
+  expect(detail().getByText('00:13')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: /产品 001.*已完成/ }));
+  fireEvent.click(await detail().findByRole('button', { name: '下载 Excel' }));
+  expect(detail().getByRole<HTMLButtonElement>('button', { name: '正在下载…' }).disabled).toBe(true);
+  download.resolve(Response.json({ error: '工作簿暂不可用' }, { status: 404 }));
+  expect(await detail().findByRole('alert')).toBeTruthy();
+  expect(filenames).toEqual([]);
+  fireEvent.click(detail().getByRole('button', { name: '下载 Excel' }));
+  await waitFor(() => expect(filenames).toEqual(['线束估价-内部复核-350件-gemini.xlsx']));
+  expect(createObjectURL).toHaveBeenCalledOnce();
+  fireEvent.click(screen.getByRole('button', { name: '删除 产品 001' }));
+  expect(await detail().findByText('等待上传产品图纸')).toBeTruthy();
+  expect(screen.queryByRole('button', { name: /产品 001.*已完成/ })).toBeNull();
 });
 
-it('rejects unsupported files and allows removing accepted files', () => {
+it('only sends a cancellation when explicitly requested and leaves other jobs active on unmount', async () => {
+  const second = job({ id: 'job-2', title: '第二份图纸' });
+  let first = job();
+  const pending = deferredResponse();
+  const fetchMock = mockApi((query, init) => {
+    if (init.method === 'POST') {
+      expect(query.get('action')).toBe('cancel');
+      expect(query.get('jobId')).toBe(first.id);
+      first = job({ status: 'cancelled', stage: 'cancelled', finishedAt: '2026-12-15T00:00:13.000Z' });
+      return Response.json(first);
+    }
+    const id = query.get('jobId');
+    if (id === second.id) return pending.promise;
+    return Response.json(id ? first : { jobs: [first, second] });
+  });
+  const mounted = render(<AiQuotePage userId="eng" />);
+  fireEvent.click(await detail().findByRole('button', { name: '停止等待并取消' }));
+  expect(await detail().findByText(/任务已取消.*上游仍可能计费/)).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: /第二份图纸.*进行中/ }));
+  await waitFor(() => expect(fetchMock.mock.calls.some(([url]) => url.includes('jobId=job-2'))).toBe(true));
+  const secondQuery = fetchMock.mock.calls.find(([url]) => url.includes('jobId=job-2'));
+  mounted.unmount();
+  expect(secondQuery?.[1].signal?.aborted).toBe(true);
+  pending.resolve(Response.json(second));
+  expect(fetchMock.mock.calls.filter(([, init]) => init.method === 'POST')).toHaveLength(1);
+});
+
+it('rejects unsupported files and allows removing accepted files', async () => {
+  mockApi(() => Response.json({ jobs: [] }));
   render(<AiQuotePage userId="eng" />);
+  await screen.findByText('暂无拆图记录');
   upload('产品.dwg');
   expect(screen.getByRole('alert').textContent).toContain('PDF');
   upload('产品.jpg');
-  fireEvent.change(screen.getByRole('combobox', { name: '分析模型' }), { target: { value: 'gemini' } });
-  const button = screen.getByRole('button', { name: '开始拆图报价' });
-  expect(button.hasAttribute('disabled')).toBe(false);
+  const form = getForm();
+  fireEvent.change(form.model, { target: { value: 'gemini' } });
+  expect(form.submit.disabled).toBe(false);
   fireEvent.click(screen.getByRole('button', { name: '移除 产品.jpg' }));
-  expect(button.hasAttribute('disabled')).toBe(true);
+  expect(form.submit.disabled).toBe(true);
 });
 
 it.each([
   [503, null, '暂不可用'],
-  [504, '模型服务响应超时。', '模型服务响应超时。'],
-] as const)('keeps inputs after service error %s and does not retry or switch models', async (status, error, message) => {
-  const fetchMock = vi.fn<(path: string, request: RequestInit) => Promise<Response>>().mockResolvedValue(
-    error ? Response.json({ error }, { status }) : new Response('<html>missing service</html>', { status }),
-  );
-  vi.stubGlobal('fetch', fetchMock);
+  [429, '你的拆图任务已达并发上限', '你的拆图任务已达并发上限'],
+] as const)('keeps inputs after service error %s without resubmitting', async (status, error, message) => {
+  const fetchMock = mockApi((_query, init) => init.method === 'POST'
+    ? error ? Response.json({ error }, { status }) : new Response('<html>missing service</html>', { status })
+    : Response.json({ jobs: [] }));
   render(<AiQuotePage userId="eng" />);
+  await screen.findByText('暂无拆图记录');
   upload('照片.png');
-  const modelSelect = screen.getByRole<HTMLSelectElement>('combobox', { name: '分析模型' });
-  const modeSelect = screen.getByRole<HTMLSelectElement>('combobox', { name: '报价模式' });
-  const quantity = screen.getByRole<HTMLInputElement>('spinbutton');
-  const notes = screen.getByRole<HTMLTextAreaElement>('textbox');
-  const button = screen.getByRole('button', { name: '开始拆图报价' });
-  fireEvent.change(modelSelect, { target: { value: 'gpt' } });
-  fireEvent.change(modeSelect, { target: { value: 'bom' } });
-  fireEvent.change(quantity, { target: { value: '350' } });
-  fireEvent.change(notes, { target: { value: '按图纸长度裁线' } });
-  fireEvent.click(button);
+  const form = getForm();
+  fireEvent.change(form.model, { target: { value: 'gpt' } });
+  fireEvent.change(form.mode, { target: { value: 'bom' } });
+  fireEvent.change(form.quantity, { target: { value: '350' } });
+  fireEvent.change(form.notes, { target: { value: '按图纸长度裁线' } });
+  fireEvent.click(form.submit);
   expect((await screen.findByRole('alert')).textContent).toContain(message);
   expect(screen.getByText('照片.png')).toBeTruthy();
-  expect(modelSelect.value).toBe('gpt');
-  expect(modeSelect.value).toBe('bom');
-  expect(quantity.value).toBe('350');
-  expect(notes.value).toBe('按图纸长度裁线');
-  expect(button.hasAttribute('disabled')).toBe(false);
-  expect(screen.queryByRole('button', { name: '下载 Excel' })).toBeNull();
-  expect(fetchMock).toHaveBeenCalledOnce();
-  expect((fetchMock.mock.calls[0][1].body as FormData).get('modelKey')).toBe('gpt');
+  expect(form.model.value).toBe('gpt');
+  expect(form.mode.value).toBe('bom');
+  expect(form.quantity.value).toBe('350');
+  expect(form.notes.value).toBe('按图纸长度裁线');
+  expect(form.submit.disabled).toBe(false);
+  expect(fetchMock.mock.calls.filter(([, init]) => init.method === 'POST')).toHaveLength(1);
+});
+
+it('rejects a mismatched authenticated session before sending any request', async () => {
+  const fetchMock = mockApi(() => Response.json({ jobs: [] }));
+  await expect(listAiQuoteJobs('different-user')).rejects.toThrow('请重新登录后再拆图。');
+  expect(fetchMock).not.toHaveBeenCalled();
 });

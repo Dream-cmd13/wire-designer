@@ -1,8 +1,8 @@
 # AI 拆图报价服务（Gemini / GPT 手动选择）
 
-该服务为 `/ai-quote` 管理员/工程师 Tab 提供无状态的图纸分析接口。每次只处理一个产品；接受 PDF / JPG / PNG（最多 5 份，合计最多 20 MiB、6 页），可附加不超过 2000 字的文字说明。PDF 在服务器按最高 180 DPI、长边最多 3200 像素渲染，经配置的中转站交给本次选定的模型分析；输入同时包含补充说明、数量和工程审核规则。
+该服务为 `/ai-quote` 管理员和工程师提供异步图纸分析。每个任务处理一个产品，接受 PDF / JPG / PNG（最多 5 份，合计最多 20 MiB、6 页），可附加不超过 2000 字的文字说明。PDF 在服务器按最高 180 DPI、长边最多 3200 像素渲染，经配置的中转站交给本次选定的模型分析。输入同时包含补充说明、数量和工程审核规则。
 
-服务目前从数据库获取调用人的角色及 `pricing_settings`。AI 材料估价**未做数据库检索或联网核价**，均标 C 级类比估价；金额是内部参考、不可对外，且疑点、缺价、超 5 米、未知长度都隐藏对外售价与订单总价。无原始图纸时不接受纯文字请求。图纸、说明、模型输出、Excel 和历史任务**不会写入数据库或磁盘持久化**；处理临时文件在响应结束时清理。请只上传获准提交给第三方模型的资料。本地临时文件清理不代表中转站和上游不留存数据。
+服务通过 Supabase 登录令牌确认用户 ID 和角色，仅提交时读取 `pricing_settings`。AI 材料估价均标 C 级类比估价，供内部参考。疑点、缺价、超 5 米或未知长度会拦截售价与订单总价。提交必须包含原始图纸。用户仅能查看、下载、取消或删除本人的任务。任务信息、补充说明及结构化结果保存在本地 SQLite，Excel 保存在本地且包含原图，渲染后的临时图页在任务收尾时清理。每位用户保留最近 50 条已结束记录，删除或清理历史时一并删除对应工作簿。请只上传获准外发的资料。
 
 ## 渠道和请求约定
 
@@ -10,7 +10,18 @@
 
 服务不会自动读取或切换 CC Switch。配置时核对供应商实际请求地址和模型映射，列表中的官网、余额与分组名称不足以确定这些参数。Messages 的地址通常以 `/v1/messages` 结尾，Responses 通常以 `/v1/responses` 结尾。填写经确认的完整 HTTPS 地址，服务不再拼接路径。Gemini 通过 `ANTHROPIC_AUTH_TOKEN` 方式接入的渠道选择 `bearer`，需要 `x-api-key` 请求头的渠道选择 `x-api-key`。
 
-仅检查所选渠道。缺少配置时返回 503，任务忙时返回 429。服务不会切换至另一渠道、回退直连或自动重试。超时或关闭页面仍可能计费，手动重提前应核对用量记录。只校验数据格式无法保证图纸识别准确，结果需人工复核。
+所有操作使用相同路径和 Bearer 令牌，响应使用 `Cache-Control: private, no-store`。
+
+| 请求 | 响应 |
+| --- | --- |
+| `POST /api/ai-quote` | 校验并渲染图纸后返回 `202` 与任务详情。坏文件、加密 PDF 或超页返回 `422`。渠道配置缺失返回 `503`，达到配额返回 `429`。 |
+| `GET /api/ai-quote?limit=20` | 返回 `{ "jobs": [...] }`。默认 20 条，最多 50 条。 |
+| `GET /api/ai-quote?jobId=...` | 返回任务详情，含 `notes`、`error` 和 `result`。完成后提供结构化 `result`。 |
+| `GET /api/ai-quote?jobId=...&download=workbook` | 下载已完成任务的二进制 XLSX 附件。 |
+| `POST /api/ai-quote?jobId=...&action=cancel` | 返回更新后的任务详情。 |
+| `DELETE /api/ai-quote?jobId=...` | 删除已结束任务，返回 `{ "deleted": true }`。进行中返回 `409`。 |
+
+找不到任务或工作簿时返回 `404`。任务状态为 `queued`、`running`、`completed`、`failed`、`cancelled`。阶段为 `queued`、`analyzing`、`building`、`completed`、`failed`、`cancelled`。时间字段为 UTC ISO 8601。创建时同步校验并渲染图纸，只有 PyMuPDF 渲染经过进程锁。线程池并发执行模型识别与工作簿生成。历史记录支持刷新页面后继续查询。取消会结束本地任务和结果接收，已经送达中转站的请求仍可能计费。服务按所选渠道请求一次。手动重提前应核对用量记录，业务结果须由工程师复核。
 
 ## 云服务器配置
 
@@ -29,7 +40,7 @@
    exec /opt/wire-harness-designer/venv/bin/python -m waitress --host=127.0.0.1 --port=5199 --threads=4 server.ai_quote.app:app
    ```
 
-   建议使用 systemd 托管，配 `Restart=on-failure`、`NoNewPrivileges=true`、`PrivateTmp=true`、`ProtectSystem=strict`、`MemoryMax` 和 `TimeoutStopSec`。每个服务进程一次仅处理一个拆图任务。需要 Python 3.11+ 和仓库内 `.agents/skills/harness-bom-quote` 完整目录。若云服务器与前端不在同一主机，代理应通过受保护的内网连接到服务，不能直接照搬下面的回环地址。
+   建议用 systemd 托管，配置 `Restart=on-failure`、`NoNewPrivileges=true`、`PrivateTmp=true`、`ProtectSystem=strict`、`StateDirectory=wire-harness-ai-quote`、`StateDirectoryMode=0700`、`MemoryMax` 和 `TimeoutStopSec`。每个数据目录由一个服务进程使用，进程内部使用线程池。首次打开任务存储时会把上次进程残留的排队或运行任务标为失败，并保留已完成的结果。需要 Python 3.11+、SQLite 3.35+ 和仓库内 `.agents/skills/harness-bom-quote` 完整目录。若云服务器与前端不在同一主机，代理应通过受保护的内网连接到服务。
 
 4. systemd `EnvironmentFile` 保留在仓库之外（`root:root`、`chmod 600`），只定义：
 
@@ -47,6 +58,8 @@
 
    示例地址不可用，请替换为已确认的服务地址。旧版 `OPENAI_API_KEY` 和 `AI_QUOTE_MODEL` 不再用于报价。严禁将凭据写入仓库、Vite 环境变量、systemd unit 文本、客户端代码或日志。运行身份**不能**读取 Supabase `service_role` / secret key，也不能更改 RLS。
 
+   状态目录依次使用 `AI_QUOTE_DATA_DIR`、systemd 提供的 `STATE_DIRECTORY`、本地 `server/ai_quote/.data`。目录不可写时记录告警，降级至系统临时目录下的 `wire-harness-ai-quote`，其历史受临时目录清理策略影响。状态目录包含 `jobs.db`（WAL）、`workbooks/` 及渲染期间的 `pending/`。并发线程数由 `AI_QUOTE_MAX_CONCURRENT_JOBS` 控制，默认 4，范围 1 至 8。活动任务配额包括正在接收并渲染、排队和运行的任务，`AI_QUOTE_MAX_USER_ACTIVE_JOBS` 和 `AI_QUOTE_MAX_ACTIVE_JOBS` 分别默认 2 和 8。
+
 5. Nginx 代理示例（位于现有 HTTPS `server` 中）：
 
    ```nginx
@@ -61,7 +74,7 @@
    }
    ```
 
-   上线前做 `nginx -t`，重载后用登录后的工程师/管理员页面验证。不增设跨域规则或公网 API 端口。前端开发模式已经由 `vite.config.ts` 将此路径代理到 `localhost:5199`。
+   现有 `location = /api/ai-quote` 同样匹配带查询参数的请求。上线后可用登录的工程师或管理员账号验证提交、轮询和下载。前端开发模式由 `vite.config.ts` 代理同一路径及查询参数到 `localhost:5199`。
 
 ## 首轮模型验证
 
