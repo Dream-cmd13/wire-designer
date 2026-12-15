@@ -1,18 +1,21 @@
 import { useEffect, useRef, useState, type SubmitEvent } from 'react';
 import { Download, FileSpreadsheet, FileText, LoaderCircle, ScanLine, UploadCloud, X } from 'lucide-react';
-import { analyzeDrawings, downloadWorkbook, type AiQuoteResult } from '@/lib/aiQuote';
+import { AI_QUOTE_MODEL_LABELS, analyzeDrawings, downloadWorkbook, type AiQuoteModelKey, type AiQuoteResult } from '@/lib/aiQuote';
 
 const panel = 'min-w-0 bg-white';
 const action = 'inline-flex items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-slate-300';
 const field = 'mt-2 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-normal outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100';
 
-function Review({ result }: { result: AiQuoteResult }) {
+type QuoteReview = { result: AiQuoteResult; modelKey: AiQuoteModelKey };
+
+function Review({ result, modelKey }: QuoteReview) {
   const { materials, labor, questions, totals } = result;
   return <div className="space-y-5 p-5">
     <div className="flex flex-wrap items-center justify-between gap-3">
       <div className="min-w-0"><h2 className="font-semibold wrap-anywhere">{result.title}</h2>
-        <p className="mt-1 text-xs text-slate-500">{result.quantity} 件 · {result.model} · 内部复核稿</p></div>
-      <button type="button" className={action} onClick={() => downloadWorkbook(result)}><Download size={16} />下载 Excel</button>
+        <p className="mt-1 text-xs text-slate-500">{result.quantity} 件 · 内部复核稿</p>
+        <p className="mt-1 text-xs text-slate-500 wrap-anywhere">分析模型：{result.model}</p></div>
+      <button type="button" className={action} onClick={() => downloadWorkbook(result, modelKey)}><Download size={16} />下载 Excel</button>
     </div>
     {totals ? <div className="grid grid-cols-2 gap-3 rounded-lg bg-blue-50 p-4 text-xs text-blue-800">
       {[['参考含税含运单价', totals.unitPrice], ['订单参考总价', totals.totalPrice]].map(([label, value]) =>
@@ -44,9 +47,10 @@ function Review({ result }: { result: AiQuoteResult }) {
 
 export default function AiQuotePage({ userId }: { userId: string }) {
   const [files, setFiles] = useState<File[]>([]);
+  const [modelKey, setModelKey] = useState<AiQuoteModelKey | ''>('');
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
-  const [result, setResult] = useState<AiQuoteResult | null>(null);
+  const [review, setReview] = useState<QuoteReview | null>(null);
   const request = useRef<AbortController | null>(null);
   useEffect(() => () => request.current?.abort(), []);
 
@@ -66,15 +70,17 @@ export default function AiQuotePage({ userId }: { userId: string }) {
 
   async function submit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!files.length || request.current) return;
+    if (!files.length || !modelKey || request.current || review) return;
     const form = new FormData(event.currentTarget);
+    form.set('modelKey', modelKey);
     files.forEach(file => form.append('drawings', file));
     const controller = new AbortController();
     request.current = controller;
     setPending(true);
     setError('');
     try {
-      setResult(await analyzeDrawings(userId, form, controller.signal));
+      const result = await analyzeDrawings(userId, form, controller.signal);
+      setReview({ result, modelKey });
     } catch (problem) {
       if (!controller.signal.aborted) setError(problem instanceof Error && !(problem instanceof TypeError) ? problem.message : '连接拆图服务失败，请稍后再试。');
     } finally {
@@ -88,9 +94,9 @@ export default function AiQuotePage({ userId }: { userId: string }) {
       <form className={`${panel} border-b border-slate-200 p-4 sm:p-6 lg:border-r lg:border-b-0`} onSubmit={submit}>
         <h2 className="text-base font-semibold">产品资料</h2>
         <p className="mt-1 text-xs leading-5 text-slate-500">每次分析一个产品，可合并同一产品的图纸、照片和询价截图。</p>
-        <fieldset disabled={pending || !!result} className="mt-5 min-w-0 space-y-4 disabled:opacity-70">
+        <fieldset disabled={pending || !!review} className="mt-5 min-w-0 space-y-4 disabled:opacity-70">
           <label className="flex cursor-pointer flex-col items-center gap-2 rounded-lg border border-dashed border-blue-300 bg-blue-50/50 p-5 text-center hover:bg-blue-50 focus-within:ring-2 focus-within:ring-blue-500"
-            onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); if (!result) updateFiles([...files, ...e.dataTransfer.files]); }}>
+            onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); if (!review) updateFiles([...files, ...e.dataTransfer.files]); }}>
             <UploadCloud className="text-blue-600" size={27} />
             <span className="text-sm font-medium text-blue-700">选择或拖入图纸</span>
             <span className="text-xs leading-5 text-slate-500">PDF、JPG、PNG · 最多 5 份<br />合计不超过 6 页、20 MB</span>
@@ -104,20 +110,30 @@ export default function AiQuotePage({ userId }: { userId: string }) {
           <label className="block text-sm font-medium">补充说明（可选）
             <textarea name="notes" rows={4} maxLength={2000} className={field} placeholder="例如：A 端连接器由客户提供，B 端只压接不插壳，随线包装。" />
           </label>
+          <label className="block text-sm font-medium">订单数量（件）<input name="quantity" className={field} type="number" min={1} max={1000000} required defaultValue={100} /></label>
           <div className="grid gap-3 sm:grid-cols-2">
-            <label className="text-sm font-medium">订单数量（件）<input name="quantity" className={field} type="number" min={1} max={1000000} required defaultValue={100} /></label>
             <label className="text-sm font-medium">报价模式<select name="mode" className={field}><option value="estimate">AI 参考估价</option><option value="bom">留空采购价</option></select></label>
+            <label className="text-sm font-medium">分析模型
+              <select name="modelKey" className={field} required value={modelKey}
+                onChange={e => {
+                  const value = e.target.value;
+                  setModelKey(value === 'gemini' || value === 'gpt' ? value : '');
+                }}>
+                <option value="" disabled>请选择分析模型</option>
+                {Object.entries(AI_QUOTE_MODEL_LABELS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+              </select>
+            </label>
           </div>
-          <p className="text-xs leading-5 text-slate-500">提交后，图纸和说明将发送至 OpenAI 分析。请确认资料允许外发。材料估价未经查库或联网核实。</p>
-          {!result && <button type="submit" disabled={!files.length || pending} className={`${action} w-full`}><ScanLine size={17} />{pending ? '正在分析图纸…' : '开始拆图报价'}</button>}
+          <p className="text-xs leading-5 text-slate-500">图纸、补充说明和订单数量将经 SHUAI API 转交所选模型服务处理。请确认资料允许外发。材料估价未经查库或联网核实，结果仅供内部复核。重新提交可能再次计费。</p>
+          {!review && <button type="submit" disabled={!files.length || !modelKey || pending} className={`${action} w-full`}><ScanLine size={17} />{pending ? '正在分析图纸…' : '开始拆图报价'}</button>}
         </fieldset>
-        {result && <button type="button" className={`${action} mt-4 w-full`} onClick={() => setResult(null)}>返回修改资料</button>}
+        {review && <button type="button" className={`${action} mt-4 w-full`} onClick={() => setReview(null)}>返回修改资料</button>}
         {error && <p role="alert" className="mt-3 text-sm text-red-700">{error}</p>}
       </form>
       <section aria-label="拆图结果" className={panel}>
-        {result ? <Review result={result} /> : <div role="status" className="flex min-h-72 flex-col items-center justify-center gap-3 p-6 text-center lg:min-h-[480px]">
+        {review ? <Review {...review} /> : <div role="status" className="flex min-h-72 flex-col items-center justify-center gap-3 p-6 text-center lg:min-h-[480px]">
           <div className="rounded-xl bg-blue-50 p-4 text-blue-600">{pending ? <LoaderCircle size={30} className="animate-spin" /> : <FileSpreadsheet size={30} />}</div>
-          <h2 className="font-semibold">{pending ? '正在核对图纸与补充说明' : files.length ? '资料已就绪，等待分析' : '等待上传产品图纸'}</h2>
+          <h2 className="font-semibold">{pending && modelKey ? `正在使用 ${AI_QUOTE_MODEL_LABELS[modelKey]} 分析图纸` : files.length ? '等待提交拆图分析' : '等待上传产品图纸'}</h2>
           {pending && <p className="text-sm text-slate-500">识别和核价可能需要几分钟，请保持页面打开。</p>}
         </div>}
       </section>

@@ -60,12 +60,16 @@ def quote():
         return {'error': '暂时无法验证报价权限或读取系统工价。'}, 503
     if error:
         return error
-    if not os.getenv('OPENAI_API_KEY'):
-        return {'error': '尚未配置云端模型，请联系管理员。'}, 503
     files = request.files.getlist('drawings')
-    notes = request.form.get('notes', '').strip()
-    quantity = request.form.get('quantity', type=int)
-    mode = request.form.get('mode')
+    form = request.form
+    model_keys = form.getlist('modelKey')
+    if len(model_keys) != 1 or model_keys[0] not in ('gemini', 'gpt') or 'modelKey' in request.files:
+        return {'error': '请选择一个分析模型（Gemini 或 GPT）。'}, 400
+    if any(len(form.getlist(field)) > 1 or field in request.files for field in ('notes', 'quantity', 'mode')):
+        return {'error': '补充说明、订单数量和报价模式不能重复提交或上传为文件。'}, 400
+    notes = form.get('notes', '').strip()
+    quantity = form.get('quantity', type=int)
+    mode = form.get('mode')
     if not 1 <= len(files) <= 5 or not quantity or not 1 <= quantity <= 1000000:
         return {'error': '请上传 1 至 5 份图纸，订单数量为 1 至 1000000 的整数。'}, 400
     if len(notes) > 2000 or mode not in ('estimate', 'bom'):
@@ -75,16 +79,21 @@ def quote():
         return {'error': '文件不能为空，总大小不能超过 20 MB。'}, 400
     for upload in files:
         upload.stream.seek(0)
+    try:
+        channel = pipeline.load_channel(model_keys[0])
+    except pipeline.QuoteError as error:
+        return {'error': str(error)}, error.status
     if not busy.acquire(blocking=False):
         return {'error': '正在处理另一份图纸，请稍后再试。'}, 429
     try:
         with tempfile.TemporaryDirectory(prefix='ai_quote_') as folder:
             pages = pipeline.render_pages(files, Path(folder))
-            drawing = pipeline.extract(pages, notes, quantity, mode == 'estimate')
-            result, workbook = pipeline.build_quote(drawing, pages, notes, quantity, mode == 'estimate', settings)
+            pricing = mode == 'estimate'
+            drawing = pipeline.extract(pages, notes, quantity, pricing, channel)
+            result, workbook = pipeline.build_quote(drawing, pages, notes, quantity, pricing, settings, channel.label)
             return {**result, 'workbook': base64.b64encode(workbook).decode('ascii')}
     except pipeline.QuoteError as error:
-        return {'error': str(error)}, 422
+        return {'error': str(error)}, error.status
     except Exception as error:
         # Do not log user input, model responses or request headers.
         app.logger.error('AI quote failed (%s)', type(error).__name__)

@@ -1,5 +1,8 @@
 import { supabase } from './supabaseClient';
 
+export const AI_QUOTE_MODEL_LABELS = { gemini: 'Gemini', gpt: 'GPT' } as const;
+export type AiQuoteModelKey = keyof typeof AI_QUOTE_MODEL_LABELS;
+
 export interface AiQuoteResult {
   title: string;
   model: string;
@@ -30,12 +33,12 @@ export async function analyzeDrawings(userId: string, form: FormData, signal: Ab
   return result;
 }
 
-export function downloadWorkbook(result: AiQuoteResult) {
+export function downloadWorkbook(result: AiQuoteResult, modelKey: AiQuoteModelKey) {
   const bytes = Uint8Array.from(atob(result.workbook), char => char.charCodeAt(0));
   const url = URL.createObjectURL(new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
   const link = document.createElement('a');
   link.href = url;
-  link.download = `线束${result.pricing ? '估价' : 'BOM'}-内部复核-${result.quantity}件.xlsx`;
+  link.download = `线束${result.pricing ? '估价' : 'BOM'}-内部复核-${result.quantity}件-${modelKey}.xlsx`;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
