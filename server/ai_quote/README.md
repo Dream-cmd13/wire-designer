@@ -72,6 +72,8 @@
 
    ```nginx
    location = /api/ai-quote {
+       if ($request_method != POST) { return 405; }
+       if ($args != "") { return 400; }
        client_max_body_size 21m;
        proxy_connect_timeout 5s;
        proxy_send_timeout 360s;
@@ -82,7 +84,7 @@
    }
    ```
 
-   现有 `location = /api/ai-quote` 同样匹配带查询参数的请求。上线后可用登录的工程师或管理员账号验证提交、轮询和下载。前端开发模式由 `vite.config.ts` 代理同一路径及查询参数到 `localhost:5199`。
+   生产 Nginx 仅放行无查询参数的 `POST /api/ai-quote`（非 `POST` 返回 `405`，携带 `?` 查询字符串返回 `400`），浏览器端所有上传与任务/工价操作均通过无查询参数 `POST`（multipart 表单或 JSON Body `action`）完成。前端开发模式由 `vite.config.ts` 的 `guardAiQuoteDevProxy` 插件镜像同一限制并精确代理 `^/api/ai-quote$` 到 `localhost:5199`，便于在开发期提前暴露网关不兼容问题。上线后可用登录的工程师或管理员账号验证提交、轮询、修订、扩展工价维护与工作簿下载。
 
 ## 首轮模型验证
 
