@@ -118,8 +118,11 @@ class QuoteTest(TestCase):
                     self.model.assert_called_once()
                     label = f'{name} ({key}-test)'
                     self.assertEqual(result.json['model'], label)
+                    self.assertEqual(result.json['reasoningEffort'], 'high')
                     book = openpyxl.load_workbook(io.BytesIO(base64.b64decode(result.json['workbook'])))
-                    self.assertIn(label, [cell.value for row in book.worksheets[0] for cell in row])
+                    sheet_values = [cell.value for row in book.worksheets[0] for cell in row]
+                    self.assertIn(label, sheet_values)
+                    self.assertIn('high', sheet_values)
                     self.assertEqual(len(book['原始图纸']._images), 2)
                     self.assertEqual(result.json['labor'][0]['rate'], 0.12)
                     self.assertEqual(result.json['totals'], {'unitPrice': '2.58', 'totalPrice': '258.00'}
@@ -135,6 +138,8 @@ class QuoteTest(TestCase):
                         self.assertIn('anthropic-version', headers)
                         self.assertIn('bomItems', body['system'])
                         self.assertFalse(body.get('stream', False))
+                        self.assertEqual(body['thinking'], {'type': 'adaptive'})
+                        self.assertEqual(body['output_config'], {'effort': 'high'})
                         content = body['messages'][0]['content']
                         self.assertIn('核对两页', content[0]['text'])
                         self.assertEqual(len(content), 3)
@@ -143,8 +148,31 @@ class QuoteTest(TestCase):
                             self.assertEqual(block['source']['media_type'], 'image/png')
                             self.assertTrue(base64.b64decode(block['source']['data']).startswith(b'\x89PNG'))
                     else:
+                        self.assertEqual(body['reasoning'], {'effort': 'high'})
                         self.assertTrue(body['text']['format']['strict'])
                         self.assertEqual(len(body['input'][0]['content']), 3)
+
+    def test_reasoning_effort_options_and_validation(self):
+        for key in ('gemini', 'gpt'):
+            for effort in ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'):
+                with self.subTest(key=key, effort=effort):
+                    self.model.reset_mock()
+                    result = self.submit(modelKey=key, reasoningEffort=effort)
+                    self.assertEqual(result.status_code, 200, result.json.get('error'))
+                    self.assertEqual(result.json['reasoningEffort'], effort)
+                    body = self.model.call_args.kwargs['json']
+                    if key == 'gemini':
+                        self.assertEqual(body['thinking'], {'type': 'adaptive'})
+                        self.assertEqual(body['output_config'], {'effort': effort})
+                    else:
+                        self.assertEqual(body['reasoning'], {'effort': effort})
+                    book = openpyxl.load_workbook(io.BytesIO(base64.b64decode(result.json['workbook'])))
+                    self.assertIn(effort, [cell.value for row in book.worksheets[0] for cell in row])
+        self.model.reset_mock()
+        for invalid in ('ultra', ['low', 'high'], (io.BytesIO(b'x'), 'effort.txt')):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.submit(reasoningEffort=invalid).status_code, 400)
+        self.model.assert_not_called()
 
     def test_only_selected_channel_is_required(self):
         with patch.dict(os.environ, AI_QUOTE_GPT_API_KEY='', AI_QUOTE_GEMINI_AUTH='x-api-key'):

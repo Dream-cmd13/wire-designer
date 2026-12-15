@@ -3,9 +3,26 @@ import { supabase } from './supabaseClient';
 export const AI_QUOTE_MODEL_LABELS = { gemini: 'Gemini', gpt: 'GPT' } as const;
 export type AiQuoteModelKey = keyof typeof AI_QUOTE_MODEL_LABELS;
 
+export const AI_QUOTE_REASONING_EFFORT_LABELS = {
+  none: '关闭 (none)',
+  minimal: '极简 (minimal)',
+  low: '低 (low)',
+  medium: '中 (medium)',
+  high: '高 (high · 默认)',
+  xhigh: '超高 (xhigh)',
+  max: '最高 (max)',
+} as const;
+export type AiQuoteReasoningEffort = keyof typeof AI_QUOTE_REASONING_EFFORT_LABELS;
+export const DEFAULT_AI_QUOTE_REASONING_EFFORT: AiQuoteReasoningEffort = 'high';
+
+export function isAiQuoteReasoningEffort(value: string): value is AiQuoteReasoningEffort {
+  return Object.prototype.hasOwnProperty.call(AI_QUOTE_REASONING_EFFORT_LABELS, value);
+}
+
 export interface AiQuoteResult {
   title: string;
   model: string;
+  reasoningEffort?: AiQuoteReasoningEffort;
   quantity: number;
   pricing: boolean;
   materials: Array<{

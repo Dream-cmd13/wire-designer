@@ -20,8 +20,8 @@ function upload(name: string) {
 
 function quoteResponse(overrides: Partial<AiQuoteResult> = {}) {
   return Response.json({
-    title: '产品 001', model: 'Gemini · gemini-mock-id', quantity: 350, pricing: true, questions: ['核实端子'],
-    materials: [], labor: [], totals: null, workbook: 'YWJj',
+    title: '产品 001', model: 'Gemini · gemini-mock-id', reasoningEffort: 'high', quantity: 350, pricing: true,
+    questions: ['核实端子'], materials: [], labor: [], totals: null, workbook: 'YWJj',
     ...overrides,
   });
 }
@@ -40,10 +40,15 @@ it.each([
   const button = screen.getByRole('button', { name: '开始拆图报价' });
   const modelSelect = screen.getByRole<HTMLSelectElement>('combobox', { name: '分析模型' });
   const modeSelect = screen.getByRole<HTMLSelectElement>('combobox', { name: '报价模式' });
+  const effortSelect = screen.getByRole<HTMLSelectElement>('combobox', { name: /推理强度/ });
   const quantity = screen.getByRole<HTMLInputElement>('spinbutton');
   const notesField = screen.getByRole<HTMLTextAreaElement>('textbox');
   expect(button.hasAttribute('disabled')).toBe(true);
   expect(modelSelect.value).toBe('');
+  expect(effortSelect.value).toBe('high');
+  expect(Array.from(effortSelect.options, option => option.value)).toEqual([
+    'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max',
+  ]);
   expect(Array.from(modelSelect.options, option => option.text)).toEqual(['请选择分析模型', 'Gemini', 'GPT']);
   expect(screen.getByText(/图纸、补充说明和订单数量将经 SHUAI API/).textContent).toContain('重新提交可能再次计费');
   upload('线束.pdf');
@@ -58,12 +63,14 @@ it.each([
   fireEvent.click(button);
   expect(await screen.findByText('核实端子')).toBeTruthy();
   expect(screen.getByText(`分析模型：${model}`)).toBeTruthy();
+  expect(screen.getByText('推理强度：高 (high · 默认)')).toBeTruthy();
   expect(screen.getByText(mode === 'estimate' ? /暂不提供总价/ : /材料单价已留空/)).toBeTruthy();
   expect(fetchMock).toHaveBeenCalledOnce();
   const [url, init] = fetchMock.mock.calls[0];
   expect(url).toBe('/api/ai-quote');
   const body = init.body as FormData;
   expect(body.getAll('modelKey')).toEqual([modelKey]);
+  expect(body.getAll('reasoningEffort')).toEqual(['high']);
   expect(body.get('mode')).toBe(mode);
   expect(body.get('notes')).toBe(notes);
   expect(body.get('quantity')).toBe('350');
@@ -75,6 +82,7 @@ it.each([
   expect(quantity.value).toBe('350');
   expect(modeSelect.value).toBe(mode);
   expect(modelSelect.value).toBe(modelKey);
+  expect(effortSelect.value).toBe('high');
   expect(fetchMock).toHaveBeenCalledOnce();
 });
 
@@ -83,7 +91,7 @@ it('locks the form during analysis and downloads the workbook for each submitted
   const firstResponse = new Promise<Response>(resolve => { finishFirstRequest = resolve; });
   const fetchMock = vi.fn<(path: string, request: RequestInit) => Promise<Response>>()
     .mockReturnValueOnce(firstResponse)
-    .mockResolvedValueOnce(quoteResponse({ model: 'GPT · gpt-mock-id', pricing: false, workbook: 'ZGVm' }));
+    .mockResolvedValueOnce(quoteResponse({ model: 'GPT · gpt-mock-id', reasoningEffort: 'xhigh', pricing: false, workbook: 'ZGVm' }));
   vi.stubGlobal('fetch', fetchMock);
   const createObjectURL = vi.fn<(blob: Blob) => string>()
     .mockReturnValueOnce('blob:gemini')
@@ -127,10 +135,12 @@ it('locks the form during analysis and downloads the workbook for each submitted
   expect(screen.queryByRole('button', { name: '下载 Excel' })).toBeNull();
   fireEvent.change(modelSelect, { target: { value: 'gpt' } });
   fireEvent.change(screen.getByRole('combobox', { name: '报价模式' }), { target: { value: 'bom' } });
+  fireEvent.change(screen.getByRole('combobox', { name: /推理强度/ }), { target: { value: 'xhigh' } });
   expect(fetchMock).toHaveBeenCalledOnce();
   fireEvent.click(screen.getByRole('button', { name: '开始拆图报价' }));
   expect(screen.getByRole('status').textContent).toContain('正在使用 GPT 分析图纸');
   expect(await screen.findByText('分析模型：GPT · gpt-mock-id')).toBeTruthy();
+  expect(screen.getByText('推理强度：超高 (xhigh)')).toBeTruthy();
   clickDownload();
   expect(downloads).toEqual([
     { filename: '线束估价-内部复核-350件-gemini.xlsx', url: 'blob:gemini' },
@@ -144,6 +154,7 @@ it('locks the form during analysis and downloads the workbook for each submitted
   })));
   expect(workbooks).toEqual(['abc', 'def']);
   expect(fetchMock.mock.calls.map(([, init]) => (init.body as FormData).get('modelKey'))).toEqual(['gemini', 'gpt']);
+  expect(fetchMock.mock.calls.map(([, init]) => (init.body as FormData).get('reasoningEffort'))).toEqual(['high', 'xhigh']);
 });
 
 it('rejects unsupported files and allows removing accepted files', () => {

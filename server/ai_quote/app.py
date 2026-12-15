@@ -65,6 +65,12 @@ def quote():
     model_keys = form.getlist('modelKey')
     if len(model_keys) != 1 or model_keys[0] not in ('gemini', 'gpt') or 'modelKey' in request.files:
         return {'error': '请选择一个分析模型（Gemini 或 GPT）。'}, 400
+    efforts = form.getlist('reasoningEffort')
+    if len(efforts) > 1 or 'reasoningEffort' in request.files:
+        return {'error': '推理强度不能重复提交或上传为文件。'}, 400
+    reasoning_effort = (efforts[0].strip() if efforts else '') or pipeline.DEFAULT_REASONING_EFFORT
+    if reasoning_effort not in pipeline.REASONING_EFFORTS:
+        return {'error': '请选择有效的推理强度档位。'}, 400
     if any(len(form.getlist(field)) > 1 or field in request.files for field in ('notes', 'quantity', 'mode')):
         return {'error': '补充说明、订单数量和报价模式不能重复提交或上传为文件。'}, 400
     notes = form.get('notes', '').strip()
@@ -89,8 +95,9 @@ def quote():
         with tempfile.TemporaryDirectory(prefix='ai_quote_') as folder:
             pages = pipeline.render_pages(files, Path(folder))
             pricing = mode == 'estimate'
-            drawing = pipeline.extract(pages, notes, quantity, pricing, channel)
-            result, workbook = pipeline.build_quote(drawing, pages, notes, quantity, pricing, settings, channel.label)
+            drawing = pipeline.extract(pages, notes, quantity, pricing, channel, reasoning_effort)
+            result, workbook = pipeline.build_quote(
+                drawing, pages, notes, quantity, pricing, settings, channel.label, reasoning_effort)
             return {**result, 'workbook': base64.b64encode(workbook).decode('ascii')}
     except pipeline.QuoteError as error:
         return {'error': str(error)}, error.status

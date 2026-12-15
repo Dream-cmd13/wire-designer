@@ -6,7 +6,7 @@
 
 ## 渠道和请求约定
 
-`POST /api/ai-quote` 使用登录用户的 Bearer 令牌和 multipart 表单。在 `drawings`、`quantity`、`notes`、`mode` 之外，必须提交唯一的 `modelKey`。`gemini` 使用与 Claude Code 相同的 Anthropic Messages 图文协议，`gpt` 使用 Codex 对应的 Responses 协议。两者都走一次非流式请求，共用本地 `Drawing` 校验与报价逻辑。页面和工作簿标注请求的模型 ID，无法由此推断中转站内部最终使用的上游模型。
+`POST /api/ai-quote` 使用登录用户的 Bearer 令牌和 multipart 表单。在 `drawings`、`quantity`、`notes`、`mode` 之外，必须提交唯一的 `modelKey`，并可附带可选字段 `reasoningEffort`（支持 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`，缺省为 `high`）。`gemini` 使用与 Claude Code 相同的 Anthropic Messages 图文协议（通过 `thinking.type="adaptive"` 与 `output_config.effort` 传递推理强度），`gpt` 使用 Codex 对应的 Responses 协议（通过 `reasoning.effort` 传递推理强度）。两者都走一次非流式请求，共用本地 `Drawing` 校验与报价逻辑。页面和工作簿标注请求的模型 ID 与推理强度，无法由此推断中转站内部最终使用的上游模型。
 
 服务不会自动读取或切换 CC Switch。配置时核对供应商实际请求地址和模型映射，列表中的官网、余额与分组名称不足以确定这些参数。Messages 的地址通常以 `/v1/messages` 结尾，Responses 通常以 `/v1/responses` 结尾。填写经确认的完整 HTTPS 地址，服务不再拼接路径。Gemini 通过 `ANTHROPIC_AUTH_TOKEN` 方式接入的渠道选择 `bearer`，需要 `x-api-key` 请求头的渠道选择 `x-api-key`。
 

@@ -1,6 +1,16 @@
 import { useEffect, useRef, useState, type SubmitEvent } from 'react';
 import { Download, FileSpreadsheet, FileText, LoaderCircle, ScanLine, UploadCloud, X } from 'lucide-react';
-import { AI_QUOTE_MODEL_LABELS, analyzeDrawings, downloadWorkbook, type AiQuoteModelKey, type AiQuoteResult } from '@/lib/aiQuote';
+import {
+  AI_QUOTE_MODEL_LABELS,
+  AI_QUOTE_REASONING_EFFORT_LABELS,
+  DEFAULT_AI_QUOTE_REASONING_EFFORT,
+  analyzeDrawings,
+  downloadWorkbook,
+  isAiQuoteReasoningEffort,
+  type AiQuoteModelKey,
+  type AiQuoteReasoningEffort,
+  type AiQuoteResult,
+} from '@/lib/aiQuote';
 
 const panel = 'min-w-0 bg-white';
 const action = 'inline-flex items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-slate-300';
@@ -14,7 +24,8 @@ function Review({ result, modelKey }: QuoteReview) {
     <div className="flex flex-wrap items-center justify-between gap-3">
       <div className="min-w-0"><h2 className="font-semibold wrap-anywhere">{result.title}</h2>
         <p className="mt-1 text-xs text-slate-500">{result.quantity} 件 · 内部复核稿</p>
-        <p className="mt-1 text-xs text-slate-500 wrap-anywhere">分析模型：{result.model}</p></div>
+        <p className="mt-1 text-xs text-slate-500 wrap-anywhere">分析模型：{result.model}</p>
+        {result.reasoningEffort && <p className="mt-1 text-xs text-slate-500">推理强度：{AI_QUOTE_REASONING_EFFORT_LABELS[result.reasoningEffort]}</p>}</div>
       <button type="button" className={action} onClick={() => downloadWorkbook(result, modelKey)}><Download size={16} />下载 Excel</button>
     </div>
     {totals ? <div className="grid grid-cols-2 gap-3 rounded-lg bg-blue-50 p-4 text-xs text-blue-800">
@@ -48,6 +59,7 @@ function Review({ result, modelKey }: QuoteReview) {
 export default function AiQuotePage({ userId }: { userId: string }) {
   const [files, setFiles] = useState<File[]>([]);
   const [modelKey, setModelKey] = useState<AiQuoteModelKey | ''>('');
+  const [reasoningEffort, setReasoningEffort] = useState<AiQuoteReasoningEffort>(DEFAULT_AI_QUOTE_REASONING_EFFORT);
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
   const [review, setReview] = useState<QuoteReview | null>(null);
@@ -73,6 +85,7 @@ export default function AiQuotePage({ userId }: { userId: string }) {
     if (!files.length || !modelKey || request.current || review) return;
     const form = new FormData(event.currentTarget);
     form.set('modelKey', modelKey);
+    form.set('reasoningEffort', reasoningEffort);
     files.forEach(file => form.append('drawings', file));
     const controller = new AbortController();
     request.current = controller;
@@ -124,6 +137,15 @@ export default function AiQuotePage({ userId }: { userId: string }) {
               </select>
             </label>
           </div>
+          <label className="block text-sm font-medium">推理强度（可选，默认 high）
+            <select name="reasoningEffort" className={field} value={reasoningEffort}
+              onChange={e => {
+                const value = e.target.value;
+                if (isAiQuoteReasoningEffort(value)) setReasoningEffort(value);
+              }}>
+              {Object.entries(AI_QUOTE_REASONING_EFFORT_LABELS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+            </select>
+          </label>
           <p className="text-xs leading-5 text-slate-500">图纸、补充说明和订单数量将经 SHUAI API 转交所选模型服务处理。请确认资料允许外发。材料估价未经查库或联网核实，结果仅供内部复核。重新提交可能再次计费。</p>
           {!review && <button type="submit" disabled={!files.length || !modelKey || pending} className={`${action} w-full`}><ScanLine size={17} />{pending ? '正在分析图纸…' : '开始拆图报价'}</button>}
         </fieldset>
