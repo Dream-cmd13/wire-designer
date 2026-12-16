@@ -73,6 +73,8 @@ const currencyFormat = new Intl.NumberFormat('zh-CN', {
 });
 
 const DEFAULT_VISIBLE_QUESTIONS = 3;
+const DEFAULT_VISIBLE_FINDINGS = 3;
+const FINDING_ORDER = { blocker: 0, warning: 1, info: 2 } as const;
 
 function elapsed(job: AiQuoteJobSummary, currentTime: number) {
   const from = Date.parse(job.startedAt ?? job.createdAt);
@@ -293,9 +295,17 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
   const openRevision = (finding?: AiQuoteAuditFinding) => { setSuggestion(finding); setEditing(true); };
   const [sectionFilter, setSectionFilter] = useState<ReviewSectionFilter>('all');
   const [questionsExpanded, setQuestionsExpanded] = useState(false);
+  const [findingsExpanded, setFindingsExpanded] = useState(false);
   const [expandedNotes, setExpandedNotes] = useState<Record<number, boolean>>({});
   const { materials, labor, questions, totals } = result;
   const revisionCount = result.revisionCount ?? job.revisionCount ?? 0;
+
+  const sortedFindings = [...findings].sort((a, b) => {
+    const ra = a.resolved ? 1 : 0;
+    const rb = b.resolved ? 1 : 0;
+    if (ra !== rb) return ra - rb;
+    return FINDING_ORDER[a.severity] - FINDING_ORDER[b.severity];
+  });
 
   const internalCount = materials.filter(item => item.cutQty && !isCustomerSuppliedMaterial(item)
     && (item.sourceType === '系统物料库' || item.sourceType === '历史成品成本库')).length;
@@ -315,6 +325,8 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
   const showLabor = activeFilter === 'all' || activeFilter === 'labor';
   const effectiveQuestionsExpanded = questionsExpanded || activeFilter === 'questions' || questions.length <= DEFAULT_VISIBLE_QUESTIONS;
   const visibleQuestions = effectiveQuestionsExpanded ? questions : questions.slice(0, DEFAULT_VISIBLE_QUESTIONS);
+  const effectiveFindingsExpanded = findingsExpanded || activeFilter === 'audit' || sortedFindings.length <= DEFAULT_VISIBLE_FINDINGS;
+  const visibleFindings = effectiveFindingsExpanded ? sortedFindings : sortedFindings.slice(0, DEFAULT_VISIBLE_FINDINGS);
 
   if (editing) {
     return <RevisionEditor userId={userId} jobId={job.id} result={result} suggestion={suggestion}
@@ -443,18 +455,35 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
       )}
 
       {result.evidenceSummary && <EvidenceBoard summary={result.evidenceSummary} />}
-      {(activeFilter === 'all' || activeFilter === 'audit') && (findings.length > 0 || activeFilter === 'audit') && (
+      {(activeFilter === 'all' || activeFilter === 'audit') && (sortedFindings.length > 0 || activeFilter === 'audit') && (
         <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-4">
-          <h3 className="text-sm font-semibold">反方挑刺 · {findings.length}</h3>
-          {findings.length === 0 && <p className="text-sm text-slate-600">本次复核未发现问题。</p>}
-          {findings.map((finding, i) => {
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold">反方挑刺 · {sortedFindings.length}</h3>
+            {sortedFindings.length > DEFAULT_VISIBLE_FINDINGS && activeFilter === 'all' && (
+              <button type="button" aria-expanded={effectiveFindingsExpanded}
+                onClick={() => setFindingsExpanded(prev => !prev)}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100">
+                {effectiveFindingsExpanded
+                  ? <>收起挑刺 <ChevronUp size={14} /></>
+                  : <>展开全部 {sortedFindings.length} 项 <ChevronDown size={14} /></>}
+              </button>
+            )}
+          </div>
+          {sortedFindings.length === 0 && <p className="text-sm text-slate-600">本次复核未发现问题。</p>}
+          {visibleFindings.map((finding, i) => {
             const index = finding.targetIndex;
             const process = finding.targetType === 'labor';
             const material = finding.targetType === 'material' || finding.targetType === 'price';
-            const target = index == null ? undefined : process ? labor[index]?.name : material ? materials[index]?.spec : undefined;
+            const laborRow = process && index != null ? labor[index] : undefined;
+            const materialRow = material && index != null ? materials[index] : undefined;
+            const target = laborRow?.name ?? materialRow?.spec;
+            const suggestedPrice = finding.suggestedPrice;
             const suggestedQty = finding.suggestedQty;
-            const canApplyQty = suggestedQty != null && (!process || Number.isInteger(suggestedQty) && suggestedQty > 0);
-            const canApply = !finding.resolved && target && (finding.suggestedPrice != null || canApplyQty);
+            const priceChanged = suggestedPrice != null && (process ? laborRow?.rate !== suggestedPrice : materialRow?.unitPrice !== suggestedPrice);
+            const qtyChanged = suggestedQty != null && (process
+              ? Number.isInteger(suggestedQty) && suggestedQty > 0 && laborRow?.points !== suggestedQty
+              : materialRow?.cutQty !== suggestedQty);
+            const canApply = !finding.resolved && Boolean(target) && (priceChanged || qtyChanged);
             const tone = auditTones[finding.resolved ? 'resolved' : finding.severity];
             return <article key={i} className={`space-y-1 rounded-lg border p-3 text-sm ${tone.card}`}>
               <p className="font-medium">
@@ -468,11 +497,16 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
               {finding.suggestion && <p className="text-slate-600">建议 · {finding.suggestion}</p>}
               {canApply && <div className="flex flex-wrap items-center gap-2">
                 <button type="button" className={secondary} onClick={() => openRevision(finding)}>带入建议修订</button>
-                {finding.suggestedPrice != null && <span className="text-xs">建议单价 {formatCurrency(finding.suggestedPrice)}</span>}
-                {canApplyQty && <span className="text-xs">建议用量 {suggestedQty}</span>}
+                {priceChanged && <span className="text-xs">建议单价 {formatCurrency(suggestedPrice)}</span>}
+                {qtyChanged && <span className="text-xs">建议用量 {suggestedQty}</span>}
               </div>}
             </article>;
           })}
+          {!effectiveFindingsExpanded && (
+            <div className="rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-600">
+              已按严重度优先展示前 {DEFAULT_VISIBLE_FINDINGS} 项，折叠其余 {sortedFindings.length - DEFAULT_VISIBLE_FINDINGS} 项；点击右上角「展开全部」或切换到「反方挑刺」标签查看完整清单。
+            </div>
+          )}
         </section>
       )}
       {showQuestions && (

@@ -570,3 +570,36 @@ it('collapses long question lists, filters review sections, and displays materia
   fireEvent.click(detail().getByRole('button', { name: '宽屏复核' }));
   expect(detail().getByRole('button', { name: '展开资料栏' })).toBeTruthy();
 });
+
+it('sorts and collapses critique findings and hides no-op revision buttons', async () => {
+  const orderedResult: AiQuoteResult = {
+    ...result,
+    questions: [],
+    materials: [{
+      category: '连接器', spec: 'XT30(2+2)-F.G.B', brand: 'Amass', colorOrCode: '黑', unit: 'PCS',
+      cutQty: 2, netQty: 2, unitPrice: 4.5, customerSupplied: false,
+      sourceChannel: 'AI 类比估价，未联网', sourceType: 'AI 类比估价，未联网', note: '',
+    }],
+    auditFindings: [
+      { severity: 'info', targetType: 'drawing', targetIndex: null, category: '基准', issue: '低优先级提示项', evidence: '', suggestion: '', suggestedPrice: null, suggestedQty: null },
+      { severity: 'warning', targetType: 'material', targetIndex: 0, category: '用量无变更', issue: '当前用量保持不变', evidence: '', suggestion: '', suggestedPrice: null, suggestedQty: 2 },
+      { severity: 'blocker', targetType: 'material', targetIndex: 0, category: '阻断项', issue: '必须先确认规格', evidence: '', suggestion: '', suggestedPrice: 5.2, suggestedQty: null },
+      { severity: 'warning', targetType: 'drawing', targetIndex: null, category: '次要警告', issue: '第四条被折叠的警告', evidence: '', suggestion: '', suggestedPrice: null, suggestedQty: null },
+    ],
+  };
+  const orderedJob = completed({ analysisDepth: 'deep', result: orderedResult });
+  mockApi(query => Response.json(query.has('jobId') ? orderedJob : { jobs: [orderedJob] }));
+
+  render(<AiQuotePage userId="eng" />);
+  fireEvent.click(await screen.findByRole('button', { name: /产品 001.*已完成/ }));
+  expect(await detail().findByText('必须先确认规格')).toBeTruthy();
+  const articles = detail().getAllByRole('article');
+  expect(articles).toHaveLength(3);
+  expect(articles[0].textContent).toContain('阻断');
+  expect(articles[0].textContent).toContain('带入建议修订');
+  expect(articles[1].textContent).toContain('当前用量保持不变');
+  expect(articles[1].textContent).not.toContain('带入建议修订');
+  expect(detail().queryByText('低优先级提示项')).toBeNull();
+  fireEvent.click(detail().getByRole('button', { name: '展开全部 4 项' }));
+  expect(detail().getByText('低优先级提示项')).toBeTruthy();
+});

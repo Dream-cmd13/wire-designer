@@ -144,7 +144,7 @@ def build_search_query(row, provider):
     suffixes = {
         'tavily': '含税 单价 采购 价格',
         'bocha': '含税 单价 立创 1688',
-        'serper': '含税 单价 立创 OR Mouser OR DigiKey -site:pinduoduo.com -site:yangkeduo.com',
+        'serper': '含税 单价 立创商城 OR 1688 OR szlcsc OR Mouser -site:pinduoduo.com -site:yangkeduo.com',
         'brave': '含税 单价 立创 OR Mouser OR DigiKey -site:pinduoduo.com -site:yangkeduo.com',
     }
     return f'{terms} {suffixes[provider]}'

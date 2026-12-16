@@ -1221,3 +1221,12 @@ class QuoteTest(TestCase):
         self.assertTrue(workbook.mimetype.startswith('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'))
         self.assertEqual(self.post_json({'action': 'delete', 'jobId': job_id}).json, {'deleted': True})
         self.assertEqual(self.post_json({'action': 'get', 'jobId': job_id}).status_code, 404)
+
+    def test_manual_review_skips_generic_question_when_specific_questions_exist(self):
+        self.result['manualReview'] = True
+        self.result['questions'] = ['核实端子拉力标准']
+        done = self.complete(analysisDepth='fast')
+        self.assertEqual(done.json['result']['questions'], ['核实端子拉力标准'])
+        self.result['questions'] = []
+        fallback = self.complete(analysisDepth='fast')
+        self.assertEqual(fallback.json['result']['questions'], ['存在关键疑点，请工程师核实后再报价。'])
