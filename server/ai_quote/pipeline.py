@@ -41,7 +41,7 @@ MAX_STREAM_TEXT_CHARS = 2 * 1024 * 1024
 MAX_ERROR_BODY_BYTES = 16 * 1024
 MODEL_TIMEOUT_MESSAGE = '模型服务响应超时，请稍后重新提交或适当降低推理强度。'
 MODEL_RATE_LIMIT_MESSAGE = '模型服务当前请求过于频繁或触发限流，请稍后重试。'
-MODEL_UPSTREAM_ERROR_MESSAGE = '模型服务上游暂时异常，请稍后重新提交。'
+MODEL_UPSTREAM_ERROR_MESSAGE = '分析服务暂时异常，请稍后重新提交。'
 
 
 class QuoteError(Exception):
@@ -294,10 +294,10 @@ def http_status_error(response, channel, started, deadline):
     if status == 429:
         return QuoteError(MODEL_RATE_LIMIT_MESSAGE, 429)
     if status in (401, 403):
-        return QuoteError('模型服务鉴权失败或额度不足，请联系管理员检查渠道配置和额度。', 502)
+        return QuoteError('分析服务当前不可用，请联系管理员处理。', 502)
     if 500 <= status < 600:
         return QuoteError(MODEL_UPSTREAM_ERROR_MESSAGE, 502)
-    return QuoteError('模型服务请求失败，请联系管理员检查渠道配置和额度。', 502)
+    return QuoteError('分析服务请求失败，请稍后重试或联系管理员。', 502)
 
 
 def stream_error(event, response, channel, started):
@@ -527,7 +527,7 @@ def apply_audit_review(materials, labor, questions, audit_review, web_snippets_b
         if decision.verified and snippet and decision.unitPrice is not None and decision.unitPrice > 0:
             platform = decision.sourcePlatform or snippet.domain
             row.update(unitPrice=decision.unitPrice, confidence='B', sourceType='公开平台行情',
-                       sourceChannel=f'{platform}（联网检索）', priceRange=decision.priceRange,
+                       sourceChannel=f'{platform}（公开行情）', priceRange=decision.priceRange,
                        sourceUrl=snippet.url, queryDate=snippet.query_date or query_date,
                        reviewAdvice=decision.unitConversionNote or '请复核批量及含税采购单价')
             verified.add(i)
@@ -724,17 +724,9 @@ def compile_quote(result, pages, settings, hold):
         'techRequirements': result['techRequirements'],
     }
     if summary := result.get('evidenceSummary'):
-        web = summary['webSearch']
-        web_labels = {
-            'matched': '已获取行情摘要', 'no_results': '无可用公开结果',
-            'unconfigured': '未配置联网搜索 API，已跳过', 'skipped_bom_mode': '留空采购价，已跳过',
-            'skipped_fast_mode': '标准快速，已跳过', 'skipped_all_matched': '已全部命中内部库',
-            'error': '行情服务异常，已降级',
-        }
         spec['metadata'].extend([
-            {'label': '分析模式', 'value': '深度搜证复核' if summary['analysisDepth'] == 'deep' else '标准快速'},
-            {'label': '反方模型', 'value': summary['criticModelLabel'] or '未启用'},
-            {'label': '联网搜证', 'value': f"{web_labels.get(web['status'], web['status'])} · 查询 {web['queriedCount']} 项 · 命中 {web['hitCount']} 项"},
+            {'label': '分析模式', 'value': '深度复核' if summary['analysisDepth'] == 'deep' else '标准快速'},
+            {'label': '复核模型', 'value': summary['criticModelLabel'] or '未启用'},
         ])
     spec['auditFindings'] = result.get('auditFindings', [])
     safe_spec = excel_text(spec)

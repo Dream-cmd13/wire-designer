@@ -19,7 +19,7 @@ export function isAiQuoteReasoningEffort(value: string): value is AiQuoteReasoni
   return Object.prototype.hasOwnProperty.call(AI_QUOTE_REASONING_EFFORT_LABELS, value);
 }
 
-export const AI_QUOTE_DEPTH_LABELS = { deep: '深度搜证复核', fast: '标准快速' } as const;
+export const AI_QUOTE_DEPTH_LABELS = { deep: '深度复核', fast: '标准快速' } as const;
 export const AI_QUOTE_CRITIC_MODEL_LABELS = { same: '同主模型独立复核', ...AI_QUOTE_MODEL_LABELS } as const;
 export type AiQuoteDepth = keyof typeof AI_QUOTE_DEPTH_LABELS;
 export type AiQuoteCriticModel = keyof typeof AI_QUOTE_CRITIC_MODEL_LABELS;
@@ -38,8 +38,8 @@ export const AI_QUOTE_JOB_STATUS_LABELS = {
 export type AiQuoteJobStatus = keyof typeof AI_QUOTE_JOB_STATUS_LABELS;
 
 export const AI_QUOTE_JOB_STAGE_LABELS = {
-  queued: '等待模型识别', analyzing: '模型识别图纸', researching: '多源搜证与行情检索',
-  auditing: '反方挑刺与证据核验', building: '匹配工价与生成 Excel',
+  queued: '等待模型识别', analyzing: '模型识别图纸', researching: '核查物料参考行情',
+  auditing: '反方复核与核验', building: '匹配工价与生成 Excel',
   completed: '已完成', failed: '已失败', cancelled: '已取消',
 } as const;
 export type AiQuoteJobStage = keyof typeof AI_QUOTE_JOB_STAGE_LABELS;

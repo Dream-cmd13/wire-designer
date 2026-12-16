@@ -790,11 +790,11 @@ class QuoteTest(TestCase):
             (504, 504, pipeline.MODEL_TIMEOUT_MESSAGE),
             (524, 504, pipeline.MODEL_TIMEOUT_MESSAGE),
             (429, 429, pipeline.MODEL_RATE_LIMIT_MESSAGE),
-            (401, 502, '模型服务鉴权失败'),
-            (403, 502, '模型服务鉴权失败'),
+            (401, 502, '分析服务当前不可用'),
+            (403, 502, '分析服务当前不可用'),
             (500, 502, pipeline.MODEL_UPSTREAM_ERROR_MESSAGE),
-            (302, 502, '模型服务请求失败'),
-            (400, 502, '模型服务请求失败'),
+            (302, 502, '分析服务请求失败'),
+            (400, 502, '分析服务请求失败'),
         ]
         for upstream, status, message in cases:
             with self.subTest(upstream=upstream), self.assertLogs(pipeline.logger, 'WARNING') as logs:

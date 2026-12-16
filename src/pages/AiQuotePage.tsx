@@ -210,7 +210,7 @@ function Progress({ job, currentTime, cancelling, onCancel }: {
         <button type="button" disabled={cancelling} onClick={onCancel} className={secondary}>
           {cancelling ? '正在取消…' : '停止等待并取消'}
         </button>
-        <p className="mt-2 text-xs leading-5 text-slate-500">取消后不再接收本次结果；若请求已送达中转站，上游仍可能计费。</p>
+        <p className="mt-2 text-xs leading-5 text-slate-500">取消后将停止等待并放弃本次结果。</p>
       </div>
     </div>
   </div>;
@@ -227,11 +227,6 @@ const auditTones = {
 };
 const riskLabels = { high: '高风险', medium: '中风险', low: '低风险' };
 const verdictLabels = { pass: '通过', needs_review: '待复核', high_risk: '高风险' };
-const searchLabels: Record<string, string> = {
-  matched: '已获取行情摘要', no_results: '无可用结果', unconfigured: '未配置联网搜索 API，已跳过',
-  skipped_bom_mode: '留空采购价，已跳过', skipped_fast_mode: '标准快速，已跳过',
-  skipped_all_matched: '无待搜索物料', error: '行情服务异常，已降级',
-};
 
 function safeMarketUrl(value?: string) {
   if (!value?.startsWith('https://') || /[\s\\#]/.test(value)) return;
@@ -259,7 +254,7 @@ function EvidenceBoard({ summary }: { summary: AiQuoteEvidenceSummary }) {
   const distribution = costTotal > 0 ? summary.materialCostByGrade : summary.materialCounts;
   const total = grades.reduce((sum, grade) => sum + distribution[grade], 0);
   const tones = { A: 'bg-emerald-500', B: 'bg-sky-500', C: 'bg-amber-500' };
-  const { webSearch, audit } = summary;
+  const { audit } = summary;
   return <section aria-label="证据分级与风控看板" className="space-y-2 rounded-xl border border-slate-200 bg-white p-4 text-sm">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h3 className="font-semibold">证据分级与风控看板</h3>
@@ -275,8 +270,10 @@ function EvidenceBoard({ summary }: { summary: AiQuoteEvidenceSummary }) {
     <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-700">
       {grades.map(grade => <span key={grade}>{grade} 级 {summary.materialCounts[grade]} 项 · {formatCurrency(summary.materialCostByGrade[grade])} / 件</span>)}
     </div>
-    <p className="text-xs text-slate-700">系统库 {summary.catalogCount} 项 · 历史库 {summary.historicalCount} 项 · 联网采信 {summary.verifiedWebCount} 项</p>
-    <p className="text-xs text-slate-700">联网行情 · {searchLabels[webSearch.status] ?? webSearch.status} · 查询 {webSearch.queriedCount} 项 · 命中 {webSearch.hitCount} 项</p>
+    <p className="text-xs text-slate-700">
+      系统库 {summary.catalogCount} 项 · 历史库 {summary.historicalCount} 项
+      {summary.verifiedWebCount > 0 && <> · 公开行情 {summary.verifiedWebCount} 项</>}
+    </p>
     {audit.overallVerdict && <p className="text-xs text-slate-700">
       反方总评 · {verdictLabels[audit.overallVerdict]} · {audit.findingCounts.blocker} 阻断 / {audit.findingCounts.warning} 警告 / {audit.findingCounts.info} 提示
       {(audit.resolvedCount ?? 0) > 0 && <> · 已处理 {audit.resolvedCount} 项</>}
@@ -874,7 +871,7 @@ function RevisionEditor({ jobId, userId, result, suggestion, onClose, onSaved }:
     </div>
 
     <div className="sticky bottom-0 z-10 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-white/95 px-5 py-3 backdrop-blur-sm">
-      <p className="text-xs text-slate-500">保存后将由服务端重算总价并生成新版复核工作簿。</p>
+      <p className="text-xs text-slate-500">保存后将自动重算总价并生成新版复核工作簿。</p>
       <div className="flex flex-wrap gap-2">
         <button type="button" className={secondary} disabled={saving} onClick={onClose}>取消修订</button>
         <button type="submit" className={action} disabled={saving}>{saving ? '正在重算…' : '保存修订并重算'}</button>
@@ -1316,7 +1313,7 @@ function QuoteWorkspace({ userId }: { userId: string }) {
               </label>}
             </div>
             <p className="text-[11px] leading-5 text-slate-500">
-              {analysisDepth === 'deep' ? '深度模式包含多源搜证与反方复核，共 2 次模型调用。' : '标准快速仅调用 1 次模型。'}图纸、补充说明和订单数量将经 SHUAI API 发送至所选模型。请确认资料允许外发。重新提交可能再次计费。
+              {analysisDepth === 'deep' ? '深度复核会补充行情核查与二次复核，耗时相对较长。' : '标准快速适合快速生成初稿。'}请确认上传资料允许用于 AI 分析，避免重复提交。
             </p>
             <div className="space-y-1.5">
               <button type="submit" disabled={!files.length || pending} className={`${action} w-full py-2.5`}>
@@ -1450,9 +1447,9 @@ function QuoteWorkspace({ userId }: { userId: string }) {
                 )}
               </div>
               <p className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-sm text-slate-700">{selected.status === 'cancelled'
-                ? '任务已取消，若请求已送达中转站，上游仍可能计费。'
+                ? '任务已取消。'
                 : currentDetail?.error || '报价任务未能完成。'}</p>
-              <p className="text-sm text-slate-600">请核对中转站用量后，在左侧调整参数并重新提交。</p>
+              <p className="text-sm text-slate-600">可在左侧调整参数或补充说明后重新提交。</p>
             </div>
           </div>
         )}

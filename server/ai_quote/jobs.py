@@ -21,7 +21,7 @@ from . import pipeline, web_search
 logger = logging.getLogger(__name__)
 render_lock = Lock()
 ACTIVE = ('queued', 'running')
-RESTART_ERROR = '服务重启导致任务中断，请核对中转站用量后再决定是否重新提交。'
+RESTART_ERROR = '服务重启导致任务中断，请重新提交。'
 FAILURE_ERROR = '报价生成或校验失败，请联系管理员检查服务。'
 
 

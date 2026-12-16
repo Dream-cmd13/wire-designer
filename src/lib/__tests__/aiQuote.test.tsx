@@ -105,7 +105,8 @@ it('keeps the form editable during background jobs and submits two model variant
   expect(screen.queryByText(/请先完成/)).toBeNull();
   fireEvent.change(form.quantity, { target: { value: '350' } });
   fireEvent.change(form.notes, { target: { value: '按图纸长度裁线' } });
-  expect(screen.getByText(/图纸、补充说明和订单数量将经 SHUAI API/).textContent).toContain('重新提交可能再次计费');
+  expect(screen.getByText(/请确认上传资料允许用于 AI 分析/)).toBeTruthy();
+  expect(screen.queryByText(/SHUAI API/)).toBeNull();
   fireEvent.change(screen.getByLabelText('反方复核模型'), { target: { value: 'gpt' } });
   fireEvent.click(form.submit);
   fireEvent.submit(form.submit.closest('form')!);
@@ -166,9 +167,9 @@ it('shows five steps and marks the active deep review stage', async () => {
   await detail().findByRole('list', { name: '拆图进度' });
   const steps = within(detail().getByRole('list', { name: '拆图进度' })).getAllByRole('listitem');
   expect(steps).toHaveLength(5);
-  expect(steps[2].textContent).toContain('多源搜证与行情检索');
+  expect(steps[2].textContent).toContain('核查物料参考行情');
   expect(steps[3].getAttribute('aria-current')).toBe('step');
-  expect(steps[3].textContent).toContain('反方挑刺与证据核验');
+  expect(steps[3].textContent).toContain('反方复核与核验');
 });
 
 it('recovers from the initial list error and from an interrupted terminal detail request', async () => {
@@ -269,7 +270,7 @@ it('only sends a cancellation when explicitly requested and leaves other jobs ac
   });
   const mounted = render(<AiQuotePage userId="eng" />);
   fireEvent.click(await detail().findByRole('button', { name: '停止等待并取消' }));
-  expect(await detail().findByText(/任务已取消.*上游仍可能计费/)).toBeTruthy();
+  expect(await detail().findByText('任务已取消。')).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: /第二份图纸.*进行中/ }));
   await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => typeof init.body === 'string' && init.body.includes('"jobId":"job-2"'))).toBe(true));
   const secondQuery = fetchMock.mock.calls.find(([, init]) => typeof init.body === 'string' && init.body.includes('"jobId":"job-2"'));
@@ -442,7 +443,8 @@ it('shows graded market evidence and prefills a critique before confirmation', a
   fireEvent.click(await screen.findByRole('button', { name: /产品 001.*已完成/ }));
   expect(await detail().findByRole('region', { name: '证据分级与风控看板' })).toBeTruthy();
   expect(detail().getByText(/C 级材料费占比 40.0% · 高风险/)).toBeTruthy();
-  expect(detail().getByText('深度搜证复核')).toBeTruthy();
+  expect(detail().getByText('深度复核')).toBeTruthy();
+  expect(detail().queryByText(/联网搜索 API/)).toBeNull();
   expect(detail().getByText('反方：GPT')).toBeTruthy();
   expect(detail().getByText('已匹配内部采购价 1/3 项')).toBeTruthy();
   expect(detail().getByText('进度条按材料费金额占比绘制')).toBeTruthy();
