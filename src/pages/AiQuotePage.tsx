@@ -1024,7 +1024,7 @@ function QuoteWorkspace({ userId }: { userId: string }) {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [showExtendedRates, setShowExtendedRates] = useState(false);
-  const [modelKey, setModelKey] = useState<AiQuoteModelKey | ''>('');
+  const [modelKey, setModelKey] = useState<AiQuoteModelKey>('gemini');
   const [analysisDepth, setAnalysisDepth] = useState<AiQuoteDepth>(DEFAULT_AI_QUOTE_DEPTH);
   const [criticModel, setCriticModel] = useState<AiQuoteCriticModel>(DEFAULT_AI_QUOTE_CRITIC_MODEL);
   const [reasoningEffort, setReasoningEffort] = useState<AiQuoteReasoningEffort>(DEFAULT_AI_QUOTE_REASONING_EFFORT);
@@ -1181,7 +1181,7 @@ function QuoteWorkspace({ userId }: { userId: string }) {
 
   async function submit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!files.length || !modelKey || submitRequest.current) return;
+    if (!files.length || submitRequest.current) return;
     const form = new FormData(event.currentTarget);
     form.set('modelKey', modelKey);
     form.set('reasoningEffort', reasoningEffort);
@@ -1210,7 +1210,6 @@ function QuoteWorkspace({ userId }: { userId: string }) {
   const effectiveSidebarCollapsed = sidebarCollapsed && Boolean(selectedId);
   const missingRequirements = [
     !files.length ? '上传至少 1 份图纸' : null,
-    !modelKey ? '选择分析模型' : null,
   ].filter(Boolean) as string[];
 
   return <div className="h-full overflow-y-auto bg-slate-50/70 lg:overflow-hidden">
@@ -1280,14 +1279,12 @@ function QuoteWorkspace({ userId }: { userId: string }) {
             </div>
 
             <div className="grid gap-3 sm:grid-cols-2">
-              <label className="block text-xs font-medium text-slate-700">
-                <span>分析模型</span><span aria-hidden="true" className="ml-0.5 text-red-500">*</span>
-                <select name="modelKey" className={field} required value={modelKey}
+              <label className="block text-xs font-medium text-slate-700">分析模型
+                <select name="modelKey" className={field} value={modelKey}
                   onChange={e => {
                     const value = e.target.value;
-                    setModelKey(value === 'gemini' || value === 'gpt' ? value : '');
+                    if (value === 'gemini' || value === 'gpt') setModelKey(value);
                   }}>
-                  <option value="" disabled>请选择分析模型</option>
                   {Object.entries(AI_QUOTE_MODEL_LABELS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
                 </select>
               </label>
@@ -1322,7 +1319,7 @@ function QuoteWorkspace({ userId }: { userId: string }) {
               {analysisDepth === 'deep' ? '深度模式包含多源搜证与反方复核，共 2 次模型调用。' : '标准快速仅调用 1 次模型。'}图纸、补充说明和订单数量将经 SHUAI API 发送至所选模型。请确认资料允许外发。重新提交可能再次计费。
             </p>
             <div className="space-y-1.5">
-              <button type="submit" disabled={!files.length || !modelKey || pending} className={`${action} w-full py-2.5`}>
+              <button type="submit" disabled={!files.length || pending} className={`${action} w-full py-2.5`}>
                 <ScanLine size={16} />{pending ? '正在上传并解析图纸…' : '开始拆图报价'}
               </button>
               {!pending && missingRequirements.length > 0 && (

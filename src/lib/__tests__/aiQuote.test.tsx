@@ -97,13 +97,11 @@ it('keeps the form editable during background jobs and submits two model variant
   await screen.findByText('暂无拆图记录');
   const form = getForm();
   expect(form.submit.disabled).toBe(true);
-  expect(screen.getByText('请先完成：上传至少 1 份图纸 · 选择分析模型')).toBeTruthy();
-  expect(form.model.value).toBe('');
+  expect(screen.getByText('请先完成：上传至少 1 份图纸')).toBeTruthy();
+  expect(form.model.value).toBe('gemini');
   expect(Array.from(form.effort.options, option => option.value)).toEqual(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
   upload('线束.pdf');
-  expect(form.submit.disabled).toBe(true);
-  expect(screen.getByText('请先完成：选择分析模型')).toBeTruthy();
-  fireEvent.change(form.model, { target: { value: 'gemini' } });
+  expect(form.submit.disabled).toBe(false);
   expect(screen.queryByText(/请先完成/)).toBeNull();
   fireEvent.change(form.quantity, { target: { value: '350' } });
   fireEvent.change(form.notes, { target: { value: '按图纸长度裁线' } });
