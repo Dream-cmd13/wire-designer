@@ -72,7 +72,8 @@ class QuoteTest(TestCase):
         self.result = {
             'title': '试算', 'lengthMm': 750, 'manualReview': False,
             'bomItems': [{'category': '线材', 'spec': '=1+1', 'unit': 'M', 'netQty': 0.75, 'cutQty': 0.8,
-                          'colorOrCode': '黑', 'brand': '未指定', 'customerSupplied': False, 'note': '图 1', 'unitPrice': 2}],
+                          'colorOrCode': '黑', 'brand': '未指定', 'customerSupplied': False, 'note': '图 1',
+                          'unitPrice': 2, 'drawingQty': '2PCS', 'sourceTag': '图纸BOM', 'style': 'normal'}],
             'laborItems': [{'name': '裁线', 'points': 2, 'desc': '每半米一次'},
                            {'name': '电测', 'points': 1, 'desc': '每件一次'}],
             'questions': [], 'techRequirements': ['=1+2'],
@@ -217,6 +218,71 @@ class QuoteTest(TestCase):
                 'labor': [{'originalIndex': index, **{key: row[key] for key in labor_fields}}
                           for index, row in enumerate(result['labor'])],
                 'questions': result['questions'], **changes}
+
+    def test_material_metadata_is_required_in_drawing_schema(self):
+        schema = pipeline.Drawing.model_json_schema()['$defs']['Material']
+        self.assertCountEqual(schema['required'], schema['properties'])
+        self.assertFalse(schema['additionalProperties'])
+        self.assertEqual(schema['properties']['drawingQty']['type'], 'string')
+        self.assertCountEqual(schema['properties']['sourceTag']['enum'], ('图纸BOM', '隐含辅料', '备选', '客供'))
+        self.assertCountEqual(schema['properties']['style']['enum'], ('normal', 'uv', 'warn', 'muted'))
+
+    def test_material_metadata_reaches_workbook_and_survives_revision(self):
+        main = self.result['bomItems'][0]
+        main.update(spec='端子', netQty=2, cutQty=2, unit='PCS', style='muted')
+        self.result['bomItems'] += [
+            {**main, 'spec': '屏蔽线', 'drawingQty': '4PCS', 'style': 'warn'},
+            {**main, 'spec': 'UV 胶', 'unit': 'G', 'drawingQty': '图纸未列', 'sourceTag': '隐含辅料', 'style': 'uv'},
+            {**main, 'spec': '备选端子', 'netQty': 0, 'cutQty': 0, 'drawingQty': '图纸未列',
+             'sourceTag': '备选', 'style': 'normal'},
+        ]
+        job = self.complete().json
+        self.assertEqual(job['status'], 'completed', job.get('error'))
+        result = job['result']
+        self.assertIsNotNone(result['totals'])
+        self.assertEqual(result['evidenceSummary']['materialCounts'], {'A': 0, 'B': 0, 'C': 3, 'muted': 1})
+        self.assertEqual(result['evidenceSummary']['materialCostByGrade']['C'], 12)
+        expected = [('2PCS', '图纸BOM', 'normal'), ('4PCS', '图纸BOM', 'warn'),
+                    ('图纸未列', '隐含辅料', 'uv'), ('图纸未列', '备选', 'muted')]
+        self.assertEqual([(r['drawingQty'], r['sourceTag'], r['style']) for r in result['materials']], expected)
+
+        workbook = openpyxl.load_workbook(io.BytesIO(self.download(job['id']).data))
+        self.addCleanup(workbook.close)
+        bom = workbook['单图BOM表']
+        self.assertEqual([
+            (row[6].value, row[9].value, row[6].fill.fgColor.rgb)
+            for row in bom.iter_rows() if row[2].value in ('端子', '屏蔽线', 'UV 胶', '备选端子')
+        ], [
+            (qty, source, pipeline.excel.row_style_for_tag(style, index)[0].fgColor.rgb)
+            for index, (qty, source, style) in enumerate(expected)
+        ])
+
+        draft = self.draft(job)
+        draft['materials'][-1].update(netQty=1, cutQty=1, unitPrice=1)
+        draft['materials'].append({**draft['materials'][0], 'originalIndex': None, 'spec': '人工补入端子'})
+        response = self.post_json({'action': 'revise', 'jobId': job['id'], **draft})
+        self.assertEqual(response.status_code, 200, response.json)
+        rows = response.json['result']['materials']
+        self.assertEqual([(r['drawingQty'], r['sourceTag'], r['style']) for r in rows],
+                         expected[:3] + [('图纸未列', '图纸BOM', 'normal'), ('人工新增', '人工新增', 'normal')])
+
+    def test_extraction_and_audit_prompts_cover_metadata_and_business_wording(self):
+        channel = Mock()
+        with patch.object(pipeline, 'call_model_json', return_value=json.dumps(self.result)) as model:
+            drawing = pipeline.extract([], '', 1, True, channel)
+        instructions = model.call_args.args[2]
+        for phrase in ('drawingQty 原样抄录', '图纸未列', '隐含辅料', 'style="warn"', 'style="muted"',
+                       '无铅焊锡丝，单位用 G', 'UV 胶统一用 G', '版本A'):
+            self.assertIn(phrase, instructions)
+
+        with patch.object(pipeline, 'call_model_json', return_value=json.dumps(self.audit)) as model:
+            pipeline.audit_and_verify([], drawing, [], [], {}, '', 1, True, channel)
+        instructions = model.call_args.args[2]
+        for phrase in ('targetIndex、marketPrices[].materialIndex 从 0 开始',
+                       'summary、issue、evidence、suggestion、rejectReason', '严禁出现从 0 开始的编号',
+                       '严禁出现任何内部字段或变量名', 'marketSnippets', '物料 #9', '未获取到公开平台行情证据',
+                       '禁止仅因展示样式提出问题'):
+            self.assertIn(phrase, instructions)
 
     def test_deep_cross_model_pipeline_evidence_lock_and_revision(self):
         first = self.result['bomItems'][0]
@@ -396,9 +462,9 @@ class QuoteTest(TestCase):
                'cutQty': 1, 'unit': 'PCS', 'customerSupplied': False, 'confidence': 'C'}
         payloads = {'bocha': {'data': {'webPages': None}}, 'brave': {'web': None},
                     'serper': {'organic': None}, 'tavily': {'results': None}}
-        groups = {
-            'serper': '(立创商城 OR szlcsc OR lcsc OR 1688 OR Mouser OR DigiKey)',
-            'brave': '(立创 OR szlcsc OR Mouser OR DigiKey)',
+        search_terms = {
+            'serper': '价格 OR 单价 立创商城 OR 1688 OR szlcsc OR Mouser OR DigiKey',
+            'brave': '(含税 OR 单价 OR 价格 OR price) (立创 OR szlcsc OR Mouser OR DigiKey)',
         }
         for provider, payload in payloads.items():
             with self.subTest(provider=provider):
@@ -421,10 +487,10 @@ class QuoteTest(TestCase):
                 matches, meta = web_search.search_materials([row], 1, config)
                 self.assertEqual(matches, {})
                 self.assertEqual(meta, web_search.search_meta('no_results', provider, 1))
-                if provider in groups:
+                if provider in search_terms:
                     exclusions = '-site:pinduoduo.com -site:yangkeduo.com'
                     self.assertEqual(queries, [
-                        f'DP1310/P2 插头 (含税 OR 单价 OR 价格 OR price) {groups[provider]} {exclusions}',
+                        f'DP1310/P2 插头 {search_terms[provider]} {exclusions}',
                         f'DP1310/P2 price 价格 {exclusions}',
                     ])
                 else:
@@ -450,7 +516,7 @@ class QuoteTest(TestCase):
         first, second = [call.args for call in request.await_args_list]
         self.assertTrue(first[2].startswith('Molex 50394-8051 连接器'))
         self.assertNotIn('冗长备注', first[2])
-        self.assertLessEqual(len(first[2].split(' (含税', 1)[0].removeprefix('Molex ')), 60)
+        self.assertLessEqual(len(first[2].split(' 价格 OR 单价', 1)[0].removeprefix('Molex ')), 60)
         self.assertEqual(second[2], 'Molex 50394-8051 price 价格 -site:pinduoduo.com -site:yangkeduo.com')
         self.assertEqual(first[3], second[3])
         self.assertEqual([(snippet.url, snippet.snippet) for snippet in matches[0]], [
@@ -474,6 +540,167 @@ class QuoteTest(TestCase):
             with self.subTest(spec=spec), patch.object(web_search, 'request_results', return_value=snippets) as request:
                 web_search.search_materials([{**row, 'spec': spec}], 1, config)
                 request.assert_awaited_once()
+
+    def test_search_config_unquotes_values_and_logs_only_invalid_fields(self):
+        config_env = {'AI_QUOTE_SEARCH_PROVIDER': '  " SeRpeR "  ',
+                      'AI_QUOTE_SEARCH_API_KEY': " ' test-key ' ",
+                      'AI_QUOTE_SEARCH_ENDPOINT': " ' https://google.serper.dev/search ' "}
+        with patch.dict(os.environ, config_env):
+            self.assertEqual(web_search.load_search_config(),
+                             web_search.SearchConfig('serper', 'test-key', 'https://google.serper.dev/search'))
+        for env_name, value, field in (
+            ('AI_QUOTE_SEARCH_PROVIDER', 'invalid-provider', 'provider'),
+            ('AI_QUOTE_SEARCH_API_KEY', 'invalid key', 'api_key'),
+            ('AI_QUOTE_SEARCH_ENDPOINT', 'https://mock.invalid/search?key=test-key#invalid', 'endpoint'),
+        ):
+            with self.subTest(field=field), patch.dict(os.environ, {**config_env, env_name: value}):
+                with self.assertLogs(web_search.logger, 'WARNING') as captured:
+                    self.assertIsNone(web_search.load_search_config())
+                self.assertEqual(captured.output, [
+                    f'WARNING:server.ai_quote.web_search:AI quote search configuration is invalid (field={field})',
+                ])
+
+    def test_exact_search_prefers_compact_connector_and_accepts_narrow_short_specs(self):
+        exclusions = web_search.SITE_EXCLUSIONS
+        for spec, code, brand, terms in (
+            ('适配 ABC123 XT30(2+2)-F.G.B 母头', '', 'Amass', 'Amass XT30(2+2)-F.G.B price 价格'),
+            ('ABC123', 'XYZ987 XT30（2+2）-F.G.B', '', 'XT30(2+2)-F.G.B price 价格'),
+            ('XT30(2+2)-F.G.B', 'ABC123', '', 'ABC123 price 价格'),
+            ('XH2.54-4P 插头', '', '', 'XH2.54-4P price 价格'),
+            ('UL1332 28AWG（这是远长于规格本身的图纸补充备注）', '', '未指定', 'UL1332 28AWG 单价 价格'),
+            ('GB/T 818', '', '', 'GB/T 818 单价 价格'),
+            ('20261216', '', '', None),
+            ('503948051 mm', '', '', None),
+            ('500mm 3PIN', '', '', None),
+            ('连接器 黑色', '', '', None),
+        ):
+            with self.subTest(spec=spec, code=code):
+                row = {'spec': spec, 'brand': brand, 'colorOrCode': code}
+                self.assertEqual(web_search.build_part_number_query(row, 'serper'),
+                                 f'{terms} {exclusions}' if terms else None)
+
+    def test_search_http_status_log_excludes_request_details(self):
+        config = web_search.SearchConfig('serper', 'test-key', 'https://google.serper.dev/search?secret=example')
+        row = {'spec': 'WL-PUBLIC-01'}
+        self.market_response = lambda request: httpx.Response(429)
+        with self.assertLogs(web_search.logger, 'WARNING') as captured:
+            results, meta = asyncio.run(web_search.search_candidates([(0, row)], config, None))
+        self.assertEqual(captured.output, [
+            'WARNING:server.ai_quote.web_search:AI quote market search unavailable '
+            '(provider=serper error_type=HTTPStatusError status=429)',
+        ])
+        self.assertEqual(results, {})
+        self.assertEqual(meta, web_search.search_meta('error', 'serper', 1))
+
+    def test_search_limits_concurrency_and_preserves_first_eight_in_input_order(self):
+        config = web_search.SearchConfig('serper', 'test', web_search.DEFAULT_ENDPOINTS['serper'])
+        candidates = [(i, {'spec': f'ITEM-{i}'}) for i in reversed(range(10))]
+
+        async def run():
+            active = set()
+            peak = 0
+            first_batch = asyncio.Event()
+            completed = []
+
+            async def request(client, config, query, deadline, cancel_event):
+                nonlocal peak
+                index = int(query.split()[0].split('-')[-1])
+                active.add(index)
+                peak = max(peak, len(active))
+                if len(active) == 4:
+                    first_batch.set()
+                if index == 9:
+                    await first_batch.wait()
+                    await asyncio.sleep(0)
+                else:
+                    await asyncio.sleep(0)
+                active.remove(index)
+                completed.append(index)
+                return [{'link': f'https://www.mouser.com/{index}', 'snippet': '单价 1 元'}]
+
+            with patch.object(web_search, 'request_results', side_effect=request) as search:
+                results, meta = await asyncio.wait_for(web_search.search_candidates(candidates, config, None), 2)
+            self.assertEqual(peak, 4)
+            self.assertNotEqual(completed[0], 9)
+            self.assertEqual(list(results), list(range(9, 1, -1)))
+            self.assertEqual(meta, web_search.search_meta('matched', 'serper', 8, 8))
+            self.assertEqual(len({call.args[3] for call in search.await_args_list}), 1)
+            self.assertEqual(len({id(call.args[0]) for call in search.await_args_list}), 1)
+
+        asyncio.run(run())
+
+    def test_search_deadline_skips_queued_queries_and_keeps_partial_results(self):
+        config = web_search.SearchConfig('serper', 'test', web_search.DEFAULT_ENDPOINTS['serper'])
+        candidates = [(i, {'spec': f'ITEM-{i}'}) for i in range(8)]
+
+        async def run():
+            clock = Mock()
+            clock.monotonic.return_value = 100
+            active = 0
+            elapsed = asyncio.Event()
+
+            async def request(client, config, query, deadline, cancel_event):
+                nonlocal active
+                active += 1
+                self.assertEqual(deadline, 145)
+                if active == 4:
+                    clock.monotonic.return_value = deadline
+                    elapsed.set()
+                await elapsed.wait()
+                return [{'link': 'https://www.mouser.com/spec', 'snippet': '技术规格'}]
+
+            with patch.object(web_search, 'time', clock), patch.object(web_search, 'request_results',
+                                                                       side_effect=request) as search:
+                results, meta = await asyncio.wait_for(web_search.search_candidates(candidates, config, None), 2)
+            self.assertEqual(search.await_count, 4)
+            self.assertEqual(list(results), [0, 1, 2, 3])
+            self.assertEqual(meta, web_search.search_meta('matched', 'serper', 4, 4))
+
+        asyncio.run(run())
+
+    def test_search_joins_cancelled_siblings_before_closing_client(self):
+        config = web_search.SearchConfig('serper', 'test', web_search.DEFAULT_ENDPOINTS['serper'])
+        candidates = [(i, {'spec': f'ITEM-{i}'}) for i in range(8)]
+
+        async def run():
+            cancel_event = Event()
+            started = asyncio.Event()
+            active = set()
+            closed = []
+
+            class Client:
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *error):
+                    self_test.assertFalse(active)
+                    closed.append(error[0])
+
+            async def request(client, config, query, deadline, cancel_event):
+                index = int(query.split()[0].split('-')[-1])
+                active.add(index)
+                if len(active) == 4:
+                    started.set()
+                try:
+                    await started.wait()
+                    if index == 0:
+                        cancel_event.set()
+                        raise pipeline.JobCancelled
+                    await asyncio.Future()
+                finally:
+                    await asyncio.sleep(0)
+                    active.remove(index)
+
+            self_test = self
+            with patch.object(web_search.httpx, 'AsyncClient', return_value=Client()), patch.object(
+                web_search, 'request_results', side_effect=request,
+            ) as search:
+                with self.assertRaises(pipeline.JobCancelled):
+                    await asyncio.wait_for(web_search.search_candidates(candidates, config, cancel_event), 2)
+            self.assertEqual(search.await_count, 4)
+            self.assertEqual(closed, [pipeline.JobCancelled])
+
+        asyncio.run(run())
 
     def test_search_failure_and_unconfigured_degrade_and_fast_skips_calls(self):
         self.result['bomItems'][0]['spec'] = 'WL-PUBLIC-01'

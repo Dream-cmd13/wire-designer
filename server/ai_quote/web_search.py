@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .catalog_match import extract_part_numbers
+from .catalog_match import extract_part_numbers, normalize
 
 logger = logging.getLogger(__name__)
 DEFAULT_ENDPOINTS = {
@@ -30,6 +30,14 @@ TOTAL_SEARCH_BUDGET_SECONDS = 45.0
 PRICE_SIGNALS = re.compile(r'[¥￥$元]|单价|阶梯|\b(?:USD|RMB|CNY|price)\b', re.IGNORECASE)
 SITE_EXCLUSIONS = ' '.join(f'-site:{domain}' for domain in BLOCKED_DOMAINS)
 GROUPED_PRICES = '(含税 OR 单价 OR 价格 OR price)'
+PAREN_CONNECTOR = re.compile(
+    r'(?<![A-Z0-9_/.-])[A-Z]+[0-9][A-Z0-9]*(?:[-_/.][A-Z0-9]+)*'
+    r'\([0-9]+(?:\+[0-9]+)*\)(?:[-_/.][A-Z0-9]+)*(?![A-Z0-9_/.-])'
+)
+SHORT_SPEC = re.compile(
+    r'(?:UL\s*[0-9]{3,5}(?:\s+[0-9]{1,2}\s*AWG)?|[0-9]{1,2}\s*AWG'
+    r'|(?:DIN|ISO|IEC|GB(?:/T)?)\s*[0-9]{2,6}(?:-[0-9]{1,4})?)'
+)
 
 
 @dataclass(frozen=True)
@@ -76,15 +84,28 @@ def safe_domain(url):
         return None
 
 
+def search_env(name):
+    value = os.getenv(name, '').strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+        return value[1:-1].strip()
+    return value
+
+
 def load_search_config():
-    provider = os.getenv('AI_QUOTE_SEARCH_PROVIDER', '').strip().lower()
-    api_key = os.getenv('AI_QUOTE_SEARCH_API_KEY', '').strip()
-    if not provider or not api_key:
+    provider = search_env('AI_QUOTE_SEARCH_PROVIDER').lower()
+    api_key = search_env('AI_QUOTE_SEARCH_API_KEY')
+    endpoint = search_env('AI_QUOTE_SEARCH_ENDPOINT')
+    if not any((provider, api_key, endpoint)):
         return None
-    endpoint = os.getenv('AI_QUOTE_SEARCH_ENDPOINT', '').strip() or DEFAULT_ENDPOINTS.get(provider)
-    if provider not in DEFAULT_ENDPOINTS or not safe_domain(endpoint) or not re.fullmatch(r'[!-~]+', api_key):
-        logger.warning('AI quote search configuration is invalid')
-        return None
+    endpoint = endpoint or DEFAULT_ENDPOINTS.get(provider)
+    for field, valid in (
+        ('provider', provider in DEFAULT_ENDPOINTS),
+        ('api_key', re.fullmatch(r'[!-~]+', api_key)),
+        ('endpoint', safe_domain(endpoint)),
+    ):
+        if not valid:
+            logger.warning('AI quote search configuration is invalid (field=%s)', field)
+            return None
     return SearchConfig(provider, api_key, endpoint)
 
 
@@ -164,7 +185,7 @@ def build_search_query(row, provider):
     suffixes = {
         'tavily': '含税 单价 采购 价格',
         'bocha': '含税 单价 立创 1688',
-        'serper': f'{GROUPED_PRICES} (立创商城 OR szlcsc OR lcsc OR 1688 OR Mouser OR DigiKey) {SITE_EXCLUSIONS}',
+        'serper': f'价格 OR 单价 立创商城 OR 1688 OR szlcsc OR Mouser OR DigiKey {SITE_EXCLUSIONS}',
         'brave': f'{GROUPED_PRICES} (立创 OR szlcsc OR Mouser OR DigiKey) {SITE_EXCLUSIONS}',
     }
     return f'{terms} {suffixes[provider]}'
@@ -175,14 +196,21 @@ def clean_text(value, limit):
 
 
 def build_part_number_query(row, provider):
-    model = next(
-        (token for key in ('colorOrCode', 'spec') for token in extract_part_numbers(clean_text(row.get(key), 800))),
-        None,
-    )
+    model = None
+    spec = normalize(clean_text(row.get('spec'), 800))
+    for field in (normalize(clean_text(row.get('colorOrCode'), 800)), spec):
+        connector = PAREN_CONNECTOR.search(field)
+        model = connector.group() if connector else next(extract_part_numbers(field), None)
+        if model:
+            break
+    price_terms = 'price 价格'
     if not model:
-        return None
+        short_spec = ' '.join(re.sub(r'\([^()]{16,}\)', ' ', spec).split())
+        if not SHORT_SPEC.fullmatch(short_spec):
+            return None
+        model, price_terms = short_spec, '单价 价格'
     brand = clean_text(row.get('brand'), 800)
-    terms = [brand, model, 'price 价格'] if brand and brand != '未指定' else [model, 'price 价格']
+    terms = [brand, model, price_terms] if brand and brand != '未指定' else [model, price_terms]
     if provider in ('serper', 'brave'):
         terms.append(SITE_EXCLUSIONS)
     return ' '.join(terms)
@@ -225,32 +253,54 @@ def search_materials(materials, quantity, config=None, cancel_event=None):
 async def search_candidates(candidates, config, cancel_event):
     from .pipeline import check_cancelled
 
-    results = {}
-    queried = errors = 0
     deadline = time.monotonic() + TOTAL_SEARCH_BUDGET_SECONDS
     date = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
-    async with httpx.AsyncClient(timeout=SINGLE_QUERY_TIMEOUT, follow_redirects=False) as client:
-        for index, row in candidates[:MAX_SEARCH_MATERIALS]:
+    semaphore = asyncio.Semaphore(4)
+
+    async def search_one(client, index, row):
+        async with semaphore:
             check_cancelled(cancel_event)
-            if time.monotonic() >= deadline:
-                break
             query = build_search_query(row, config.provider)
-            queried += 1
+            if time.monotonic() >= deadline:
+                return None
             snippets = {}
+            failed = False
+
             try:
                 rows = await request_results(client, config, query, deadline, cancel_event)
                 collect_snippets(rows, query, date, snippets)
                 check_cancelled(cancel_event)
                 if time.monotonic() < deadline and not any(map(has_price_signal, snippets.values())):
                     followup = build_part_number_query(row, config.provider)
-                    if followup:
+                    if followup and time.monotonic() < deadline:
                         rows = await request_results(client, config, followup, deadline, cancel_event)
                         collect_snippets(rows, followup, date, snippets)
+            except httpx.HTTPStatusError as error:
+                failed = True
+                logger.warning('AI quote market search unavailable (provider=%s error_type=%s status=%s)',
+                               config.provider, type(error).__name__, error.response.status_code)
             except (httpx.HTTPError, TimeoutError, AttributeError, TypeError, KeyError, ValueError) as error:
-                errors += 1
-                logger.warning('AI quote market search unavailable (%s)', type(error).__name__)
-            if snippets:
-                results[index] = sorted(snippets.values(), key=has_price_signal, reverse=True)[:MAX_SNIPPETS_PER_MATERIAL]
+                failed = True
+                logger.warning('AI quote market search unavailable (provider=%s error_type=%s)',
+                               config.provider, type(error).__name__)
+            ranked = sorted(snippets.values(), key=has_price_signal, reverse=True)
+            return index, ranked[:MAX_SNIPPETS_PER_MATERIAL], failed
+
     check_cancelled(cancel_event)
-    status = 'matched' if results else 'error' if errors else 'no_results'
-    return results, search_meta(status, config.provider, queried, len(results))
+    async with httpx.AsyncClient(timeout=SINGLE_QUERY_TIMEOUT, follow_redirects=False) as client:
+        tasks = [asyncio.create_task(search_one(client, index, row))
+                 for index, row in candidates[:MAX_SEARCH_MATERIALS]]
+        try:
+            outcomes = await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
+    check_cancelled(cancel_event)
+    searched = [outcome for outcome in outcomes if outcome is not None]
+    results = {index: snippets for index, snippets, _ in searched if snippets}
+    status = 'matched' if results else 'error' if any(failed for _, _, failed in searched) else 'no_results'
+    return results, search_meta(status, config.provider, len(searched), len(results))

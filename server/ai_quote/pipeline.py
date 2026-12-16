@@ -126,6 +126,9 @@ class Material(Fields):
     unitPrice: float | None = Field(ge=0, le=1000000)
     customerSupplied: bool
     note: str
+    drawingQty: str
+    sourceTag: Literal['图纸BOM', '隐含辅料', '备选', '客供']
+    style: Literal['normal', 'uv', 'warn', 'muted']
 
 
 class Process(Fields):
@@ -200,6 +203,12 @@ def extract(pages, text, quantity, pricing, channel, reasoning_effort=DEFAULT_RE
 {AUDIT}
 lengthMm 为成品最长尺寸毫米，未知为 null。netQty 和 cutQty 分别是每件净用量和含余量用量，
 按 M 米、PCS 个、SET 套、G 克、ML 毫升计，备选和重复项二者均置零。客供件标 customerSupplied。
+图纸 BOM 标明数量（如 2PCS、4PCS）时，drawingQty 原样抄录，禁止概写为“按需”。图纸 BOM 未列但因工艺补列的辅料或包材，
+填 drawingQty="图纸未列"、sourceTag="隐含辅料"、style="uv"。规格、线规或截面积冲突时标 style="warn"。
+客供件标 sourceTag="客供"、style="muted"；数量置零的备选或重复项标 sourceTag="备选"、style="muted"。
+其余正常物料标 sourceTag="图纸BOM"、style="normal"。
+有焊接或沾锡工序且原 BOM 未列焊材时，补列无铅焊锡丝，单位用 G。有 UV 胶绝缘固化工序且原 BOM 未列胶水时，
+补列 UV 胶，UV 胶统一用 G。两类补列均标为隐含辅料并使用 uv 样式。标题版本号统一写成“版本A”这类中文格式。
 unitPrice 为每单位含税人民币参考价。{'可按同类物料估价，无依据则为 null。' if pricing else '所有物料均填 null，不做估价。'}
 不声称已查库或联网，不计算总价。工序逐项给出名称、计费点数和依据。裁线按每根线每 500mm 向上取整后求和，
 电测、外观、包装人工分别按每件一次列出，优先选用这些标准工序名：{', '.join(processes)}。'''
@@ -622,7 +631,12 @@ summary 限 2～3 句（不超过 150 字），不复述页面已有的金额小
 禁止修改 A 级系统或历史库单价。仅凭同一物料的真实摘要核价，sourceUrl 必须原样复制。
 公开摘要优先采用含税人民币阶梯价；若 LCSC、Mouser、DigiKey 等权威摘要仅给出同型号美元未税阶梯价且档位接近订单需求，允许按 USD×7.25×1.13 换算为含税人民币参考价并标 verified=true，须在 unitConversionNote 注明原美元价、档位与换算公式。
 不能证明对应规格或缺少可靠价格与单位时 verified 必须为 false。剔除拼多多、样品、定金及引流低价。
-核实未税价和元/千个、元/百米、元/卷等单位换算。留空采购价模式不核验行情。对象索引从零开始。'''
+核实未税价和元/千个、元/百米、元/卷等单位换算。留空采购价模式不核验行情。
+JSON 的 targetIndex、marketPrices[].materialIndex 从 0 开始。summary、issue、evidence、suggestion、rejectReason
+是给工程师与采购的业务文案，严禁出现从 0 开始的编号（如材料0、材料8、工序0、工序9、材料索引8），
+也严禁出现任何内部字段或变量名（如 style、style:uv、style:warn、marketSnippets、targetIndex、cutQty）。
+用名称或从 1 开始的序号指代条目（如物料 #9、工序 #10）。缺少公开行情摘要时写“未获取到公开平台行情证据”。
+只针对实际用量、规格、工艺或成本等问题给出发现，禁止仅因展示样式提出问题。'''
     data = {
         'title': drawing.title, 'lengthMm': drawing.lengthMm, 'notes': text, 'quantity': quantity,
         'pricing': pricing, 'questions': drawing.questions, 'requirements': drawing.techRequirements,
@@ -831,10 +845,28 @@ def material_source(item, pricing, previous=None, match=None):
         channel = source = '待采购询价'
     else:
         channel = source = 'AI 类比估价，未联网'
+    previous_metadata = previous or {}
+    added = previous is None and 'priceEdited' in item
+    drawing_qty = item.get('drawingQty') or previous_metadata.get('drawingQty') or ('人工新增' if added else '按需')
+    source_tag = item.get('sourceTag')
+    if not source_tag:
+        if muted:
+            source_tag = '客供' if item['customerSupplied'] else '备选'
+        else:
+            source_tag = previous_metadata.get('sourceTag') or ('人工新增' if added else '图纸BOM')
+            if source_tag in ('客供', '备选'):
+                source_tag = '图纸BOM'
+
+    style = 'muted' if muted else 'normal'
+    if not muted:
+        for candidate in (item.get('style'), previous_metadata.get('style')):
+            if candidate in ('normal', 'uv', 'warn'):
+                style = candidate
+                break
     clean = {key: value for key, value in item.items() if key not in ('originalIndex', 'priceEdited')}
     return {**clean, **extra, 'unitPrice': price, 'sourceChannel': channel, 'sourceType': source,
             'confidence': confidence, 'reviewAdvice': advice, 'isMainMaterial': item['cutQty'] > 0,
-            'style': 'muted' if muted else 'normal'}
+            'drawingQty': drawing_qty, 'sourceTag': source_tag, 'style': style}
 
 
 def labor_row(operation, unit, rate, source, status, confidence):
