@@ -51,6 +51,9 @@ npm run deploy:publish -- $releaseId --verify-only
 - **网关契约**：线上 Nginx 对 `/api/ai-quote` 仅放行**无查询参数的 `POST`** 请求（非 `POST` 返回 `405`，携带 `?` 参数返回 `400`）。浏览器端上传图纸使用 multipart `POST /api/ai-quote`，列表/详情/下载/取消/删除/修订/扩展工价维护统一使用无查询参数 JSON `POST /api/ai-quote`（`{"action": "..."}`）。本地 `vite.config.ts` 的 `guardAiQuoteDevProxy` 插件已镜像上述限制，开发期即可提前暴露违规请求。
 - **发布基线**：已先后完成 SHUAI API 双模型与 7 档推理强度（默认 `high`）、AI 拆图报价 P0（异步任务、细粒度渲染锁、本地 SQLite 历史与等待体验）与 P1（物料库查价、页面在线修订重算、非标扩展工价维护）至 `https://designer.wltlink.com`（线上生效提交 `dev@b4bbba5`），公网抽检首页、`/ai-quote`、`/request-quote` 均返回 `200`，无查询参数 `POST /api/ai-quote` 返回 `401`，公开询价空请求返回 `400`，服务错误计数为 `0`。后续工作流优化提交 `dev@b574b0e` 补齐了 ESLint 缓存与本地代理守卫。
 - **运维备注**：若宿主机 systemd 单元启用了只读文件系统且尚未配置 `StateDirectory=wire-harness-ai-quote`，AI 拆图服务会自动降级至系统临时目录运行；建议由管理员在 systemd 单元补充该配置以跨宿主机重启持久保留历史记录与自定义扩展工价。
+- **宿主机环境与 AI 服务变量排查备注（2026-12-16 更新）**：
+  - 生产宿主机为 **CentOS 7（`systemd 219`，系统自带 `python3` 为 Python 3.6.8）**，给宿主机编写排查命令时禁止使用 `systemctl show --value`（改用 `systemctl show <unit> -p <属性> | cut -d= -f2`），宿主机侧诊断脚本须兼容 Python 3.6 语法（不使用 `:=` 等 3.8+ 特性）；
+  - AI 拆图服务运行在独立 Python 3.12 运行时中，并由启动器按环境变量白名单加载 `/etc/ai-drawing-quote/env`（因此业务变量不会直接出现在 `/proc/<PID>/environ`）；后续若新增环境变量，须同时写入环境文件与启动器白名单并重启服务（`AI_QUOTE_SEARCH_PROVIDER` / `AI_QUOTE_SEARCH_API_KEY` / `AI_QUOTE_SEARCH_ENDPOINT` 已于 2026-12-16 加入白名单并验证通过）。
 
 ## 旧服务器历史连接配置（2026-12-15 迁站前归档，已停用远端发布）
 
