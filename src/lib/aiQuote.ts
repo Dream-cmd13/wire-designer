@@ -7,13 +7,13 @@ export const AI_QUOTE_REASONING_EFFORT_LABELS = {
   none: '关闭 (none)',
   minimal: '极简 (minimal)',
   low: '低 (low)',
-  medium: '中 (medium)',
-  high: '高 (high · 默认)',
+  medium: '中 (medium · 默认)',
+  high: '高 (high)',
   xhigh: '超高 (xhigh)',
   max: '最高 (max)',
 } as const;
 export type AiQuoteReasoningEffort = keyof typeof AI_QUOTE_REASONING_EFFORT_LABELS;
-export const DEFAULT_AI_QUOTE_REASONING_EFFORT: AiQuoteReasoningEffort = 'high';
+export const DEFAULT_AI_QUOTE_REASONING_EFFORT: AiQuoteReasoningEffort = 'medium';
 
 export function isAiQuoteReasoningEffort(value: string): value is AiQuoteReasoningEffort {
   return Object.prototype.hasOwnProperty.call(AI_QUOTE_REASONING_EFFORT_LABELS, value);
@@ -59,6 +59,7 @@ export interface AiQuoteJobSummary {
   reasoningEffort: AiQuoteReasoningEffort;
   status: AiQuoteJobStatus;
   stage: AiQuoteJobStage;
+  failedStage?: AiQuoteJobStage | null;
   createdAt: string;
   startedAt: string | null;
   finishedAt: string | null;

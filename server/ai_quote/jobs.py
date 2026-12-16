@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import Condition, Lock
+from threading import Condition, Event, Lock
 from uuid import uuid4
 
 from pydantic import Field, ValidationError
@@ -54,7 +54,7 @@ def serialize(row, detail=False):
         'analysisDepth': 'analysis_depth', 'criticModelKey': 'critic_model_key',
         'criticModelLabel': 'critic_model_label', 'reasoningEffort': 'reasoning_effort', 'status': 'status', 'stage': 'stage',
         'createdAt': 'created_at', 'startedAt': 'started_at', 'finishedAt': 'finished_at',
-        'updatedAt': 'updated_at', 'revisionCount': 'revision_count',
+        'updatedAt': 'updated_at', 'revisionCount': 'revision_count', 'failedStage': 'failed_stage',
     }
     result = {key: row[column] for key, column in fields.items()}
     result['fileNames'] = json.loads(row['file_names_json'])
@@ -103,6 +103,7 @@ class JobStore:
         self.futures_changed = Condition()
         self.reserved = Counter()
         self.futures = {}
+        self.cancel_events = {}
 
     @contextmanager
     def connection(self):
@@ -143,6 +144,7 @@ class JobStore:
                 ('analysis_depth', "TEXT NOT NULL DEFAULT 'deep'"),
                 ('critic_model_key', "TEXT NOT NULL DEFAULT 'same'"), ('critic_model_label', 'TEXT'),
                 ('settings_json', 'TEXT'), ('meta_json', 'TEXT'), ('revision_count', 'INTEGER NOT NULL DEFAULT 0'),
+                ('failed_stage', 'TEXT'),
             ):
                 if name not in columns:
                     connection.execute(f'ALTER TABLE ai_quote_jobs ADD COLUMN {name} {definition}')
@@ -160,7 +162,7 @@ class JobStore:
                 self.write_rates(connection, pipeline.baseline_extended_rates().values(), None)
             timestamp = now()
             recovered = connection.execute("""
-                UPDATE ai_quote_jobs SET status = 'failed', stage = 'failed', error = ?,
+                UPDATE ai_quote_jobs SET status = 'failed', failed_stage = stage, stage = 'failed', error = ?,
                     finished_at = ?, updated_at = ? WHERE status IN ('queued', 'running')
                 RETURNING id, user_id
             """, (RESTART_ERROR, timestamp, timestamp)).fetchall()
@@ -274,12 +276,16 @@ class JobStore:
                 self.release_reservation(user_id)
                 reserved = False
             try:
+                cancel_event = Event()
                 with self.futures_changed:
+                    self.cancel_events[job_id] = cancel_event
                     future = self.executor.submit(self.run, row, pages, channel, settings, catalog_prices,
-                                                  extended_rates, critic_channel, historical_prices)
+                                                  extended_rates, critic_channel, historical_prices, cancel_event)
                     self.futures[job_id] = future
             except RuntimeError:
-                self.fail(row, FAILURE_ERROR)
+                with self.futures_changed:
+                    self.cancel_events.pop(job_id, None)
+                self.fail(row, FAILURE_ERROR, failed_stage='queued')
                 return self.get(user_id, job_id)
             future.add_done_callback(lambda finished: self.finish(finished, user_id, job_id, folder))
         finally:
@@ -302,46 +308,60 @@ class JobStore:
                 WHERE id = ? AND user_id = ? AND status = ?
             """, (*values, now(), row['id'], row['user_id'], current)).rowcount == 1
 
-    def fail(self, row, message):
+    def fail(self, row, message, failed_stage=None):
         for status in ACTIVE:
-            if self.transition(row, status, "status = 'failed', stage = 'failed', error = ?, finished_at = ?",
-                               (message, now())):
+            if self.transition(row, status,
+                               "status = 'failed', stage = 'failed', error = ?, finished_at = ?, failed_stage = ?",
+                               (message, now(), failed_stage)):
+                logger.warning('AI quote job failed (stage=%s)', failed_stage or 'unknown')
                 break
 
-    def run(self, row, pages, channel, settings, catalog_prices, extended_rates, critic_channel, historical_prices):
+    def run(self, row, pages, channel, settings, catalog_prices, extended_rates, critic_channel, historical_prices,
+            cancel_event):
         job_id = row['id']
         workbook = self.workbooks / f'{job_id}.xlsx'
         temporary = workbook.with_suffix('.tmp')
         page_directory = self.pages / job_id
         completed = False
+        current_stage = 'analyzing'
         try:
             if not self.transition(row, 'queued', "status = 'running', stage = 'analyzing', started_at = ?", (now(),)):
                 return
             notes, quantity, effort = row['notes'], row['quantity'], row['reasoning_effort']
             pricing = row['mode'] == 'estimate'
-            drawing = pipeline.extract(pages, notes, quantity, pricing, channel, effort, extended_rates)
+            drawing = pipeline.extract(pages, notes, quantity, pricing, channel, effort, extended_rates,
+                                       cancel_event=cancel_event)
             depth = row['analysis_depth']
-            prepared = review = search = None
+            prepared = review = search = audit_error = None
             snippets = {}
             if depth == 'deep':
                 if not self.transition(row, 'running', "stage = 'researching'"):
                     return
+                current_stage = 'researching'
                 prepared = pipeline.prepare_quote(drawing, pricing, settings, catalog_prices, extended_rates,
                                                   historical_prices)
                 if pricing:
-                    snippets, search = web_search.search_materials(prepared[0], quantity)
+                    snippets, search = web_search.search_materials(prepared[0], quantity, cancel_event=cancel_event)
                 if not self.transition(row, 'running', "stage = 'auditing'"):
                     return
-                review = pipeline.audit_and_verify(pages, drawing, *prepared[:2], snippets, notes, quantity,
-                                                   pricing, critic_channel, effort)
+                current_stage = 'auditing'
+                try:
+                    review = pipeline.audit_and_verify(pages, drawing, *prepared[:2], snippets, notes, quantity,
+                                                       pricing, critic_channel, effort, cancel_event=cancel_event)
+                except pipeline.QuoteError as error:
+                    pipeline.check_cancelled(cancel_event)
+                    logger.warning('AI quote critic audit degraded (status=%s)', error.status)
+                    audit_error = str(error)
             if not self.transition(row, 'running', "stage = 'building'"):
                 return
+            current_stage = 'building'
             result, contents = pipeline.build_quote(drawing, pages, notes, quantity, pricing, settings,
                                                     channel.label, effort, catalog_prices, extended_rates,
                                                     historical_prices=historical_prices, analysis_depth=depth,
                                                     critic_model_label=row['critic_model_label'],
                                                     web_snippets_by_index=snippets, search_meta=search,
-                                                    audit_review=review, prepared=prepared)
+                                                    audit_review=review, prepared=prepared, audit_error=audit_error)
+            pipeline.check_cancelled(cancel_event)
             page_directory.mkdir(mode=0o700)
             for page in pages:
                 page.replace(page_directory / page.name)
@@ -354,11 +374,13 @@ class JobStore:
                 (result['title'], json.dumps(result, ensure_ascii=False), workbook.name, now(), json.dumps(settings),
                  json.dumps({'techRequirements': result.get('techRequirements', [])}, ensure_ascii=False)),
             )
+        except pipeline.JobCancelled:
+            return
         except pipeline.QuoteError as error:
-            self.fail(row, str(error))
+            self.fail(row, str(error), failed_stage=current_stage)
         except Exception as error:
             logger.error('AI quote processing failed (%s)', type(error).__name__)
-            self.fail(row, FAILURE_ERROR)
+            self.fail(row, FAILURE_ERROR, failed_stage=current_stage)
         finally:
             self.remove_file(temporary)
             if not completed:
@@ -376,6 +398,7 @@ class JobStore:
         finally:
             with self.futures_changed:
                 self.futures.pop(job_id, None)
+                self.cancel_events.pop(job_id, None)
                 self.futures_changed.notify_all()
 
     def list(self, user_id, limit):
@@ -404,6 +427,8 @@ class JobStore:
             return self.get(user_id, job_id)
         with self.futures_changed:
             future = self.futures.get(job_id)
+            if cancel_event := self.cancel_events.get(job_id):
+                cancel_event.set()
         if future is not None:
             future.cancel()
         return serialize(row, detail=True)

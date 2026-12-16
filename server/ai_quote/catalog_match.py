@@ -11,6 +11,15 @@ import httpx
 logger = logging.getLogger(__name__)
 PAGE_SIZE = 1000
 MAX_PAGES = 10
+MODEL_TOKEN = re.compile(r'[A-Z0-9]+(?:[-_/.][A-Z0-9]+)*')
+GENERIC_MODEL = re.compile(r'^(?:UL\d+|\d+AWG(?:X\d+C?)?|\d+WAG|L?\d+(?:\.\d+)?'
+                           r'(?:MM2?|CM|M|TS|V|A|C|PIN|P)|CAT\d+E?|IP\d+|OD\d.*)$')
+DATE_MODEL = re.compile(r'(?:19|20)[0-9]{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])')
+NUMERIC_MODEL_PREFIX = re.compile(r'[/._+%¥$€£Ω±ΦØ×-]\s*$')
+NUMERIC_MODEL_SUFFIX = re.compile(
+    r'^[._-]|^\s*(?:[/+%¥$€£Ω×]|(?:MM2?|CM|KM|M|AWG|WAG|TS|V|A|C|PIN|P|PCS|SET|KG|MG|G|MA|MV|W|'
+    r'KΩ|OHM|HZ|KHZ|MHZ|USD|RMB|CNY)(?![A-Z0-9])|毫米|厘米|米(?!制)|千克|克|平方|伏|安培|欧姆|元|芯|个|件|只|套)'
+)
 
 
 @dataclass(frozen=True)
@@ -150,38 +159,73 @@ def compact_model(value):
     return re.sub(r'[-_]', '', value)
 
 
+def numeric_model_key(token):
+    if not re.fullmatch(r'[0-9]+(?:-[0-9]+)*', token):
+        return None
+    digits = token.replace('-', '')
+    return digits if len(digits) >= 7 and not DATE_MODEL.fullmatch(digits) else None
+
+
+def is_alphanumeric_model(token):
+    return len(token) >= 5 and re.search('[A-Z]', token) is not None and re.search('[0-9]', token) is not None
+
+
+def is_historical_alphanumeric_model(token):
+    return (is_alphanumeric_model(token) and not GENERIC_MODEL.fullmatch(token)
+            and (token[0].isalpha() or re.search('[A-Z]{2}', token) is not None))
+
+
+def numeric_token_key(text, match):
+    key = numeric_model_key(match.group())
+    if key and not NUMERIC_MODEL_PREFIX.search(text[:match.start()]) and not NUMERIC_MODEL_SUFFIX.match(text[match.end():]):
+        return key
+    return None
+
+
+def extract_part_numbers(value):
+    text = normalize(value)
+    for match in MODEL_TOKEN.finditer(text):
+        token = match.group()
+        if is_historical_alphanumeric_model(token) or numeric_token_key(text, match):
+            yield token
+
+
 def historical_model_tokens(entry):
     spec = normalize(entry.spec)
     non_model_categories = ('电线', '线材', '网线', '热缩管', '号码管', '套管', '标签',
                             '胶带', '防水袋', '纸箱', '紙箱', '外箱', '客供')
     if '+' in spec or any(label in entry.category + spec for label in non_model_categories):
         return []
-    generic = re.compile(r'^(?:UL\d+|\d+AWG(?:X\d+C?)?|\d+WAG|L?\d+(?:\.\d+)?'
-                         r'(?:MM2?|CM|M|TS|V|A|C|PIN|P)|CAT\d+E?|IP\d+|OD\d.*)$')
-    return [
-        token for token in re.findall(r'[A-Z0-9]+(?:[-_/.][A-Z0-9]+)*', spec)
-        if len(token) >= 5 and re.search('[A-Z]', token) and re.search('[0-9]', token)
-        and not generic.fullmatch(token) and (token[0].isalpha() or re.search('[A-Z]{2}', token))
-    ]
+    return list(extract_part_numbers(spec))
 
 
 def exact_model(item, entry):
     fields = [normalize(value) for value in (item.spec, item.colorOrCode)]
-    text = ' '.join([*fields, normalize(item.note)])
+    note = normalize(item.note)
+    text = ' '.join([*fields, note])
     if isinstance(entry, HistoricalPriceEntry):
         if '+' in fields[0]:
             return False
-        return any(re.search(rf'(?<![A-Z0-9_/.-]){re.escape(token)}(?![A-Z0-9_/.-])', text)
-                   for token in historical_model_tokens(entry))
-    for value in (entry.model, entry.code):
-        token = normalize(value)
-        if len(token) < 5 or not re.search('[A-Z]', token) or not re.search('[0-9]', token):
-            continue
-        if re.search(rf'(?<![A-Z0-9]){re.escape(token)}(?![A-Z0-9])', text):
+        tokens = historical_model_tokens(entry)
+        if any(is_alphanumeric_model(token) and
+               re.search(rf'(?<![A-Z0-9_/.-]){re.escape(token)}(?![A-Z0-9_/.-])', text)
+               for token in tokens):
             return True
-        if any(compact_model(field) == compact_model(token) for field in fields):
-            return True
-    return False
+    else:
+        tokens = [normalize(value) for value in (entry.model, entry.code)]
+        for token in tokens:
+            if not is_alphanumeric_model(token):
+                continue
+            if re.search(rf'(?<![A-Z0-9]){re.escape(token)}(?![A-Z0-9])', text):
+                return True
+            if any(compact_model(field) == compact_model(token) for field in fields):
+                return True
+
+    numeric_keys = {key for token in tokens if (key := numeric_model_key(token))}
+    return bool(numeric_keys) and any(
+        numeric_token_key(field, match) in numeric_keys
+        for field in (*fields, note) for match in MODEL_TOKEN.finditer(field)
+    )
 
 
 def match_historical_material(item, historical_entries):
@@ -192,7 +236,7 @@ def match_historical_material(item, historical_entries):
     exact = [entry for entry in allowed if exact_model(item, entry)]
     spec = re.sub(r'\s+', '', normalize(item.spec))
     hits = exact or ([entry for entry in allowed if re.sub(r'\s+', '', normalize(entry.spec)) == spec]
-                     if len(spec) >= 6 else [])
+                     if len(spec) >= 6 and not DATE_MODEL.fullmatch(spec.replace('-', '')) else [])
     if len({round(entry.price, 4) for entry in hits}) != 1:
         return None
     entry = min(hits, key=lambda hit: (hit.platform_no, hit.source_excel_file, hit.spec, hit.price))

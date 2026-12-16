@@ -265,6 +265,10 @@ function EvidenceBoard({ summary }: { summary: AiQuoteEvidenceSummary }) {
         {summary.pendingMaterialCount > 0 && <> · 待核价 {summary.pendingMaterialCount} 项</>}
       </span>
     </div>
+    {audit.status === 'failed' && <div role="status" className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-amber-900">
+      <p className="font-medium">反方复核未完成，已保留初版拆图结果，可先人工复核或重新提交。</p>
+      {audit.summary && <p className="mt-1">{audit.summary}</p>}
+    </div>}
     <p className="text-xs text-slate-600">{costTotal > 0 ? '进度条按材料费金额占比绘制' : '材料费合计为零，进度条按物料项数占比绘制'}</p>
     <div className="flex h-2 overflow-hidden rounded-full bg-slate-100" role="img" aria-label="各级材料占比分布">
       {grades.map(grade => <span key={grade} className={tones[grade]} style={{ width: total ? (100 * distribution[grade] / total) + '%' : 0 }} />)}
@@ -312,11 +316,13 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
   const purchasingCount = materials.filter(item => item.cutQty && !isCustomerSuppliedMaterial(item)).length;
   const pendingMaterialCount = materials.filter(item => item.cutQty > 0 && !isCustomerSuppliedMaterial(item) && item.unitPrice == null).length;
   const pricedMaterialItems = materials.filter(item => item.cutQty > 0 && !isCustomerSuppliedMaterial(item) && item.unitPrice != null);
+  const verifiedMaterialCount = pricedMaterialItems.filter(item => item.confidence === 'A' || item.confidence === 'B').length;
   const pricedMaterialSubtotal = pricedMaterialItems.reduce((sum, item) => sum + item.cutQty * (item.unitPrice ?? 0), 0);
 
   const pendingLaborCount = labor.filter(isPendingLaborItem).length;
   const systemLaborCount = labor.filter(item => item.source.startsWith('系统工价')).length;
   const pricedLaborItems = labor.filter(item => !isPendingLaborItem(item));
+  const verifiedLaborCount = pricedLaborItems.filter(item => item.confidence === 'A' || item.confidence === 'B').length;
   const pricedLaborSubtotal = pricedLaborItems.reduce((sum, item) => sum + item.points * item.rate, 0);
 
   const activeFilter: ReviewSectionFilter = sectionFilter === 'questions' && questions.length === 0 ? 'all' : sectionFilter;
@@ -406,11 +412,11 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
             <strong className="mt-1 block text-xl font-semibold tabular-nums wrap-anywhere">¥{totals.totalPrice}</strong>
           </div>
           <div className="rounded-xl border border-slate-200 bg-white p-3.5">
-            <div className="text-xs text-slate-500">单件物料小计（{pricedMaterialItems.length}/{purchasingCount} 项已核）</div>
+            <div className="text-xs text-slate-500">单件物料小计（已填价 {pricedMaterialItems.length}/{purchasingCount} · 已核 {verifiedMaterialCount}）</div>
             <strong className="mt-1 block text-lg font-semibold tabular-nums text-slate-900">{formatCurrency(pricedMaterialSubtotal)}</strong>
           </div>
           <div className="rounded-xl border border-slate-200 bg-white p-3.5">
-            <div className="text-xs text-slate-500">单件工艺小计（{pricedLaborItems.length}/{labor.length} 项已核）</div>
+            <div className="text-xs text-slate-500">单件工艺小计（已填价 {pricedLaborItems.length}/{labor.length} · 已核 {verifiedLaborCount}）</div>
             <strong className="mt-1 block text-lg font-semibold tabular-nums text-slate-900">{formatCurrency(pricedLaborSubtotal)}</strong>
           </div>
         </div>
@@ -442,11 +448,11 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
           {(pricedMaterialItems.length > 0 || pricedLaborItems.length > 0) && (
             <div className="grid gap-3 sm:grid-cols-2">
               <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-4 py-2.5">
-                <span className="text-xs text-slate-600">已核物料参考小计（{pricedMaterialItems.length}/{purchasingCount} 项）</span>
+                <span className="text-xs text-slate-600">物料参考小计（已填价 {pricedMaterialItems.length}/{purchasingCount} 项 · 已核 {verifiedMaterialCount} 项）</span>
                 <strong className="text-sm font-semibold tabular-nums text-slate-900">{formatCurrency(pricedMaterialSubtotal)} / 件</strong>
               </div>
               <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-4 py-2.5">
-                <span className="text-xs text-slate-600">已核工艺参考小计（{pricedLaborItems.length}/{labor.length} 项）</span>
+                <span className="text-xs text-slate-600">工艺参考小计（已填价 {pricedLaborItems.length}/{labor.length} 项 · 已核 {verifiedLaborCount} 项）</span>
                 <strong className="text-sm font-semibold tabular-nums text-slate-900">{formatCurrency(pricedLaborSubtotal)} / 件</strong>
               </div>
             </div>
@@ -559,9 +565,9 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
                 <thead className="border-b border-slate-200 bg-slate-50/50 text-slate-500">
                   <tr>
                     <th className="px-4 py-2.5 font-medium">物料与规格</th>
-                    <th className="px-3 py-2.5 text-right font-medium">用量 / 件</th>
-                    <th className="px-3 py-2.5 text-right font-medium">含税单价</th>
-                    <th className="px-4 py-2.5 text-right font-medium">单件小计</th>
+                    <th className="whitespace-nowrap px-3 py-2.5 text-right font-medium">用量 / 件</th>
+                    <th className="whitespace-nowrap px-3 py-2.5 text-right font-medium">含税单价</th>
+                    <th className="whitespace-nowrap px-4 py-2.5 text-right font-medium">单件小计</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -610,7 +616,7 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
                             {materialSourceBadgeLabel(item)}
                           </span>
                         </div>
-                        {(item.priceRange || item.queryDate || marketUrl || item.reviewAdvice) && <div className="max-w-56 whitespace-normal break-words text-[11px] text-slate-600">
+                        {(item.priceRange || item.queryDate || marketUrl || item.reviewAdvice) && <div className="ml-auto mt-1 max-w-56 whitespace-normal break-words text-[11px] text-slate-600">
                           {item.priceRange && <p>{item.priceRange}</p>}
                           {item.queryDate && <p>查询日期 {item.queryDate}</p>}
                           {marketUrl && <a href={marketUrl} target="_blank" rel="noopener noreferrer" className="text-blue-700 underline">查看行情来源</a>}
@@ -658,8 +664,8 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
                 <thead className="border-b border-slate-200 bg-slate-50/50 text-slate-500">
                   <tr>
                     <th className="px-4 py-2.5 font-medium">工序与核算说明</th>
-                    <th className="px-3 py-2.5 text-right font-medium">计价明细与来源</th>
-                    <th className="px-4 py-2.5 text-right font-medium">单件小计</th>
+                    <th className="whitespace-nowrap px-3 py-2.5 text-right font-medium">计价明细与来源</th>
+                    <th className="whitespace-nowrap px-4 py-2.5 text-right font-medium">单件小计</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -1069,6 +1075,7 @@ function QuoteWorkspace({ userId }: { userId: string }) {
   const [busyAction, setBusyAction] = useState<{ id: string; type: 'cancel' | 'delete' | 'download' } | null>(null);
   const [currentTime, setCurrentTime] = useState(() => Date.now());
   const submitRequest = useRef<AbortController | null>(null);
+  const quoteForm = useRef<HTMLFormElement>(null);
   const historyRequest = useRef<AbortController | null>(null);
   const detailRequest = useRef<AbortController | null>(null);
   const actionRequest = useRef<AbortController | null>(null);
@@ -1210,12 +1217,11 @@ function QuoteWorkspace({ userId }: { userId: string }) {
     setFiles(next);
   }
 
-  async function submit(event: SubmitEvent<HTMLFormElement>) {
-    event.preventDefault();
+  async function submit(formElement: HTMLFormElement, effort: AiQuoteReasoningEffort) {
     if (!files.length || submitRequest.current) return;
-    const form = new FormData(event.currentTarget);
+    const form = new FormData(formElement);
     form.set('modelKey', modelKey);
-    form.set('reasoningEffort', reasoningEffort);
+    form.set('reasoningEffort', effort);
     form.set('analysisDepth', analysisDepth);
     form.set('criticModelKey', analysisDepth === 'deep' ? criticModel : DEFAULT_AI_QUOTE_CRITIC_MODEL);
     files.forEach(file => form.append('drawings', file));
@@ -1238,6 +1244,15 @@ function QuoteWorkspace({ userId }: { userId: string }) {
     }
   }
 
+  function retry(effort: AiQuoteReasoningEffort) {
+    const form = quoteForm.current;
+    if (!form || !form.reportValidity()) return;
+    setReasoningEffort(effort);
+    void submit(form, effort);
+  }
+
+  const canReduceReasoningEffort = [reasoningEffort, selected?.reasoningEffort]
+    .some(effort => effort === 'high' || effort === 'xhigh' || effort === 'max');
   const effectiveSidebarCollapsed = sidebarCollapsed && Boolean(selectedId);
   const missingRequirements = [
     !files.length ? '上传至少 1 份图纸' : null,
@@ -1252,7 +1267,10 @@ function QuoteWorkspace({ userId }: { userId: string }) {
       <div className={`min-w-0 border-b border-slate-200 bg-white lg:h-full lg:overflow-y-auto lg:border-r lg:border-b-0 ${
         effectiveSidebarCollapsed ? 'lg:hidden' : ''
       }`}>
-        <form className="p-4 sm:p-5" onSubmit={submit}>
+        <form ref={quoteForm} className="p-4 sm:p-5" onSubmit={event => {
+          event.preventDefault();
+          void submit(event.currentTarget, reasoningEffort);
+        }}>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-base font-semibold text-slate-900">产品资料</h2>
             <button type="button" className={secondary} onClick={() => setShowExtendedRates(true)}>非标扩展工价</button>
@@ -1483,6 +1501,17 @@ function QuoteWorkspace({ userId }: { userId: string }) {
               <p className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-sm text-slate-700">{selected.status === 'cancelled'
                 ? '任务已取消。'
                 : currentDetail?.error || '报价任务未能完成。'}</p>
+              {selected.status === 'failed' && selected.failedStage && Object.hasOwn(AI_QUOTE_JOB_STAGE_LABELS, selected.failedStage) && (
+                <p className="text-sm text-slate-700">失败阶段：{AI_QUOTE_JOB_STAGE_LABELS[selected.failedStage]}</p>
+              )}
+              {selected.status === 'failed' && files.length > 0 && !pending && (
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" className={secondary} onClick={() => retry(reasoningEffort)}>立即重试</button>
+                  {canReduceReasoningEffort && (
+                    <button type="button" className={secondary} onClick={() => retry('medium')}>降为中等推理重试</button>
+                  )}
+                </div>
+              )}
               <p className="text-sm text-slate-600">可在左侧调整参数或补充说明后重新提交。</p>
             </div>
           </div>

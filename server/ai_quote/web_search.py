@@ -1,4 +1,5 @@
 """Bounded, optional public market research."""
+import asyncio
 import ipaddress
 import json
 import logging
@@ -12,6 +13,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .catalog_match import extract_part_numbers
+
 logger = logging.getLogger(__name__)
 DEFAULT_ENDPOINTS = {
     'tavily': 'https://api.tavily.com/search',
@@ -24,6 +27,9 @@ MAX_SEARCH_MATERIALS = 8
 MAX_SNIPPETS_PER_MATERIAL = 4
 SINGLE_QUERY_TIMEOUT = 12.0
 TOTAL_SEARCH_BUDGET_SECONDS = 45.0
+PRICE_SIGNALS = re.compile(r'[¥￥$元]|单价|阶梯|\b(?:USD|RMB|CNY|price)\b', re.IGNORECASE)
+SITE_EXCLUSIONS = ' '.join(f'-site:{domain}' for domain in BLOCKED_DOMAINS)
+GROUPED_PRICES = '(含税 OR 单价 OR 价格 OR price)'
 
 
 @dataclass(frozen=True)
@@ -95,7 +101,10 @@ def search_meta(status, provider=None, queried=0, hits=0):
     return {'status': status, 'provider': provider, 'queriedCount': queried, 'hitCount': hits}
 
 
-def request_results(client, config, query, deadline):
+async def request_results(client, config, query, deadline, cancel_event=None):
+    from .pipeline import await_upstream, check_cancelled
+
+    check_cancelled(cancel_event)
     count = MAX_SNIPPETS_PER_MATERIAL
     headers = {'Authorization': 'Bearer ' + config.api_key}
     method = 'POST'
@@ -113,14 +122,18 @@ def request_results(client, config, query, deadline):
     timeout = min(SINGLE_QUERY_TIMEOUT, deadline - time.monotonic())
     if timeout <= 0:
         raise TimeoutError
-    with client.stream(method, config.endpoint, headers=headers, timeout=timeout, **arguments) as response:
-        response.raise_for_status()
-        contents = bytearray()
-        for chunk in response.iter_bytes():
-            contents.extend(chunk)
-            if len(contents) > 1024 * 1024 or time.monotonic() >= deadline:
-                raise ValueError('search response exceeded budget')
-    payload = json.loads(contents)
+    async def request():
+        async with client.stream(method, config.endpoint, headers=headers, timeout=timeout, **arguments) as response:
+            response.raise_for_status()
+            contents = bytearray()
+            async for chunk in response.aiter_bytes():
+                check_cancelled(cancel_event)
+                contents.extend(chunk)
+                if len(contents) > 1024 * 1024 or time.monotonic() >= deadline:
+                    raise ValueError('search response exceeded budget')
+            return contents
+
+    payload = json.loads(await await_upstream(request, deadline, cancel_event))
     if not isinstance(payload, dict):
         raise ValueError('invalid search response')
     if config.provider == 'tavily':
@@ -140,12 +153,19 @@ def build_search_query(row, provider):
     brand, spec, code = (clean_text(row.get(key), 800) for key in ('brand', 'spec', 'colorOrCode'))
     if not re.search(r'[A-Za-z0-9]', code) or code.casefold() in spec.casefold():
         code = ''
+    if len(spec) > 60:
+        original_spec = spec
+        spec = re.sub(r'\([^()]{16,}\)|（[^（）]{16,}）', ' ', spec)
+        spec = clean_text(spec, 60)
+        model = next(extract_part_numbers(original_spec), '')
+        if model and model not in extract_part_numbers(spec):
+            code = ' '.join(dict.fromkeys(part for part in (model, code) if part))
     terms = ' '.join(part for part in (brand, spec, code) if part and part != '未指定')
     suffixes = {
         'tavily': '含税 单价 采购 价格',
         'bocha': '含税 单价 立创 1688',
-        'serper': '含税 单价 立创商城 OR 1688 OR szlcsc OR Mouser -site:pinduoduo.com -site:yangkeduo.com',
-        'brave': '含税 单价 立创 OR Mouser OR DigiKey -site:pinduoduo.com -site:yangkeduo.com',
+        'serper': f'{GROUPED_PRICES} (立创商城 OR szlcsc OR lcsc OR 1688 OR Mouser OR DigiKey) {SITE_EXCLUSIONS}',
+        'brave': f'{GROUPED_PRICES} (立创 OR szlcsc OR Mouser OR DigiKey) {SITE_EXCLUSIONS}',
     }
     return f'{terms} {suffixes[provider]}'
 
@@ -154,42 +174,83 @@ def clean_text(value, limit):
     return ' '.join(value.split())[:limit] if isinstance(value, str) else ''
 
 
-def search_materials(materials, quantity, config=None):
+def build_part_number_query(row, provider):
+    model = next(
+        (token for key in ('colorOrCode', 'spec') for token in extract_part_numbers(clean_text(row.get(key), 800))),
+        None,
+    )
+    if not model:
+        return None
+    brand = clean_text(row.get('brand'), 800)
+    terms = [brand, model, 'price 价格'] if brand and brand != '未指定' else [model, 'price 价格']
+    if provider in ('serper', 'brave'):
+        terms.append(SITE_EXCLUSIONS)
+    return ' '.join(terms)
+
+
+def has_price_signal(snippet):
+    return PRICE_SIGNALS.search(snippet.snippet) is not None
+
+
+def collect_snippets(rows, query, date, snippets):
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        url = item.get('url') or item.get('link')
+        if not (domain := safe_domain(url)):
+            continue
+        snippet = SearchSnippet(
+            clean_text(item.get('title') or item.get('name'), 160), url, domain,
+            clean_text(item.get('content') or item.get('snippet') or item.get('summary')
+                       or item.get('description'), 400), query, date,
+        )
+        existing = snippets.get(url)
+        if existing is None or (has_price_signal(snippet) and not has_price_signal(existing)):
+            snippets[url] = snippet
+
+
+def search_materials(materials, quantity, config=None, cancel_event=None):
+    from .pipeline import check_cancelled
+
+    check_cancelled(cancel_event)
     candidates = [(index, row) for index, row in enumerate(materials) if is_searchable_material(row)]
     if not candidates:
         return {}, search_meta('skipped_all_matched')
     config = config or load_search_config()
     if config is None:
         return {}, search_meta('unconfigured')
+    return asyncio.run(search_candidates(candidates, config, cancel_event))
+
+
+async def search_candidates(candidates, config, cancel_event):
+    from .pipeline import check_cancelled
+
     results = {}
     queried = errors = 0
     deadline = time.monotonic() + TOTAL_SEARCH_BUDGET_SECONDS
     date = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
-    with httpx.Client(timeout=SINGLE_QUERY_TIMEOUT, follow_redirects=False) as client:
+    async with httpx.AsyncClient(timeout=SINGLE_QUERY_TIMEOUT, follow_redirects=False) as client:
         for index, row in candidates[:MAX_SEARCH_MATERIALS]:
+            check_cancelled(cancel_event)
             if time.monotonic() >= deadline:
                 break
             query = build_search_query(row, config.provider)
             queried += 1
+            snippets = {}
             try:
-                rows = request_results(client, config, query, deadline)
-                snippets = {}
-                for item in rows:
-                    if not isinstance(item, dict):
-                        continue
-                    url = item.get('url') or item.get('link')
-                    if (domain := safe_domain(url)) and url not in snippets:
-                        snippets[url] = SearchSnippet(
-                            clean_text(item.get('title') or item.get('name'), 160), url, domain,
-                            clean_text(item.get('content') or item.get('snippet') or item.get('summary')
-                                       or item.get('description'), 400), query, date,
-                        )
-                    if len(snippets) == MAX_SNIPPETS_PER_MATERIAL:
-                        break
-                if snippets:
-                    results[index] = list(snippets.values())
+                rows = await request_results(client, config, query, deadline, cancel_event)
+                collect_snippets(rows, query, date, snippets)
+                check_cancelled(cancel_event)
+                if time.monotonic() < deadline and not any(map(has_price_signal, snippets.values())):
+                    followup = build_part_number_query(row, config.provider)
+                    if followup:
+                        rows = await request_results(client, config, followup, deadline, cancel_event)
+                        collect_snippets(rows, followup, date, snippets)
             except (httpx.HTTPError, TimeoutError, AttributeError, TypeError, KeyError, ValueError) as error:
                 errors += 1
                 logger.warning('AI quote market search unavailable (%s)', type(error).__name__)
+            if snippets:
+                results[index] = sorted(snippets.values(), key=has_price_signal, reverse=True)[:MAX_SNIPPETS_PER_MATERIAL]
+    check_cancelled(cancel_event)
     status = 'matched' if results else 'error' if errors else 'no_results'
     return results, search_meta(status, config.provider, queried, len(results))

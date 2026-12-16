@@ -1,14 +1,14 @@
+import asyncio
 import base64
 import io
 import json
 import os
 import sqlite3
-from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import fitz
 import httpx
@@ -41,12 +41,28 @@ def sse(events):
     return httpx.Response(200, headers={'content-type': 'text/event-stream'}, text=content)
 
 
-class ChunkStream(httpx.SyncByteStream):
+class ChunkStream(httpx.AsyncByteStream):
     def __init__(self, chunks):
         self.chunks = chunks
 
-    def __iter__(self):
-        yield from self.chunks
+    async def __aiter__(self):
+        for chunk in self.chunks:
+            yield chunk
+
+
+class WaitingStream(httpx.AsyncByteStream):
+    def __init__(self, first_chunk):
+        self.first_chunk = first_chunk
+        self.waiting = Event()
+        self.closed = Event()
+
+    async def __aiter__(self):
+        yield self.first_chunk
+        self.waiting.set()
+        await asyncio.Event().wait()
+
+    async def aclose(self):
+        self.closed.set()
 
 
 class QuoteTest(TestCase):
@@ -70,7 +86,11 @@ class QuoteTest(TestCase):
         client = httpx.Client
         self.enterContext(patch('httpx.Client', side_effect=lambda **kwargs: client(
             transport=httpx.MockTransport(self.database), **kwargs)))
-        self.model = self.enterContext(patch('httpx.stream', side_effect=self.stream_respond))
+        self.model = Mock(side_effect=self.stream_respond)
+        async_client = httpx.AsyncClient
+        self.async_client = self.enterContext(patch('httpx.AsyncClient', side_effect=lambda **kwargs: async_client(
+            transport=httpx.MockTransport(self.upstream), **kwargs)))
+        self.enterContext(patch.object(pipeline, 'MODEL_RETRY_BACKOFF_SECONDS', 0))
         self.directory = Path(self.enterContext(TemporaryDirectory()))
         self.store = JobStore(self.directory)
         reset_store(self.store)
@@ -85,8 +105,6 @@ class QuoteTest(TestCase):
         self.catalog_unavailable = False
 
     def database(self, request):
-        if request.url.host in {httpx.URL(url).host for url in web_search.DEFAULT_ENDPOINTS.values()}:
-            return self.market_response(request)
         if request.url.path == '/auth/v1/user':
             token = request.headers['authorization'].removeprefix('Bearer ')
             if token == 'expired':
@@ -138,7 +156,13 @@ class QuoteTest(TestCase):
             {'type': 'response.completed', 'response': self.model_result(key, payload)},
         ]
 
-    @contextmanager
+    def upstream(self, request):
+        if request.url.host in ('gemini.invalid', 'gpt.invalid'):
+            return self.model(request.method, str(request.url), json=json.loads(request.content),
+                              headers=request.headers, timeout=request.extensions['timeout'])
+        self.assertIn(request.url.host, {httpx.URL(url).host for url in web_search.DEFAULT_ENDPOINTS.values()})
+        return self.market_response(request)
+
     def stream_respond(self, method, url, **kwargs):
         self.assertEqual(method, 'POST')
         self.assertIn(url, ('https://gemini.invalid/v1/messages', 'https://gpt.invalid/v1/responses'))
@@ -146,15 +170,7 @@ class QuoteTest(TestCase):
         body = kwargs['json']
         is_audit = ('overallVerdict' in body['system'] if key == 'gemini' else
                     body['text']['format']['name'] == 'harness_audit')
-        with self.model_response(sse(self.model_events(key, self.audit if is_audit else None))) as response:
-            yield response
-
-    @contextmanager
-    def model_response(self, response):
-        try:
-            yield response
-        finally:
-            response.close()
+        return sse(self.model_events(key, self.audit if is_audit else None))
 
     def request(self, method='GET', token='test', **query):
         return self.client.open('/api/ai-quote', method=method, query_string=query,
@@ -317,6 +333,44 @@ class QuoteTest(TestCase):
             entries = catalog_match.fetch_historical_bom_prices(None)
         self.assertEqual([(item.spec, item.category) for item in entries], [('DF12K510', '连接器')])
 
+    def test_numeric_part_numbers_match_in_both_catalogs_with_full_token_boundaries(self):
+        source = self.result['bomItems'][0]
+
+        def row(spec):
+            return pipeline.Material.model_validate({**source, 'category': '连接器', 'spec': spec, 'unit': 'PCS'})
+
+        def historical(spec):
+            return catalog_match.HistoricalPriceEntry('WL-1', '成本.xlsx', '连接器', spec, '', 'PCS', 1)
+
+        def purchasing(model='', code=''):
+            return catalog_match.CatalogPriceEntry(
+                '1', 'connector', code, '连接器', model, {}, '元/个', 1, '采购',
+            )
+
+        for drawing, stored in (
+            ('503948051', '50394-8051'), ('50394-8051', '503948051'),
+            ('５０３９４－８０５１', '503948051'), ('510210400', '51021-0400'), ('2820801', '282080-1'),
+        ):
+            with self.subTest(drawing=drawing, stored=stored):
+                item = row(f'规格 {drawing} 公头')
+                self.assertEqual(catalog_match.match_historical_material(item, [historical(f'{stored} 公头')]).confidence, 'A')
+                for entry in (purchasing(model=stored), purchasing(code=stored)):
+                    self.assertEqual(catalog_match.match_material(item, [entry]).confidence, 'A')
+
+        for spec in (
+            '5039480510', '1503948051', '50394-8051-0', '503948051MM', '503948051 mm',
+            '503948051毫米', '¥503948051', '503948051/2', '503948051 / 2', '2 / 503948051',
+        ):
+            with self.subTest(spec=spec):
+                self.assertIsNone(catalog_match.match_historical_material(row(spec), [historical('50394-8051')]))
+                self.assertIsNone(catalog_match.match_material(row(spec), [purchasing(model='50394-8051')]))
+                self.assertIsNone(catalog_match.match_historical_material(row('50394-8051'), [historical(spec)]))
+
+        for date in ('20261216', '2026-12-16'):
+            with self.subTest(date=date):
+                self.assertIsNone(catalog_match.match_historical_material(row(date), [historical(date)]))
+                self.assertIsNone(catalog_match.match_material(row(date), [purchasing(model=date)]))
+
     def test_revision_spec_changes_require_repricing_until_price_is_confirmed(self):
         job = self.complete().json
         initial = job['result']['materials'][0]
@@ -342,12 +396,18 @@ class QuoteTest(TestCase):
                'cutQty': 1, 'unit': 'PCS', 'customerSupplied': False, 'confidence': 'C'}
         payloads = {'bocha': {'data': {'webPages': None}}, 'brave': {'web': None},
                     'serper': {'organic': None}, 'tavily': {'results': None}}
+        groups = {
+            'serper': '(立创商城 OR szlcsc OR lcsc OR 1688 OR Mouser OR DigiKey)',
+            'brave': '(立创 OR szlcsc OR Mouser OR DigiKey)',
+        }
         for provider, payload in payloads.items():
             with self.subTest(provider=provider):
+                queries = []
+
                 def respond(request):
                     data = None if provider == 'brave' else json.loads(request.content)
                     query = request.url.params['q'] if data is None else data.get('query') or data['q']
-                    self.assertTrue(query.startswith('DP1310/P2 插头 含税 单价'))
+                    queries.append(query)
                     self.assertEqual(query.casefold().count('dp1310/p2'), 1)
                     if provider in ('bocha', 'tavily'):
                         self.assertNotIn(' OR ', query)
@@ -361,6 +421,59 @@ class QuoteTest(TestCase):
                 matches, meta = web_search.search_materials([row], 1, config)
                 self.assertEqual(matches, {})
                 self.assertEqual(meta, web_search.search_meta('no_results', provider, 1))
+                if provider in groups:
+                    exclusions = '-site:pinduoduo.com -site:yangkeduo.com'
+                    self.assertEqual(queries, [
+                        f'DP1310/P2 插头 (含税 OR 单价 OR 价格 OR price) {groups[provider]} {exclusions}',
+                        f'DP1310/P2 price 价格 {exclusions}',
+                    ])
+                else:
+                    self.assertTrue(queries[0].startswith('DP1310/P2 插头 含税 单价'))
+                    self.assertEqual(queries[1:], ['DP1310/P2 price 价格'])
+
+    def test_search_trims_long_specs_and_merges_price_evidence_from_part_number_followup(self):
+        row = {
+            'spec': f'50394-8051 连接器（{"冗长备注" * 20}） {"尾部描述" * 20}',
+            'brand': 'Molex', 'colorOrCode': '', 'cutQty': 1, 'unit': 'PCS',
+            'customerSupplied': False, 'confidence': 'C',
+        }
+        config = web_search.SearchConfig('serper', 'test', web_search.DEFAULT_ENDPOINTS['serper'])
+        urls = [f'https://www.mouser.com/{index}' for index in range(5)]
+        initial = [{'link': url, 'snippet': '技术规格'} for url in urls[:4]]
+        followup = [
+            {'link': urls[0], 'snippet': 'Unit price USD 0.25'},
+            {'link': urls[4], 'snippet': '阶梯单价 ¥1.80'},
+        ]
+        with patch.object(web_search, 'request_results', side_effect=[initial, followup]) as request:
+            matches, meta = web_search.search_materials([row], 1, config)
+        self.assertEqual(request.await_count, 2)
+        first, second = [call.args for call in request.await_args_list]
+        self.assertTrue(first[2].startswith('Molex 50394-8051 连接器'))
+        self.assertNotIn('冗长备注', first[2])
+        self.assertLessEqual(len(first[2].split(' (含税', 1)[0].removeprefix('Molex ')), 60)
+        self.assertEqual(second[2], 'Molex 50394-8051 price 价格 -site:pinduoduo.com -site:yangkeduo.com')
+        self.assertEqual(first[3], second[3])
+        self.assertEqual([(snippet.url, snippet.snippet) for snippet in matches[0]], [
+            (urls[0], 'Unit price USD 0.25'), (urls[4], '阶梯单价 ¥1.80'),
+            (urls[1], '技术规格'), (urls[2], '技术规格'),
+        ])
+        self.assertEqual(meta, web_search.search_meta('matched', 'serper', 1, 1))
+
+        with patch.object(web_search, 'request_results', side_effect=[initial, TimeoutError]) as request:
+            matches, meta = web_search.search_materials([row], 1, config)
+        self.assertEqual(request.await_count, 2)
+        self.assertEqual([snippet.url for snippet in matches[0]], urls[:4])
+        self.assertEqual(meta, web_search.search_meta('matched', 'serper', 1, 1))
+
+        with patch.object(web_search, 'request_results', side_effect=[initial, pipeline.JobCancelled]) as request:
+            with self.assertRaises(pipeline.JobCancelled):
+                web_search.search_materials([row], 1, config, Event())
+        self.assertEqual(request.await_count, 2)
+
+        for spec, snippets in (('50394-8051', followup), ('20261216', initial), ('503948051 mm', initial)):
+            with self.subTest(spec=spec), patch.object(web_search, 'request_results', return_value=snippets) as request:
+                web_search.search_materials([{**row, 'spec': spec}], 1, config)
+                request.assert_awaited_once()
 
     def test_search_failure_and_unconfigured_degrade_and_fast_skips_calls(self):
         self.result['bomItems'][0]['spec'] = 'WL-PUBLIC-01'
@@ -625,11 +738,11 @@ class QuoteTest(TestCase):
                     self.model.assert_called_once()
                     label = f'{name} ({key}-test)'
                     self.assertEqual(result.json['result']['model'], label)
-                    self.assertEqual(result.json['reasoningEffort'], 'high')
+                    self.assertEqual(result.json['reasoningEffort'], 'medium')
                     book = openpyxl.load_workbook(io.BytesIO(self.download(result.json['id']).data))
                     sheet_values = [cell.value for row in book.worksheets[0] for cell in row]
                     self.assertIn(label, sheet_values)
-                    self.assertIn('high', sheet_values)
+                    self.assertIn('medium', sheet_values)
                     self.assertEqual(len(book['原始图纸']._images), 2)
                     self.assertEqual(result.json['result']['labor'][0]['rate'], 0.12)
                     self.assertEqual(result.json['result']['totals'], {'unitPrice': '2.58', 'totalPrice': '258.00'}
@@ -641,14 +754,15 @@ class QuoteTest(TestCase):
                     body = request['json']
                     self.assertEqual(body['model'], f'{key}-test')
                     self.assertIs(body.get('stream'), True)
-                    self.assertEqual(request['timeout'], pipeline.MODEL_TIMEOUT)
-                    self.assertFalse(request['follow_redirects'])
+                    self.assertEqual(request['timeout'], pipeline.MODEL_TIMEOUT.as_dict())
+                    self.assertFalse(self.async_client.call_args.kwargs['follow_redirects'])
                     self.assertNotIn('laborRates', json.dumps(body))
                     if key == 'gemini':
                         self.assertIn('anthropic-version', headers)
                         self.assertIn('bomItems', body['system'])
                         self.assertEqual(body['thinking'], {'type': 'adaptive'})
-                        self.assertEqual(body['output_config'], {'effort': 'high'})
+                        self.assertEqual(body['output_config'], {'effort': 'medium'})
+                        self.assertEqual(body['max_tokens'], 24000)
                         content = body['messages'][0]['content']
                         self.assertIn('核对两页', content[0]['text'])
                         self.assertEqual(len(content), 3)
@@ -657,7 +771,8 @@ class QuoteTest(TestCase):
                             self.assertEqual(block['source']['media_type'], 'image/png')
                             self.assertTrue(base64.b64decode(block['source']['data']).startswith(b'\x89PNG'))
                     else:
-                        self.assertEqual(body['reasoning'], {'effort': 'high'})
+                        self.assertEqual(body['reasoning'], {'effort': 'medium'})
+                        self.assertEqual(body['max_output_tokens'], 24000)
                         self.assertTrue(body['text']['format']['strict'])
                         self.assertEqual(len(body['input'][0]['content']), 3)
 
@@ -702,22 +817,24 @@ class QuoteTest(TestCase):
                 self.assertEqual(self.complete(modelKey=key).status_code, 400)
         self.model.assert_not_called()
 
-    def test_upstream_failures_do_not_retry_or_return_raw_errors(self):
+    def test_transient_network_failures_retry_and_invalid_payload_does_not(self):
         for key in ('gemini', 'gpt'):
-            for failure, message in [
-                (httpx.ReadTimeout('private detail'), pipeline.MODEL_TIMEOUT_MESSAGE),
-                (httpx.ConnectError('private detail'), '暂时无法连接模型服务，请稍后重新提交。'),
-                (self.model_response(httpx.Response(200, text='private detail')), '模型未返回完整结果'),
+            for failures, message in [
+                ([httpx.ReadTimeout('private detail')] * 2, pipeline.MODEL_TIMEOUT_MESSAGE),
+                ([httpx.ConnectError('private detail')] * 2, '暂时无法连接模型服务，请稍后重新提交。'),
+                ([httpx.Response(200, text='private detail')], pipeline.MODEL_INCOMPLETE_MESSAGE),
             ]:
-                with self.subTest(key=key, message=message):
+                with self.subTest(key=key, message=message), self.assertLogs(pipeline.logger, 'WARNING') as logs:
                     self.model.reset_mock()
-                    self.model.side_effect = [failure]
+                    self.model.side_effect = failures
                     result = self.complete(modelKey=key)
                     self.assertEqual(result.json['status'], 'failed')
-                    self.assertIn(message, result.json['error'])
+                    self.assertEqual(result.json['failedStage'], 'analyzing')
+                    self.assertEqual(message, result.json['error'])
                     self.assertNotIn('private detail', result.json['error'])
+                    self.assertNotIn('private detail', '\n'.join(logs.output))
                     self.assertNotIn('workbook', result.json)
-                    self.model.assert_called_once()
+                    self.assertEqual(self.model.call_count, len(failures))
 
     def test_truncated_response_is_rejected_even_if_json_is_valid(self):
         for key in ('gemini', 'gpt'):
@@ -728,9 +845,10 @@ class QuoteTest(TestCase):
                 else:
                     body['status'] = 'incomplete'
                 self.model.reset_mock()
-                self.model.side_effect = [self.model_response(httpx.Response(200, json=body))]
+                self.model.side_effect = [httpx.Response(200, json=body)]
                 result = self.complete(modelKey=key)
                 self.assertEqual(result.json['status'], 'failed')
+                self.assertEqual(result.json['error'], pipeline.MODEL_TRUNCATED_MESSAGE)
                 self.assertNotIn('workbook', result.json)
                 self.model.assert_called_once()
 
@@ -743,21 +861,21 @@ class QuoteTest(TestCase):
                 else:
                     del body[field]
                 self.model.reset_mock()
-                self.model.side_effect = [self.model_response(httpx.Response(200, json=body))]
+                self.model.side_effect = [httpx.Response(200, json=body)]
                 result = self.complete(modelKey=key)
                 self.assertEqual(result.json['status'], 'failed')
                 self.assertNotIn('workbook', result.json)
                 self.assertNotIn('private detail', result.json['error'])
                 self.model.assert_called_once()
 
-    def extract_model(self, key, response):
+    def extract_model(self, key, *responses):
         self.model.reset_mock()
-        self.model.side_effect = [self.model_response(response)]
+        self.model.side_effect = responses
         try:
             return pipeline.extract([], '', 1, True, pipeline.load_channel(key))
         finally:
-            self.model.assert_called_once()
-            self.assertTrue(response.is_closed)
+            self.assertEqual(self.model.call_count, len(responses))
+            self.assertTrue(all(response.is_closed for response in responses))
 
     def test_gemini_framing_preserves_multiline_events_and_fenced_text_at_eof(self):
         events = self.model_events('gemini')
@@ -778,6 +896,18 @@ class QuoteTest(TestCase):
         response = httpx.Response(200, headers={'content-type': 'text/event-stream'}, text=''.join(lines).rstrip('\n'))
         self.assertEqual(self.extract_model('gpt', response).model_dump(), self.result)
 
+    def test_json_fence_and_surrounding_prose(self):
+        candidate = json.dumps({'outer': {'text': '文字中有 }、{、\\" 和反斜杠 \\'}})
+        for output in (
+            f'```\n{candidate}\n```',
+            f'提取结果如下\n```json\r\n{candidate}\r\n```\n请复核',
+            f'提取结果 {{无效示例}}：{candidate}。请复核',
+        ):
+            with self.subTest(output=output):
+                self.assertEqual(pipeline.strip_json_fence(output), candidate)
+        incomplete = '提取结果：{"outer": {"text": "未完成"}'
+        self.assertEqual(pipeline.strip_json_fence(incomplete), incomplete)
+
     def test_json_fallback_for_both_channels(self):
         for key in ('gemini', 'gpt'):
             with self.subTest(key=key):
@@ -790,6 +920,8 @@ class QuoteTest(TestCase):
             (504, 504, pipeline.MODEL_TIMEOUT_MESSAGE),
             (524, 504, pipeline.MODEL_TIMEOUT_MESSAGE),
             (429, 429, pipeline.MODEL_RATE_LIMIT_MESSAGE),
+            (502, 502, pipeline.MODEL_UPSTREAM_ERROR_MESSAGE),
+            (503, 502, pipeline.MODEL_UPSTREAM_ERROR_MESSAGE),
             (401, 502, '分析服务当前不可用'),
             (403, 502, '分析服务当前不可用'),
             (500, 502, pipeline.MODEL_UPSTREAM_ERROR_MESSAGE),
@@ -798,17 +930,19 @@ class QuoteTest(TestCase):
         ]
         for upstream, status, message in cases:
             with self.subTest(upstream=upstream), self.assertLogs(pipeline.logger, 'WARNING') as logs:
-                response = httpx.Response(upstream, json={'error': {
-                    'type': 'upstream_error', 'message': 'private detail mock-gpt'}})
+                attempts = 2 if upstream in (408, 429, 502, 503, 504, 524) else 1
+                responses = [httpx.Response(upstream, json={'error': {
+                    'type': 'upstream_error', 'message': 'private detail mock-gpt'}}) for _ in range(attempts)]
                 with self.assertRaises(pipeline.QuoteError) as caught:
-                    self.extract_model('gpt', response)
+                    self.extract_model('gpt', *responses)
                 self.assertEqual(caught.exception.status, status)
                 self.assertIn(message, str(caught.exception))
                 self.assertNotIn('private detail', str(caught.exception))
-                self.assertEqual(len(logs.output), 1)
-                self.assertIn(f'status={upstream} error_type=upstream_error', logs.output[0])
-                self.assertNotIn('private detail', logs.output[0])
-                self.assertNotIn('mock-gpt', logs.output[0])
+                self.assertEqual(len(logs.output), attempts)
+                for entry in logs.output:
+                    self.assertIn(f'status={upstream} error_type=upstream_error', entry)
+                    self.assertNotIn('private detail', entry)
+                    self.assertNotIn('mock-gpt', entry)
 
     def test_http_error_prefix_is_bounded(self):
         def chunks():
@@ -869,19 +1003,68 @@ class QuoteTest(TestCase):
         gpt = self.model_events('gpt')
         cases = [
             ('gemini', sse([*gemini[:-2], {'type': 'message_delta', 'delta': {'stop_reason': 'max_tokens'}},
-                            gemini[-1]])),
-            ('gemini', sse(gemini[:-1])),
-            ('gemini', sse([{'type': 'message_start', 'message': {'type': 'message'}}, *gemini[1:]])),
-            ('gpt', sse([*gpt[:-1], {'type': 'response.incomplete'}])),
-            ('gpt', sse(gpt[:-1])),
-            ('gpt', httpx.Response(200, headers={'content-type': 'text/event-stream'}, text='data: private detail')),
+                            gemini[-1]]), pipeline.MODEL_TRUNCATED_MESSAGE),
+            ('gemini', sse([{'type': 'message_start', 'message': {'type': 'message'}}, *gemini[1:]]),
+             pipeline.MODEL_INCOMPLETE_MESSAGE),
+            ('gemini', sse([*gemini[:-2], {'type': 'message_delta', 'delta': {'stop_reason': 'stop_sequence'}},
+                            gemini[-1]]), pipeline.MODEL_INCOMPLETE_MESSAGE),
+            ('gpt', sse([*gpt[:-1], {'type': 'response.incomplete'}]), pipeline.MODEL_TRUNCATED_MESSAGE),
+            ('gpt', httpx.Response(200, headers={'content-type': 'text/event-stream'}, text='data: private detail'),
+             pipeline.MODEL_INCOMPLETE_MESSAGE),
         ]
-        for key, response in cases:
+        for key, response, message in cases:
             with self.subTest(key=key), self.assertRaises(pipeline.QuoteError) as caught:
                 self.extract_model(key, response)
             self.assertEqual(caught.exception.status, 502)
-            self.assertIn('模型未返回完整结果', str(caught.exception))
+            self.assertEqual(str(caught.exception), message)
             self.assertNotIn('private detail', str(caught.exception))
+
+    def test_interrupted_stream_retries_once_and_logs_only_safe_metadata(self):
+        for key in ('gpt', 'gemini'):
+            events = self.model_events(key)
+            partial = [*events[:-1], {'type': 'ignored', 'text': 'private prompt mock-gpt'}]
+            for recovered in (True, False):
+                with self.subTest(key=key, recovered=recovered), self.assertLogs(pipeline.logger, 'WARNING') as logs:
+                    responses = (sse(partial), sse(events if recovered else partial))
+                    if recovered:
+                        self.assertEqual(self.extract_model(key, *responses).model_dump(), self.result)
+                    else:
+                        with self.assertRaises(pipeline.QuoteError) as caught:
+                            self.extract_model(key, *responses)
+                        self.assertEqual(str(caught.exception), pipeline.MODEL_STREAM_INTERRUPTED_MESSAGE)
+                    self.assertEqual(len(logs.output), 1 if recovered else 2)
+                    for entry in logs.output:
+                        self.assertIn('status=200 error_type=stream_truncated', entry)
+                        self.assertNotIn('private prompt', entry)
+                        self.assertNotIn('mock-gpt', entry)
+
+    def test_critic_failure_preserves_initial_quote_and_marks_workbook(self):
+        self.model.side_effect = [
+            sse(self.model_events('gpt')),
+            httpx.Response(401, json={'error': {'message': 'private upstream detail'}}),
+        ]
+        with self.assertLogs('server.ai_quote.jobs', 'WARNING') as logs:
+            job = self.complete(analysisDepth='deep').json
+        self.assertEqual(job['status'], 'completed')
+        self.assertIsNone(job['failedStage'])
+        self.assertEqual(self.model.call_count, 2)
+        result = job['result']
+        self.assertEqual(result['materials'][0]['spec'], self.result['bomItems'][0]['spec'])
+        self.assertEqual(result['labor'][0]['name'], self.result['laborItems'][0]['name'])
+        audit = result['evidenceSummary']['audit']
+        self.assertEqual(audit['status'], 'failed')
+        self.assertEqual(audit['summary'], '分析服务当前不可用，请联系管理员处理。')
+        self.assertIsNone(audit['overallVerdict'])
+        self.assertIn('critic audit degraded (status=502)', logs.output[0])
+        download = self.download(job['id'])
+        self.assertEqual(download.status_code, 200)
+        with io.BytesIO(download.data) as contents:
+            workbook = openpyxl.load_workbook(contents, read_only=True)
+            try:
+                values = [cell for sheet in workbook for row in sheet.values for cell in row]
+                self.assertIn('反方复核未完成（已保留初版结果）', values)
+            finally:
+                workbook.close()
 
     def test_gemini_stream_text_limit_applies_across_fragments(self):
         with patch.object(pipeline, 'MAX_STREAM_TEXT_CHARS', len(json.dumps(self.result)) - 1):
@@ -1038,32 +1221,28 @@ class QuoteTest(TestCase):
         with patch.dict(os.environ, AI_QUOTE_MAX_CONCURRENT_JOBS='1'):
             self.store = JobStore(self.directory)
             reset_store(self.store)
-        entered = Event()
-        release = Event()
-
-        def blocking(method, url, **kwargs):
-            entered.set()
-            self.assertTrue(release.wait(10))
-            return self.stream_respond(method, url, **kwargs)
-
-        self.model.side_effect = blocking
+        stream = WaitingStream(b': waiting for upstream\n\n')
+        self.model.side_effect = [httpx.Response(200, headers={'content-type': 'text/event-stream'}, stream=stream)]
         with (patch('server.ai_quote.pipeline.build_quote') as build,
               patch.object(web_search, 'search_materials') as search,
               patch.object(pipeline, 'audit_and_verify') as audit):
+            running = self.submit(analysisDepth='deep')
+            running_id = running.json['id']
             try:
-                running = self.submit(analysisDepth='deep')
-                self.assertTrue(entered.wait(5))
+                self.assertTrue(stream.waiting.wait(5))
                 queued = self.submit()
                 for job in (queued, running):
                     job_id = job.json['id']
                     cancelled = self.request(method='POST', jobId=job_id, action='cancel')
                     self.assertEqual(cancelled.json['status'], 'cancelled')
                     self.assertIsNotNone(cancelled.json['finishedAt'])
-                self.assertEqual(self.request(method='DELETE', jobId=running.json['id']).status_code, 200)
+                self.assertTrue(stream.closed.wait(2))
+                self.assertTrue(self.store.wait_for_idle(2))
+                self.assertEqual(self.request(jobId=running_id).json['status'], 'cancelled')
+                self.assertEqual(self.request(method='DELETE', jobId=running_id).status_code, 200)
                 self.assertEqual(self.settings_reads, 2)
             finally:
-                release.set()
-            self.assertTrue(self.store.wait_for_idle())
+                self.store.cancel('test', running_id)
             build.assert_not_called()
             search.assert_not_called()
             audit.assert_not_called()
@@ -1071,6 +1250,54 @@ class QuoteTest(TestCase):
         self.assertEqual(self.request(jobId=queued.json['id']).json['status'], 'cancelled')
         self.assertEqual(list(self.store.pending.iterdir()), [])
         self.assertEqual(list(self.store.workbooks.iterdir()), [])
+        self.assertEqual(self.store.cancel_events, {})
+
+    def test_cancel_during_retry_backoff_stops_before_next_request(self):
+        waiting = Event()
+        signal = Event()
+        first_attempt = httpx.Response(503, stream=ChunkStream([b'{}']))
+
+        def wait(seconds):
+            self.assertEqual(seconds, 60)
+            self.assertTrue(first_attempt.is_closed)
+            waiting.set()
+            return signal.wait(5)
+
+        cancel_event = Mock(wraps=signal)
+        cancel_event.wait.side_effect = wait
+        self.model.side_effect = [first_attempt]
+        with (patch('server.ai_quote.jobs.Event', return_value=cancel_event),
+              patch.object(pipeline, 'MODEL_RETRY_BACKOFF_SECONDS', 60)):
+            job_id = self.submit().json['id']
+            try:
+                self.assertTrue(waiting.wait(5))
+                cancelled = self.request(method='POST', jobId=job_id, action='cancel').json
+                self.assertEqual(cancelled['status'], 'cancelled')
+                self.assertTrue(self.store.wait_for_idle(2))
+                cancel_event.set.assert_called_once_with()
+                self.model.assert_called_once()
+                self.assertEqual(self.request(jobId=job_id).json['status'], 'cancelled')
+            finally:
+                self.store.cancel('test', job_id)
+                signal.set()
+
+    def test_cancel_during_search_closes_connection_without_audit(self):
+        self.result['bomItems'][0]['spec'] = 'UL1007 24AWG'
+        stream = WaitingStream(b'{"results":')
+        self.market_response = lambda request: httpx.Response(200, stream=stream)
+        config = web_search.SearchConfig('tavily', 'offline-key', web_search.DEFAULT_ENDPOINTS['tavily'])
+        with patch.object(web_search, 'load_search_config', return_value=config):
+            job_id = self.submit(analysisDepth='deep').json['id']
+            try:
+                self.assertTrue(stream.waiting.wait(5))
+                self.assertEqual(self.request(jobId=job_id).json['stage'], 'researching')
+                self.assertEqual(self.request(method='POST', jobId=job_id, action='cancel').json['status'], 'cancelled')
+                self.assertTrue(stream.closed.wait(2))
+                self.assertTrue(self.store.wait_for_idle(2))
+                self.assertEqual(self.request(jobId=job_id).json['status'], 'cancelled')
+                self.model.assert_called_once()
+            finally:
+                self.store.cancel('test', job_id)
 
     def test_cancel_during_build_discards_workbook_and_preserves_cancelled_state(self):
         entered = Event()

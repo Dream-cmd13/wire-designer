@@ -80,7 +80,7 @@ it('keeps the form editable during background jobs and submits two model variant
   const first = deferredResponse();
   const jobs: AiQuoteJobDetail[] = [];
   const forms: FormData[] = [];
-  const gemini = job({ status: 'queued', stage: 'queued', startedAt: null });
+  const gemini = job({ status: 'queued', stage: 'queued', startedAt: null, reasoningEffort: 'medium' });
   const gpt = job({ id: 'job-2', title: 'GPT 任务', modelKey: 'gpt', modelLabel: 'GPT · gpt-test', mode: 'bom', reasoningEffort: 'xhigh' });
   mockApi((query, init) => {
     if (!query.get('action')) {
@@ -99,6 +99,7 @@ it('keeps the form editable during background jobs and submits two model variant
   expect(form.submit.disabled).toBe(true);
   expect(screen.getByText('请先完成：上传至少 1 份图纸')).toBeTruthy();
   expect(form.model.value).toBe('gemini');
+  expect(form.effort.value).toBe('medium');
   expect(Array.from(form.effort.options, option => option.value)).toEqual(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
   upload('线束.pdf');
   expect(form.submit.disabled).toBe(false);
@@ -128,7 +129,7 @@ it('keeps the form editable during background jobs and submits two model variant
   expect(detail().getByText('推理强度：超高 (xhigh)')).toBeTruthy();
   expect(form.submit.disabled).toBe(false);
   expect(forms.map(body => body.getAll('modelKey'))).toEqual([['gemini'], ['gpt']]);
-  expect(forms.map(body => body.getAll('reasoningEffort'))).toEqual([['high'], ['xhigh']]);
+  expect(forms.map(body => body.getAll('reasoningEffort'))).toEqual([['medium'], ['xhigh']]);
   expect(forms.map(body => body.get('analysisDepth'))).toEqual(['deep', 'fast']);
   expect(forms.map(body => body.get('criticModelKey'))).toEqual(['gpt', 'same']);
   expect(forms.map(body => body.get('mode'))).toEqual(['estimate', 'bom']);
@@ -137,6 +138,65 @@ it('keeps the form editable during background jobs and submits two model variant
     expect(body.get('quantity')).toBe('350');
     expect((body.get('drawings') as File).name).toBe('线束.pdf');
   }
+});
+
+it('shows the failed stage and resubmits the retained drawing at the chosen reasoning effort', async () => {
+  const failed = job({
+    status: 'failed', stage: 'failed', failedStage: 'analyzing', reasoningEffort: 'max', error: '模型服务响应中断。',
+  });
+  const forms: FormData[] = [];
+  const first = deferredResponse();
+  mockApi((query, init) => {
+    if (init.body instanceof FormData) {
+      forms.push(init.body);
+      return forms.length === 1 ? first.promise : Response.json(job({ id: 'retry', reasoningEffort: 'medium' }), { status: 202 });
+    }
+    return Response.json(query.has('jobId') ? failed : { jobs: [failed] });
+  });
+  render(<AiQuotePage userId="eng" />);
+  fireEvent.click(await screen.findByRole('button', { name: /线束.pdf.*已失败/ }));
+  expect(await detail().findByText('失败阶段：模型识别图纸')).toBeTruthy();
+  expect(detail().queryByRole('button', { name: '立即重试' })).toBeNull();
+  upload('保留图纸.pdf');
+  expect(detail().getByRole('button', { name: '降为中等推理重试' })).toBeTruthy();
+  fireEvent.change(getForm().effort, { target: { value: 'xhigh' } });
+  fireEvent.change(getForm().quantity, { target: { value: '350' } });
+  fireEvent.change(getForm().notes, { target: { value: '保留补充要求' } });
+  fireEvent.click(detail().getByRole('button', { name: '立即重试' }));
+  await waitFor(() => expect(forms).toHaveLength(1));
+  expect(forms[0].get('reasoningEffort')).toBe('xhigh');
+  expect(detail().queryByRole('button', { name: '降为中等推理重试' })).toBeNull();
+  first.resolve(Response.json({ error: '暂时无法提交。' }, { status: 503 }));
+  fireEvent.click(await detail().findByRole('button', { name: '降为中等推理重试' }));
+  await waitFor(() => expect(forms).toHaveLength(2));
+  expect(forms[1].get('reasoningEffort')).toBe('medium');
+  expect(getForm().effort.value).toBe('medium');
+  for (const form of forms) {
+    expect((form.get('drawings') as File).name).toBe('保留图纸.pdf');
+    expect(form.get('quantity')).toBe('350');
+    expect(form.get('notes')).toBe('保留补充要求');
+  }
+});
+
+it('shows the audit failure reason with the retained initial result', async () => {
+  const current = completed({ result: {
+    ...result,
+    evidenceSummary: {
+      analysisDepth: 'deep', criticModelLabel: 'GPT', catalogCount: 0, historicalCount: 0, verifiedWebCount: 0,
+      materialCounts: { A: 0, B: 0, C: 0, muted: 0 }, materialCostByGrade: { A: 0, B: 0, C: 0 },
+      pendingMaterialCount: 0, cGradeCostRatio: 0, cGradeRiskLevel: 'low', laborCounts: { A: 0, B: 0, C: 0 },
+      webSearch: { provider: null, status: 'unconfigured', queriedCount: 0, hitCount: 0 },
+      audit: { status: 'failed', overallVerdict: null, summary: '模型服务响应超时。',
+        findingCounts: { blocker: 0, warning: 0, info: 0 } },
+    },
+  } });
+  mockApi(query => Response.json(query.has('jobId') ? current : { jobs: [current] }));
+  render(<AiQuotePage userId="eng" />);
+  fireEvent.click(await screen.findByRole('button', { name: /产品 001.*已完成/ }));
+  const board = await detail().findByRole('region', { name: '证据分级与风控看板' });
+  const warning = within(within(board).getByRole('status'));
+  expect(warning.getByText(/已保留初版拆图结果，可先人工复核或重新提交/)).toBeTruthy();
+  expect(warning.getByText('模型服务响应超时。')).toBeTruthy();
 });
 
 it('restores active jobs, ticks elapsed time, advances stages and refreshes terminal history', async () => {
@@ -532,6 +592,7 @@ it('collapses long question lists, filters review sections, and displays materia
         category: '连接器', spec: 'XT30(2+2)', brand: 'Amass', colorOrCode: '黑', unit: 'PCS',
         cutQty: 2, netQty: 2, unitPrice: 2, customerSupplied: false,
         sourceChannel: 'AI 类比估价', sourceType: 'AI 类比估价', note: '示例备注',
+        confidence: 'C', reviewAdvice: '请复核单价',
       },
       {
         category: '线材', spec: 'UL10464', brand: '拓自达', colorOrCode: '黑/红', unit: 'M',
@@ -540,8 +601,8 @@ it('collapses long question lists, filters review sections, and displays materia
       },
     ],
     labor: [
-      { name: '裁线', points: 4, unit: '半米', rate: 0.05, source: '系统工价', desc: '4根线' },
-      { name: '打UV胶', points: 1, unit: '处', rate: 1, source: '非标工艺参考价', desc: 'CN1固化' },
+      { name: '裁线', points: 4, unit: '半米', rate: 0.05, source: '系统工价', desc: '4根线', confidence: 'A' },
+      { name: '打UV胶', points: 1, unit: '处', rate: 1, source: '非标工艺参考价', desc: 'CN1固化', confidence: 'C' },
     ],
     totals: null,
   };
@@ -553,8 +614,16 @@ it('collapses long question lists, filters review sections, and displays materia
 
   expect(await detail().findByText('待工程确认 4 项')).toBeTruthy();
   expect(detail().getByText('待采购询价 1 项')).toBeTruthy();
+  expect(detail().getByText('物料参考小计（已填价 1/2 项 · 已核 0 项）')).toBeTruthy();
+  expect(detail().getByText('工艺参考小计（已填价 2/2 项 · 已核 1 项）')).toBeTruthy();
   expect(detail().getByText('¥4.00 / 件')).toBeTruthy();
   expect(detail().getByText('¥1.20 / 件')).toBeTruthy();
+
+  const materialTable = within(detail().getAllByRole('table')[0]);
+  for (const name of ['用量 / 件', '含税单价', '单件小计']) {
+    expect(materialTable.getByRole('columnheader', { name }).classList.contains('whitespace-nowrap')).toBe(true);
+  }
+  expect(materialTable.getByText('请复核单价').parentElement?.className).toContain('ml-auto mt-1');
 
   expect(detail().getByText(/确认 90Ω 还是 120Ω/)).toBeTruthy();
   expect(detail().queryByText(/明确电源线剥皮长度/)).toBeNull();
@@ -564,11 +633,38 @@ it('collapses long question lists, filters review sections, and displays materia
   fireEvent.click(detail().getByRole('tab', { name: /加工工艺/ }));
   expect(detail().queryByText('物料清单 · 2')).toBeNull();
   expect(detail().getByText('加工工艺 · 2')).toBeTruthy();
+  for (const name of ['计价明细与来源', '单件小计']) {
+    expect(detail().getByRole('columnheader', { name }).classList.contains('whitespace-nowrap')).toBe(true);
+  }
   expect(detail().getByText('¥0.20')).toBeTruthy();
   expect(detail().getByText('¥1.00')).toBeTruthy();
 
   fireEvent.click(detail().getByRole('button', { name: '宽屏复核' }));
   expect(detail().getByRole('button', { name: '展开资料栏' })).toBeTruthy();
+});
+
+it('counts filled and verified material and labor prices separately when totals are available', async () => {
+  const richJob = completed({ result: {
+    ...result,
+    questions: [],
+    materials: [
+      { ...materials[0], confidence: 'B' },
+      { ...materials[1], unitPrice: 0.75, confidence: 'C' },
+    ],
+    labor: [
+      { name: '裁线', points: 4, unit: '半米', rate: 0.05, source: '系统工价', desc: '', confidence: 'A' },
+      { name: '打UV胶', points: 1, unit: '处', rate: 1, source: '非标工艺参考价', desc: '', confidence: 'C' },
+    ],
+    totals: { unitPrice: '3.00', totalPrice: '240.00' },
+  } });
+  mockApi(query => Response.json(query.has('jobId') ? richJob : { jobs: [richJob] }));
+
+  render(<AiQuotePage userId="eng" />);
+  fireEvent.click(await screen.findByRole('button', { name: /产品 001.*已完成/ }));
+
+  expect(await detail().findByText('¥240.00')).toBeTruthy();
+  expect(detail().getByText('单件物料小计（已填价 2/2 · 已核 1）')).toBeTruthy();
+  expect(detail().getByText('单件工艺小计（已填价 2/2 · 已核 1）')).toBeTruthy();
 });
 
 it('sorts and collapses critique findings and hides no-op revision buttons', async () => {
