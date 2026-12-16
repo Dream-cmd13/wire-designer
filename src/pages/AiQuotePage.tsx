@@ -162,6 +162,8 @@ function JobHeading({ job, currentTime, revisionCount = 0 }: {
     </div>
     <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600">
       <span>{job.quantity} 件 · {modeLabels[job.mode]} · 已解析 {job.pageCount} 页</span>
+      <span>{AI_QUOTE_DEPTH_LABELS[job.analysisDepth ?? 'fast']}</span>
+      {job.analysisDepth === 'deep' && job.criticModelLabel && <span>反方：{job.criticModelLabel}</span>}
       <span className="text-slate-300" aria-hidden="true">|</span>
       <span className="wrap-anywhere">分析模型：{job.modelLabel}</span>
       <span className="text-slate-300" aria-hidden="true">|</span>
@@ -217,6 +219,12 @@ function Progress({ job, currentTime, cancelling, onCancel }: {
 type ReviewSectionFilter = 'all' | 'questions' | 'materials' | 'labor' | 'audit';
 
 const severityLabels = { blocker: '阻断', warning: '警告', info: '提示' };
+const auditTones = {
+  blocker: { badge: 'bg-red-100 text-red-800', card: 'border-red-200' },
+  warning: { badge: 'bg-amber-100 text-amber-900', card: 'border-amber-200' },
+  info: { badge: 'bg-sky-100 text-sky-900', card: 'border-sky-200' },
+  resolved: { badge: 'bg-emerald-100 text-emerald-900', card: 'border-emerald-200 bg-emerald-50/40' },
+};
 const riskLabels = { high: '高风险', medium: '中风险', low: '低风险' };
 const verdictLabels = { pass: '通过', needs_review: '待复核', high_risk: '高风险' };
 const searchLabels: Record<string, string> = {
@@ -238,15 +246,18 @@ function safeMarketUrl(value?: string) {
   }
 }
 
-function AuditFlag({ severity }: { severity?: AiQuoteAuditFinding['severity'] }) {
-  return severity && <span className="ml-1 rounded bg-amber-100 px-1.5 py-0.5 text-xs text-amber-900">
-    反方存疑 · {severityLabels[severity]}
+function AuditFlag({ auditSeverity, auditStatus }: Pick<AiQuoteMaterialItem, 'auditSeverity' | 'auditStatus'>) {
+  const state = auditSeverity ?? (auditStatus === 'resolved' ? 'resolved' : undefined);
+  return state && <span className={`ml-1 rounded px-1.5 py-0.5 text-xs ${auditTones[state].badge}`}>
+    {state === 'resolved' ? '反方已处理' : `反方存疑 · ${severityLabels[state]}`}
   </span>;
 }
 
 function EvidenceBoard({ summary }: { summary: AiQuoteEvidenceSummary }) {
   const grades = ['A', 'B', 'C'] as const;
-  const total = grades.reduce((sum, grade) => sum + summary.materialCounts[grade], 0);
+  const costTotal = grades.reduce((sum, grade) => sum + summary.materialCostByGrade[grade], 0);
+  const distribution = costTotal > 0 ? summary.materialCostByGrade : summary.materialCounts;
+  const total = grades.reduce((sum, grade) => sum + distribution[grade], 0);
   const tones = { A: 'bg-emerald-500', B: 'bg-sky-500', C: 'bg-amber-500' };
   const { webSearch, audit } = summary;
   return <section aria-label="证据分级与风控看板" className="space-y-2 rounded-xl border border-slate-200 bg-white p-4 text-sm">
@@ -257,8 +268,9 @@ function EvidenceBoard({ summary }: { summary: AiQuoteEvidenceSummary }) {
         {summary.pendingMaterialCount > 0 && <> · 待核价 {summary.pendingMaterialCount} 项</>}
       </span>
     </div>
-    <div className="flex h-2 overflow-hidden rounded-full bg-slate-100" aria-hidden="true">
-      {grades.map(grade => <span key={grade} className={tones[grade]} style={{ width: total ? (100 * summary.materialCounts[grade] / total) + '%' : 0 }} />)}
+    <p className="text-xs text-slate-600">{costTotal > 0 ? '进度条按材料费金额占比绘制' : '材料费合计为零，进度条按物料项数占比绘制'}</p>
+    <div className="flex h-2 overflow-hidden rounded-full bg-slate-100" role="img" aria-label="各级材料占比分布">
+      {grades.map(grade => <span key={grade} className={tones[grade]} style={{ width: total ? (100 * distribution[grade] / total) + '%' : 0 }} />)}
     </div>
     <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-700">
       {grades.map(grade => <span key={grade}>{grade} 级 {summary.materialCounts[grade]} 项 · {formatCurrency(summary.materialCostByGrade[grade])} / 件</span>)}
@@ -267,6 +279,7 @@ function EvidenceBoard({ summary }: { summary: AiQuoteEvidenceSummary }) {
     <p className="text-xs text-slate-700">联网行情 · {searchLabels[webSearch.status] ?? webSearch.status} · 查询 {webSearch.queriedCount} 项 · 命中 {webSearch.hitCount} 项</p>
     {audit.overallVerdict && <p className="text-xs text-slate-700">
       反方总评 · {verdictLabels[audit.overallVerdict]} · {audit.findingCounts.blocker} 阻断 / {audit.findingCounts.warning} 警告 / {audit.findingCounts.info} 提示
+      {(audit.resolvedCount ?? 0) > 0 && <> · 已处理 {audit.resolvedCount} 项</>}
       {audit.summary && <> · {audit.summary}</>}
     </p>}
   </section>;
@@ -279,6 +292,7 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
   const [editing, setEditing] = useState(false);
   const [suggestion, setSuggestion] = useState<AiQuoteAuditFinding>();
   const findings = result.auditFindings ?? [];
+  const unresolvedFindings = findings.filter(finding => !finding.resolved);
   const openRevision = (finding?: AiQuoteAuditFinding) => { setSuggestion(finding); setEditing(true); };
   const [sectionFilter, setSectionFilter] = useState<ReviewSectionFilter>('all');
   const [questionsExpanded, setQuestionsExpanded] = useState(false);
@@ -286,7 +300,8 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
   const { materials, labor, questions, totals } = result;
   const revisionCount = result.revisionCount ?? job.revisionCount ?? 0;
 
-  const catalogCount = materials.filter(item => item.sourceType === '系统物料库').length;
+  const internalCount = materials.filter(item => item.cutQty && !isCustomerSuppliedMaterial(item)
+    && (item.sourceType === '系统物料库' || item.sourceType === '历史成品成本库')).length;
   const purchasingCount = materials.filter(item => item.cutQty && !isCustomerSuppliedMaterial(item)).length;
   const pendingMaterialCount = materials.filter(item => item.cutQty > 0 && !isCustomerSuppliedMaterial(item) && item.unitPrice == null).length;
   const pricedMaterialItems = materials.filter(item => item.cutQty > 0 && !isCustomerSuppliedMaterial(item) && item.unitPrice != null);
@@ -314,7 +329,7 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
     ...(questions.length > 0 ? [{ id: 'questions' as const, label: '待确认', count: questions.length, tone: 'amber' as const }] : []),
     { id: 'materials', label: '物料清单', count: materials.length, tone: 'slate' },
     { id: 'labor', label: '加工工艺', count: labor.length, tone: 'slate' },
-    ...(result.evidenceSummary?.audit.status === 'completed' || findings.length ? [{ id: 'audit' as const, label: '反方挑刺', count: findings.length, tone: findings.some(f => f.severity !== 'info') ? 'amber' as const : 'slate' as const }] : []),
+    ...(result.evidenceSummary?.audit.status === 'completed' || findings.length ? [{ id: 'audit' as const, label: '反方挑刺', count: unresolvedFindings.length, tone: unresolvedFindings.some(f => f.severity !== 'info') ? 'amber' as const : 'slate' as const }] : []),
   ];
 
   const blockerTags = [
@@ -440,14 +455,25 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
             const process = finding.targetType === 'labor';
             const material = finding.targetType === 'material' || finding.targetType === 'price';
             const target = index == null ? undefined : process ? labor[index]?.name : material ? materials[index]?.spec : undefined;
-            const canApply = target && (finding.suggestedPrice != null ||
-              (finding.suggestedQty != null && (!process || Number.isInteger(finding.suggestedQty) && finding.suggestedQty > 0)));
-            return <article key={i} className="space-y-1 rounded-lg border border-slate-100 p-3 text-sm">
-              <p className="font-medium">{severityLabels[finding.severity]} · {finding.category}{target && <> · {target}</>}</p>
+            const suggestedQty = finding.suggestedQty;
+            const canApplyQty = suggestedQty != null && (!process || Number.isInteger(suggestedQty) && suggestedQty > 0);
+            const canApply = !finding.resolved && target && (finding.suggestedPrice != null || canApplyQty);
+            const tone = auditTones[finding.resolved ? 'resolved' : finding.severity];
+            return <article key={i} className={`space-y-1 rounded-lg border p-3 text-sm ${tone.card}`}>
+              <p className="font-medium">
+                <span className={`mr-2 rounded px-1.5 py-0.5 text-xs ${tone.badge}`}>
+                  {finding.resolved ? '已修订处理' : severityLabels[finding.severity]}
+                </span>
+                {finding.category}{target && <> · {target}</>}
+              </p>
               <p>{finding.issue}</p>
               {finding.evidence && <p className="text-slate-600">依据 · {finding.evidence}</p>}
               {finding.suggestion && <p className="text-slate-600">建议 · {finding.suggestion}</p>}
-              {canApply && <button type="button" className={secondary} onClick={() => openRevision(finding)}>带入建议修订</button>}
+              {canApply && <div className="flex flex-wrap items-center gap-2">
+                <button type="button" className={secondary} onClick={() => openRevision(finding)}>带入建议修订</button>
+                {finding.suggestedPrice != null && <span className="text-xs">建议单价 {formatCurrency(finding.suggestedPrice)}</span>}
+                {canApplyQty && <span className="text-xs">建议用量 {suggestedQty}</span>}
+              </div>}
             </article>;
           })}
         </section>
@@ -484,7 +510,7 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
               <h3 className="text-sm font-semibold text-slate-900">物料清单 · {materials.length}</h3>
               {purchasingCount > 0 && (
                 <span className="rounded-full bg-white px-2 py-0.5 text-xs text-slate-600 ring-1 ring-inset ring-slate-200">
-                  已匹配系统采购价 {catalogCount}/{purchasingCount} 项
+                  已匹配内部采购价 {internalCount}/{purchasingCount} 项
                 </span>
               )}
             </div>
@@ -519,7 +545,7 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
                       <td className="min-w-52 px-4 py-3 wrap-anywhere">
                         <div className="flex flex-wrap items-baseline gap-1.5">
                           <span className="font-medium text-slate-900">{item.category} · {item.spec}</span>
-                          <AuditFlag severity={item.auditSeverity} />
+                          <AuditFlag auditSeverity={item.auditSeverity} auditStatus={item.auditStatus} />
                           {metaText && <span className="text-slate-500">({metaText})</span>}
                         </div>
                         {item.note && (
@@ -611,7 +637,7 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
                     const subtotal = pendingPrice ? null : item.points * item.rate;
                     return <tr key={i} className="align-top transition-colors hover:bg-slate-50/60">
                       <td className="min-w-52 px-4 py-3 wrap-anywhere">
-                        <div className="font-medium text-slate-900">{item.name}<AuditFlag severity={item.auditSeverity} /></div>
+                        <div className="font-medium text-slate-900">{item.name}<AuditFlag auditSeverity={item.auditSeverity} auditStatus={item.auditStatus} /></div>
                         {item.desc && <p className="mt-1 leading-5 text-slate-500">{item.desc}</p>}
                       </td>
                       <td className="whitespace-nowrap px-3 py-3 text-right">

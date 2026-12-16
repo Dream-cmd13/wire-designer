@@ -375,7 +375,7 @@ it('shows purchasing sources and revises held totals while preserving a draft on
   render(<AiQuotePage userId="eng" />);
   fireEvent.click(await screen.findByRole('button', { name: /产品 001.*已完成/ }));
   expect(await detail().findByText('系统物料库 · A')).toBeTruthy();
-  expect(detail().getByText('已匹配系统采购价 1/2 项')).toBeTruthy();
+  expect(detail().getByText('已匹配内部采购价 1/2 项')).toBeTruthy();
   expect(detail().getByText('待采购询价')).toBeTruthy();
   fireEvent.click(detail().getByRole('button', { name: '在线修订' }));
   fireEvent.change(detail().getByLabelText('修订订单数量'), { target: { value: '80' } });
@@ -405,12 +405,12 @@ it('shows graded market evidence and prefills a critique before confirmation', a
     ...result, materials: [
       { ...materials[0], sourceType: '公开平台行情', confidence: 'B', sourceUrl,
         priceRange: '1–2 元', queryDate: '2026-12-16', auditSeverity: 'blocker' },
-      { ...materials[1], confidence: 'B', sourceUrl: 'https://m.pinduoduo.com/item' },
+      { ...materials[0], sourceType: '历史成品成本库', confidence: 'A', sourceUrl: 'https://m.pinduoduo.com/item' },
       { ...materials[1], confidence: 'B', sourceUrl: 'javascript:alert(1)' },
     ],
     evidenceSummary: {
-      analysisDepth: 'deep', criticModelLabel: 'GPT', catalogCount: 0, historicalCount: 0, verifiedWebCount: 1,
-      materialCounts: { A: 0, B: 1, C: 2, muted: 0 }, materialCostByGrade: { A: 0, B: 1.5, C: 1 },
+      analysisDepth: 'deep', criticModelLabel: 'GPT', catalogCount: 0, historicalCount: 1, verifiedWebCount: 1,
+      materialCounts: { A: 1, B: 1, C: 1, muted: 0 }, materialCostByGrade: { A: 0.5, B: 1, C: 1 },
       pendingMaterialCount: 1, cGradeCostRatio: 0.4, cGradeRiskLevel: 'high', laborCounts: { A: 0, B: 0, C: 0 },
       webSearch: { provider: 'tavily', status: 'matched', queriedCount: 2, hitCount: 1 },
       audit: { status: 'completed', overallVerdict: 'needs_review', summary: '核查额定值',
@@ -422,12 +422,20 @@ it('shows graded market evidence and prefills a critique before confirmation', a
     }],
   };
   let saved: AiQuoteRevisionPayload | undefined;
-  let current = completed({ result: initial });
+  let current = completed({ analysisDepth: 'deep', criticModelLabel: 'GPT', result: initial });
   mockApi((query, init) => {
     if (query.get('action') === 'list-extended-rates') return rateResponse([]);
     if (query.get('action') === 'revise') {
       saved = JSON.parse(init.body as string) as AiQuoteRevisionPayload;
-      current = completed({ result: { ...initial, revisionCount: 1 } });
+      current = completed({ analysisDepth: 'deep', criticModelLabel: 'GPT', result: {
+        ...initial, revisionCount: 1,
+        materials: [{ ...initial.materials[0], auditSeverity: undefined, auditStatus: 'resolved' }, ...initial.materials.slice(1)],
+        auditFindings: initial.auditFindings?.map(finding => ({ ...finding, resolved: true })),
+        evidenceSummary: initial.evidenceSummary && { ...initial.evidenceSummary, audit: {
+          status: 'completed', overallVerdict: 'pass', summary: '',
+          findingCounts: { blocker: 0, warning: 0, info: 0 }, resolvedCount: 1,
+        } },
+      } });
       return Response.json(current);
     }
     return Response.json(query.has('jobId') ? current : { jobs: [current] });
@@ -436,6 +444,12 @@ it('shows graded market evidence and prefills a critique before confirmation', a
   fireEvent.click(await screen.findByRole('button', { name: /产品 001.*已完成/ }));
   expect(await detail().findByRole('region', { name: '证据分级与风控看板' })).toBeTruthy();
   expect(detail().getByText(/C 级材料费占比 40.0% · 高风险/)).toBeTruthy();
+  expect(detail().getByText('深度搜证复核')).toBeTruthy();
+  expect(detail().getByText('反方：GPT')).toBeTruthy();
+  expect(detail().getByText('已匹配内部采购价 1/3 项')).toBeTruthy();
+  expect(detail().getByText('进度条按材料费金额占比绘制')).toBeTruthy();
+  const distribution = detail().getByRole('img', { name: '各级材料占比分布' });
+  expect(Array.from(distribution.children, item => (item as HTMLElement).style.width)).toEqual(['20%', '40%', '40%']);
   expect(detail().getByText('反方存疑 · 阻断')).toBeTruthy();
   expect(detail().getByText('1–2 元')).toBeTruthy();
   expect(detail().getByText('查询日期 2026-12-16')).toBeTruthy();
@@ -445,12 +459,20 @@ it('shows graded market evidence and prefills a critique before confirmation', a
   expect(link.getAttribute('rel')).toBe('noopener noreferrer');
   fireEvent.click(detail().getByRole('tab', { name: /反方挑刺/ }));
   expect(detail().getByText('核查替代规格')).toBeTruthy();
+  expect(detail().getByText('建议单价 ¥2.50')).toBeTruthy();
+  expect(detail().getByText('建议用量 3')).toBeTruthy();
   fireEvent.click(detail().getByRole('button', { name: '带入建议修订' }));
   const row = within(detail().getByRole('group', { name: '物料 1' }));
   expect(row.getByLabelText<HTMLInputElement>('含税单价').value).toBe('2.5');
   expect(saved).toBeUndefined();
   fireEvent.click(detail().getByRole('button', { name: '保存修订并重算' }));
   await waitFor(() => expect(saved?.materials[0]).toMatchObject({ unitPrice: 2.5, cutQty: 3, priceEdited: true }));
+  expect(await detail().findByText('已修订处理')).toBeTruthy();
+  expect(detail().queryByRole('button', { name: '带入建议修订' })).toBeNull();
+  expect(detail().getByText(/已处理 1 项/)).toBeTruthy();
+  fireEvent.click(detail().getByRole('tab', { name: /物料清单/ }));
+  expect(detail().getByText('反方已处理')).toBeTruthy();
+  expect(detail().queryByText('反方存疑 · 阻断')).toBeNull();
 });
 
 it('edits, adds, deletes and resets extended rates from the drawer', async () => {

@@ -85,7 +85,7 @@ class QuoteTest(TestCase):
         self.catalog_unavailable = False
 
     def database(self, request):
-        if request.url.host == 'api.tavily.com':
+        if request.url.host in {httpx.URL(url).host for url in web_search.DEFAULT_ENDPOINTS.values()}:
             return self.market_response(request)
         if request.url.path == '/auth/v1/user':
             token = request.headers['authorization'].removeprefix('Bearer ')
@@ -266,11 +266,101 @@ class QuoteTest(TestCase):
         draft = self.draft(job)
         draft['materials'][1].update(unitPrice=5, priceEdited=True)
         draft['materials'][2].update(unitPrice=2.5, priceEdited=True)
+        draft['questions'] = [question for question in draft['questions'] if not question.startswith('【反方阻断·')]
         edited = self.post_json({'action': 'revise', 'jobId': job['id'], **draft}).json['result']
         self.assertEqual(edited['evidenceSummary']['cGradeCostRatio'], 0)
         self.assertEqual(edited['evidenceSummary']['materialCounts']['A'], 3)
         self.assertNotIn('sourceUrl', edited['materials'][1])
-        self.assertEqual(edited['auditFindings'], result['auditFindings'])
+        self.assertEqual(edited['auditFindings'], [{**result['auditFindings'][0], 'resolved': True}])
+        self.assertEqual(edited['materials'][1]['auditStatus'], 'resolved')
+        self.assertNotIn('auditSeverity', edited['materials'][1])
+        self.assertEqual(edited['evidenceSummary']['audit']['findingCounts']['blocker'], 0)
+        self.assertEqual(edited['evidenceSummary']['audit']['resolvedCount'], 1)
+        self.assertEqual(edited['evidenceSummary']['audit']['overallVerdict'], 'pass')
+
+    def test_historical_exact_models_preserve_purchasing_part_boundaries(self):
+        source = self.result['bomItems'][0]
+
+        def row(spec):
+            return pipeline.Material.model_validate({**source, 'category': '连接器', 'spec': spec, 'unit': 'PCS'})
+
+        def entry(spec, category=''):
+            return catalog_match.HistoricalPriceEntry('WL-1', '成本.xlsx', category, spec, '', 'PCS', 1)
+
+        models = {
+            'M12D04-07-068 公头': 'M12D04-07-068', 'DF12K510 母头': 'DF12K510',
+            'DP1310/P2': 'DP1310/P2', 'DP1310/P9': 'DP1310/P9', 'SPH-002T-P0.5L': 'SPH-002T-P0.5L',
+            'TGG.0B.306.CLAD52Z': 'TGG.0B.306.CLAD52Z', 'PAP-05V-S': 'PAP-05V-S',
+            'VHR-6N': 'VHR-6N', 'XHP-5': 'XHP-5', 'WL-N-MGB16-10': 'WL-N-MGB16-10',
+        }
+        for spec, token in models.items():
+            with self.subTest(spec=spec):
+                hits = [candidate for candidate in models
+                        if catalog_match.exact_model(row(f'{token} 采购件'), entry(candidate))]
+                self.assertEqual(hits, [spec])
+        for spec, token in (
+            ('100mm×80mm 白', '100MM'), ('标签 250MM', '250MM'), ('3C*0.75mm²+B', '75MM2'),
+            ('绞距 254TS', '254TS'), ('CAT5e网线', 'CAT5E'), ('DF12J512 公座+VE0308', 'DF12J512'),
+            ('φ5 黑色热缩管L90mm', 'L90MM'), ('XHB2.54-5P 客供', '54-5P'),
+            ('DP1310/P2', 'DP1310'), ('DP1310', 'DP1310/P2'), ('SPH-002T-P0.5L', 'SPH-002T-P0'),
+            ('TGG.0B.306.CLAD52Z', 'CLAD52Z'), ('XHB2.54-5P', '54-5P'), ('DF12J512', 'DF12J512 公座+VE0308'),
+        ):
+            with self.subTest(spec=spec, token=token):
+                self.assertIsNone(catalog_match.match_historical_material(row(token), [entry(spec)]))
+        self.assertEqual(catalog_match.match_historical_material(
+            row('CAT5e 网线'), [entry('CAT5e网线', '线材')],
+        ).price, 1)
+        with patch.object(catalog_match, 'fetch_pages', return_value=[{'bom_items': [
+            {'spec': 'XHB2.54-5P', 'category': '客供连接器', 'unit': '个', 'unitPrice': 2},
+            {'spec': 'DF12K510', 'type': '连接器', 'unit': '个', 'unitPrice': 3},
+        ]}]):
+            entries = catalog_match.fetch_historical_bom_prices(None)
+        self.assertEqual([(item.spec, item.category) for item in entries], [('DF12K510', '连接器')])
+
+    def test_revision_spec_changes_require_repricing_until_price_is_confirmed(self):
+        job = self.complete().json
+        initial = job['result']['materials'][0]
+        self.assertEqual(initial['confidence'], 'C')
+        draft = self.draft(job)
+        draft['materials'][0].update(brand='新品牌', spec='新规格', priceEdited=False)
+        revised = self.post_json(draft, jobId=job['id'], action='revise').json
+        row = revised['result']['materials'][0]
+        self.assertEqual(row['unitPrice'], initial['unitPrice'])
+        self.assertEqual(row['confidence'], 'C')
+        self.assertEqual(row['sourceType'], '规格已修订，待核价')
+        self.assertEqual(row['sourceChannel'], '规格已修订，请复核单价')
+        self.assertNotIn('matchedModel', row)
+        self.assertNotIn('sourceUrl', row)
+        draft = self.draft(revised)
+        draft['materials'][0]['priceEdited'] = True
+        confirmed = self.post_json(draft, jobId=job['id'], action='revise').json['result']['materials'][0]
+        self.assertEqual((confirmed['unitPrice'], confirmed['confidence'], confirmed['sourceType']),
+                         (initial['unitPrice'], 'A', '人工修订'))
+
+    def test_search_empty_provider_payloads_and_query_syntax(self):
+        row = {'spec': 'DP1310/P2 插头', 'brand': '未指定', 'colorOrCode': 'dp1310/p2',
+               'cutQty': 1, 'unit': 'PCS', 'customerSupplied': False, 'confidence': 'C'}
+        payloads = {'bocha': {'data': {'webPages': None}}, 'brave': {'web': None},
+                    'serper': {'organic': None}, 'tavily': {'results': None}}
+        for provider, payload in payloads.items():
+            with self.subTest(provider=provider):
+                def respond(request):
+                    data = None if provider == 'brave' else json.loads(request.content)
+                    query = request.url.params['q'] if data is None else data.get('query') or data['q']
+                    self.assertTrue(query.startswith('DP1310/P2 插头 含税 单价'))
+                    self.assertEqual(query.casefold().count('dp1310/p2'), 1)
+                    if provider in ('bocha', 'tavily'):
+                        self.assertNotIn(' OR ', query)
+                        self.assertNotIn('-site:', query)
+                    if provider == 'tavily':
+                        self.assertEqual(data['exclude_domains'], list(web_search.BLOCKED_DOMAINS))
+                    return httpx.Response(200, json=payload)
+
+                config = web_search.SearchConfig(provider, 'test', web_search.DEFAULT_ENDPOINTS[provider])
+                self.market_response = respond
+                matches, meta = web_search.search_materials([row], 1, config)
+                self.assertEqual(matches, {})
+                self.assertEqual(meta, web_search.search_meta('no_results', provider, 1))
 
     def test_search_failure_and_unconfigured_degrade_and_fast_skips_calls(self):
         self.result['bomItems'][0]['spec'] = 'WL-PUBLIC-01'

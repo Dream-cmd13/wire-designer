@@ -121,13 +121,33 @@ def request_results(client, config, query, deadline):
             if len(contents) > 1024 * 1024 or time.monotonic() >= deadline:
                 raise ValueError('search response exceeded budget')
     payload = json.loads(contents)
+    if not isinstance(payload, dict):
+        raise ValueError('invalid search response')
     if config.provider == 'tavily':
-        return payload['results']
-    if config.provider == 'serper':
-        return payload.get('organic', [])
-    if config.provider == 'bocha':
-        return payload['data'].get('webPages', {}).get('value', [])
-    return payload.get('web', {}).get('results', [])
+        results = payload.get('results') or []
+    elif config.provider == 'serper':
+        results = payload.get('organic') or []
+    elif config.provider == 'bocha':
+        results = ((payload.get('data') or {}).get('webPages') or {}).get('value') or []
+    else:
+        results = (payload.get('web') or {}).get('results') or []
+    if not isinstance(results, list):
+        raise ValueError('invalid search results')
+    return results
+
+
+def build_search_query(row, provider):
+    brand, spec, code = (clean_text(row.get(key), 800) for key in ('brand', 'spec', 'colorOrCode'))
+    if not re.search(r'[A-Za-z0-9]', code) or code.casefold() in spec.casefold():
+        code = ''
+    terms = ' '.join(part for part in (brand, spec, code) if part and part != '未指定')
+    suffixes = {
+        'tavily': '含税 单价 采购 价格',
+        'bocha': '含税 单价 立创 1688',
+        'serper': '含税 单价 立创 OR Mouser OR DigiKey -site:pinduoduo.com -site:yangkeduo.com',
+        'brave': '含税 单价 立创 OR Mouser OR DigiKey -site:pinduoduo.com -site:yangkeduo.com',
+    }
+    return f'{terms} {suffixes[provider]}'
 
 
 def clean_text(value, limit):
@@ -149,16 +169,14 @@ def search_materials(materials, quantity, config=None):
         for index, row in candidates[:MAX_SEARCH_MATERIALS]:
             if time.monotonic() >= deadline:
                 break
-            parts = [row.get(key, '') for key in ('brand', 'spec', 'colorOrCode')]
-            if not re.search(r'[a-zA-Z0-9]', parts[2]):
-                parts[2] = ''
-            query = ' '.join(part for part in parts if part and part != '未指定')
-            query += ' 含税 单价 立创 OR Mouser OR DigiKey OR 1688 -site:pinduoduo.com -site:yangkeduo.com'
+            query = build_search_query(row, config.provider)
             queried += 1
             try:
                 rows = request_results(client, config, query, deadline)
                 snippets = {}
                 for item in rows:
+                    if not isinstance(item, dict):
+                        continue
                     url = item.get('url') or item.get('link')
                     if (domain := safe_domain(url)) and url not in snippets:
                         snippets[url] = SearchSnippet(

@@ -130,11 +130,14 @@ def fetch_historical_bom_prices(client):
             except (ValueError, TypeError, OverflowError):
                 continue
             spec = str(item.get('spec') or '').strip()
+            category = str(item.get('category') or item.get('type') or '')
             unit = units.get(normalize(str(item.get('unit') or '')))
+            if item.get('customerSupplied') is True or '客供' in category + spec + str(item.get('note') or ''):
+                continue
             if spec and unit and math.isfinite(price) and price > 0:
                 entries.append(HistoricalPriceEntry(
                     str(row.get('platform_no') or ''), str(row.get('source_excel_file') or ''),
-                    str(item.get('category') or item.get('type') or ''), spec, str(item.get('brand') or ''), unit, price,
+                    category, spec, str(item.get('brand') or ''), unit, price,
                 ))
     return entries
 
@@ -147,16 +150,30 @@ def compact_model(value):
     return re.sub(r'[-_]', '', value)
 
 
+def historical_model_tokens(entry):
+    spec = normalize(entry.spec)
+    non_model_categories = ('电线', '线材', '网线', '热缩管', '号码管', '套管', '标签',
+                            '胶带', '防水袋', '纸箱', '紙箱', '外箱', '客供')
+    if '+' in spec or any(label in entry.category + spec for label in non_model_categories):
+        return []
+    generic = re.compile(r'^(?:UL\d+|\d+AWG(?:X\d+C?)?|\d+WAG|L?\d+(?:\.\d+)?'
+                         r'(?:MM2?|CM|M|TS|V|A|C|PIN|P)|CAT\d+E?|IP\d+|OD\d.*)$')
+    return [
+        token for token in re.findall(r'[A-Z0-9]+(?:[-_/.][A-Z0-9]+)*', spec)
+        if len(token) >= 5 and re.search('[A-Z]', token) and re.search('[0-9]', token)
+        and not generic.fullmatch(token) and (token[0].isalpha() or re.search('[A-Z]{2}', token))
+    ]
+
+
 def exact_model(item, entry):
     fields = [normalize(value) for value in (item.spec, item.colorOrCode)]
     text = ' '.join([*fields, normalize(item.note)])
     if isinstance(entry, HistoricalPriceEntry):
-        # UL/AWG describe a family, not a purchasing model.
-        tokens = [token for token in re.findall(r'[A-Z0-9]+(?:[-_][A-Z0-9]+)*', normalize(entry.spec))
-                  if not re.fullmatch(r'UL\d+|\d+AWG', token)]
-    else:
-        tokens = (entry.model, entry.code)
-    for value in tokens:
+        if '+' in fields[0]:
+            return False
+        return any(re.search(rf'(?<![A-Z0-9_/.-]){re.escape(token)}(?![A-Z0-9_/.-])', text)
+                   for token in historical_model_tokens(entry))
+    for value in (entry.model, entry.code):
         token = normalize(value)
         if len(token) < 5 or not re.search('[A-Z]', token) or not re.search('[0-9]', token):
             continue
@@ -168,7 +185,10 @@ def exact_model(item, entry):
 
 
 def match_historical_material(item, historical_entries):
-    allowed = [entry for entry in historical_entries if entry.unit == item.unit]
+    if item.customerSupplied or '客供' in item.category + item.spec + item.note:
+        return None
+    allowed = [entry for entry in historical_entries
+               if entry.unit == item.unit and '客供' not in entry.category + entry.spec]
     exact = [entry for entry in allowed if exact_model(item, entry)]
     spec = re.sub(r'\s+', '', normalize(item.spec))
     hits = exact or ([entry for entry in allowed if re.sub(r'\s+', '', normalize(entry.spec)) == spec]

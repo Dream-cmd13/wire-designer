@@ -89,6 +89,7 @@ export interface AiQuoteAuditFinding {
   suggestion: string;
   suggestedPrice: number | null;
   suggestedQty: number | null;
+  resolved?: boolean;
 }
 
 export interface AiQuoteEvidenceSummary {
@@ -107,11 +108,12 @@ export interface AiQuoteEvidenceSummary {
   audit: {
     status: string; overallVerdict: 'pass' | 'needs_review' | 'high_risk' | null;
     summary: string; findingCounts: Record<AiQuoteAuditFinding['severity'], number>;
+    resolvedCount?: number;
   };
 }
 
 interface AuditFlag {
-  auditStatus?: 'passed' | 'flagged';
+  auditStatus?: 'passed' | 'flagged' | 'resolved';
   auditSeverity?: AiQuoteAuditFinding['severity'];
 }
 

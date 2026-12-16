@@ -508,6 +508,11 @@ def audit_and_verify(pages, drawing, materials, labor, web_snippets_by_index, te
 AUDIT_SEVERITY = {'info': 1, 'warning': 2, 'blocker': 3}
 
 
+def blocker_question_text(finding):
+    advice = f'（建议：{finding["suggestion"]}）' if finding.get('suggestion') else ''
+    return f'【反方阻断·{finding["category"]}】{finding["issue"]}{advice}'
+
+
 def apply_audit_review(materials, labor, questions, audit_review, web_snippets_by_index, pricing, query_date):
     verified = set()
     for decision in audit_review.marketPrices:
@@ -544,8 +549,7 @@ def apply_audit_review(materials, labor, questions, audit_review, web_snippets_b
             if AUDIT_SEVERITY[finding.severity] > AUDIT_SEVERITY.get(row.get('auditSeverity'), 0):
                 row['auditSeverity'] = finding.severity
         if finding.severity == 'blocker':
-            advice = f'（建议：{finding.suggestion}）' if finding.suggestion else ''
-            questions.append(f'【反方阻断·{finding.category}】{finding.issue}{advice}')
+            questions.append(blocker_question_text(data))
         findings.append(data)
     return materials, labor, list(dict.fromkeys(questions)), findings, len(verified)
 
@@ -574,14 +578,22 @@ def compute_evidence_summary(materials, labor, depth, critic_model, search_meta,
     for row in labor:
         labor_counts[row.get('confidence', 'C')] += 1
     finding_counts = dict.fromkeys(AUDIT_SEVERITY, 0)
+    resolved_count = 0
     for finding in findings:
-        finding_counts[finding['severity']] += 1
+        if finding.get('resolved'):
+            resolved_count += 1
+        else:
+            finding_counts[finding['severity']] += 1
+    verdict = audit_meta['overallVerdict']
+    if audit_meta['status'] == 'completed' and verdict and resolved_count:
+        verdict = 'high_risk' if finding_counts['blocker'] else 'needs_review' if finding_counts['warning'] else 'pass'
     return {
         'analysisDepth': depth, 'criticModelLabel': critic_model, **sources,
         'materialCounts': counts, 'materialCostByGrade': {k: round(v, 4) for k, v in costs.items()},
         'pendingMaterialCount': pending, 'cGradeCostRatio': round(ratio, 4), 'cGradeRiskLevel': risk,
         'laborCounts': labor_counts, 'webSearch': search_meta,
-        'audit': {**audit_meta, 'findingCounts': finding_counts},
+        'audit': {**audit_meta, 'overallVerdict': verdict, 'findingCounts': finding_counts,
+                  'resolvedCount': resolved_count},
     }
 
 
@@ -645,11 +657,21 @@ def labor_reference(name, length_mm, settings, extended_rates):
     return '点', 0, '待人工核价', '待确认', 'C'
 
 
+def material_price_changed(item, previous):
+    return (bool(item.get('priceEdited')) or
+            (item['unitPrice'] != previous.get('unitPrice') if previous is not None
+             else 'priceEdited' in item and item['unitPrice'] is not None))
+
+
 def material_source(item, pricing, previous=None, match=None):
     price = item['unitPrice']
     muted = item['customerSupplied'] or not item['cutQty']
     confidence, advice = 'C', '人工确认用量及采购价'
     extra = {}
+    price_changed = material_price_changed(item, previous)
+    same_spec = previous is not None and all(
+        item.get(key) == previous.get(key) for key in ('spec', 'brand', 'colorOrCode', 'unit')
+    )
     if muted:
         price = 0 if pricing else None
         channel = source = '客供，待核实' if item['customerSupplied'] else '备选，未计入'
@@ -657,21 +679,22 @@ def material_source(item, pricing, previous=None, match=None):
         price, confidence = match.price, match.confidence
         channel, source, advice = match.source_channel, match.source_type, match.review_advice
         extra = {'matchedModel': match.model, 'matchedName': match.name}
-    elif price is None:
-        channel = source = '待采购询价'
-    elif previous is not None and not item.get('priceEdited') and all(
-        item.get(key) == previous.get(key) for key in ('spec', 'brand', 'colorOrCode', 'unit', 'unitPrice')
-    ) and previous.get('sourceType') in ('系统物料库', '历史成品成本库', '公开平台行情', 'AI 类比估价，未联网', '人工修订'):
+    elif same_spec and not price_changed and previous.get('sourceType') in (
+        '系统物料库', '历史成品成本库', '公开平台行情', 'AI 类比估价，未联网', '人工修订', '规格已修订，待核价',
+    ):
         channel, source = previous['sourceChannel'], previous['sourceType']
         confidence, advice = previous.get('confidence', 'C'), previous.get('reviewAdvice', advice)
         extra = {key: previous[key] for key in ('matchedModel', 'matchedName', 'priceRange', 'sourceUrl', 'queryDate') if key in previous}
-    elif 'priceEdited' in item:
+    elif price_changed and price is not None:
         channel = source = '人工修订'
         confidence, advice = 'A', '工程师人工核定'
+    elif 'priceEdited' in item and previous is not None and not price_changed and not same_spec:
+        source, channel = '规格已修订，待核价', '规格已修订，请复核单价'
+        advice = '规格或品牌已修改，请重新确认采购单价'
+    elif price is None:
+        channel = source = '待采购询价'
     else:
         channel = source = 'AI 类比估价，未联网'
-    if previous:
-        extra.update({key: previous[key] for key in ('auditStatus', 'auditSeverity') if key in previous})
     clean = {key: value for key, value in item.items() if key not in ('originalIndex', 'priceEdited')}
     return {**clean, **extra, 'unitPrice': price, 'sourceChannel': channel, 'sourceType': source,
             'confidence': confidence, 'reviewAdvice': advice, 'isMainMaterial': item['cutQty'] > 0,
@@ -799,6 +822,39 @@ def original_rows(rows, originals):
         yield originals[index]
 
 
+def revise_audit_findings(findings, revision, materials, labor, changed_rows, audited):
+    if audited:
+        for row in (*materials, *labor):
+            row['auditStatus'] = 'passed'
+    targets = {
+        'material': (materials, {item.originalIndex: i for i, item in enumerate(revision.materials)}),
+        'labor': (labor, {item.originalIndex: i for i, item in enumerate(revision.labor)}),
+    }
+    updated = []
+    for finding in findings:
+        kind = 'material' if finding['targetType'] == 'price' else finding['targetType']
+        old_index = finding['targetIndex']
+        rows, index_map = targets.get(kind, ([], {}))
+        index = index_map.get(old_index) if old_index is not None else None
+        severity = finding['severity']
+        resolved = bool(finding.get('resolved')) or (
+            severity == 'blocker' and blocker_question_text(finding) not in revision.questions
+        ) or (
+            kind in targets and old_index is not None and (index is None or index in changed_rows[kind])
+        )
+        updated.append({**finding, 'targetIndex': index, 'resolved': resolved})
+        if index is None:
+            continue
+        row = rows[index]
+        if not resolved:
+            row['auditStatus'] = 'flagged'
+            if AUDIT_SEVERITY[severity] > AUDIT_SEVERITY.get(row.get('auditSeverity'), 0):
+                row['auditSeverity'] = severity
+        elif row.get('auditStatus') != 'flagged':
+            row['auditStatus'] = 'resolved'
+    return updated
+
+
 def rebuild_quote(payload, original, pages, settings, extended_rates):
     try:
         revision = RevisedQuote.model_validate(payload)
@@ -810,8 +866,13 @@ def rebuild_quote(payload, original, pages, settings, extended_rates):
         raise QuoteError('物料净用量不能超过含余量用量。', 400)
 
     pricing = original['pricing']
-    materials = [material_source(item.model_dump(), pricing, previous)
-                 for item, previous in zip(revision.materials, original_rows(revision.materials, original['materials']))]
+    changed_rows = {'material': set(), 'labor': set()}
+    materials = []
+    for item, previous in zip(revision.materials, original_rows(revision.materials, original['materials'])):
+        data = item.model_dump()
+        if previous is not None and (material_price_changed(data, previous) or item.cutQty != previous['cutQty']):
+            changed_rows['material'].add(len(materials))
+        materials.append(material_source(data, pricing, previous))
     labor = []
     for operation, previous in zip(revision.labor, original_rows(revision.labor, original['labor'])):
         unit, rate, source, status, confidence = labor_reference(
@@ -834,25 +895,25 @@ def rebuild_quote(payload, original, pages, settings, extended_rates):
             rate, source, status, confidence = 0, '待人工核价', '待确认', 'C'
         elif manual_rate:
             rate, source, status, confidence = operation.rate, '人工修订', '人工核定', 'A'
-        flags = {key: previous[key] for key in ('auditStatus', 'auditSeverity') if previous and key in previous}
-        labor.append({**labor_row(operation.model_dump(), unit, rate, source, status, confidence), **flags,
+        if previous is not None and (
+            operation.rateEdited or operation.rate != previous.get('rate')
+            or operation.points != previous['points'] or operation.unit != previous['unit']
+        ):
+            changed_rows['labor'].add(len(labor))
+        labor.append({**labor_row(operation.model_dump(), unit, rate, source, status, confidence),
                       'unitOverride': bool(unit_override), 'rateCleared': bool(rate_cleared)})
 
     hold = any(item['style'] != 'muted' and item['unitPrice'] is None for item in materials)
     hold = hold or any(item['source'] == '待人工核价' for item in labor)
-    findings = []
-    index_map = {
-        'material': {item.originalIndex: i for i, item in enumerate(revision.materials) if item.originalIndex is not None},
-        'labor': {item.originalIndex: i for i, item in enumerate(revision.labor) if item.originalIndex is not None},
-    }
-    for finding in original.get('auditFindings', []):
-        kind = 'material' if finding['targetType'] == 'price' else finding['targetType']
-        findings.append({**finding, 'targetIndex': index_map.get(kind, {}).get(finding['targetIndex'])})
     old_summary = original.get('evidenceSummary') or {}
+    audit = old_summary.get('audit') or {'status': 'skipped', 'overallVerdict': None, 'summary': ''}
+    findings = revise_audit_findings(
+        original.get('auditFindings', []), revision, materials, labor, changed_rows, audit['status'] == 'completed',
+    )
     summary = compute_evidence_summary(
         materials, labor, old_summary.get('analysisDepth', 'fast'), old_summary.get('criticModelLabel'),
         old_summary.get('webSearch', web_search.search_meta('unconfigured')),
-        old_summary.get('audit', {'status': 'skipped', 'overallVerdict': None, 'summary': ''}), findings,
+        audit, findings,
     )
     return compile_quote({
         **original, 'evidenceSummary': summary, 'auditFindings': findings, 'title': revision.title, 'quantity': revision.quantity, 'lengthMm': revision.lengthMm,
