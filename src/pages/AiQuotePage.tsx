@@ -304,15 +304,29 @@ function EvidenceBoard({ summary }: { summary: AiQuoteEvidenceSummary }) {
   </section>;
 }
 
-function Review({ job, result, currentTime, downloading, onDownload, userId, onRevised, sidebarCollapsed, onToggleSidebar }: {
+function Review({ job, result, currentTime, downloading, onDownload, userId, onRevised, sidebarCollapsed, onToggleSidebar, onSetSidebarCollapsed }: {
   job: AiQuoteJobSummary; result: AiQuoteResult; currentTime: number; downloading: boolean; onDownload: () => void;
-  userId: string; onRevised: (next: AiQuoteJobDetail) => void; sidebarCollapsed: boolean; onToggleSidebar: () => void;
+  userId: string; onRevised: (next: AiQuoteJobDetail) => void;
+  sidebarCollapsed: boolean; onToggleSidebar: () => void; onSetSidebarCollapsed: (collapsed: boolean) => void;
 }) {
   const [editing, setEditing] = useState(false);
   const [suggestion, setSuggestion] = useState<AiQuoteAuditFinding>();
+  const sidebarBeforeRevisionRef = useRef<boolean | null>(null);
   const findings = result.auditFindings ?? [];
   const unresolvedFindings = findings.filter(finding => !finding.resolved);
-  const openRevision = (finding?: AiQuoteAuditFinding) => { setSuggestion(finding); setEditing(true); };
+  const openRevision = (finding?: AiQuoteAuditFinding) => {
+    sidebarBeforeRevisionRef.current = sidebarCollapsed;
+    onSetSidebarCollapsed(true);
+    setSuggestion(finding);
+    setEditing(true);
+  };
+  const closeRevision = () => {
+    if (sidebarBeforeRevisionRef.current !== null) {
+      onSetSidebarCollapsed(sidebarBeforeRevisionRef.current);
+      sidebarBeforeRevisionRef.current = null;
+    }
+    setEditing(false);
+  };
   const [sectionFilter, setSectionFilter] = useState<ReviewSectionFilter>('all');
   const [questionsExpanded, setQuestionsExpanded] = useState(false);
   const [findingsExpanded, setFindingsExpanded] = useState(false);
@@ -353,7 +367,7 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
   if (editing) {
     return <RevisionEditor userId={userId} jobId={job.id} result={result} suggestion={suggestion}
       sidebarCollapsed={sidebarCollapsed} onToggleSidebar={onToggleSidebar}
-      onClose={() => setEditing(false)} onSaved={next => { onRevised(next); setEditing(false); }} />;
+      onClose={closeRevision} onSaved={next => { onRevised(next); closeRevision(); }} />;
   }
 
   const tabs: Array<{ id: ReviewSectionFilter; label: string; count?: number; tone?: 'amber' | 'slate' }> = [
@@ -748,18 +762,31 @@ function replaceRow<T>(rows: T[], index: number, row: T) {
   return rows.map((item, i) => i === index ? row : item);
 }
 
-function TextField({ label, value, onChange, max = 800, required = false, list }: {
-  label: string; value: string; onChange: (value: string) => void; max?: number; required?: boolean; list?: string;
+function TextField({ label, value, onChange, max = 800, required = false, list, className = '' }: {
+  label: string; value: string; onChange: (value: string) => void;
+  max?: number; required?: boolean; list?: string; className?: string;
 }) {
-  return <label className="block text-xs font-medium text-slate-700">{label}<input className={field} value={value} maxLength={max} list={list}
-    required={required} onChange={event => onChange(event.target.value)} /></label>;
+  return <label className={`block min-w-0 text-xs font-medium text-slate-700 ${className}`}>{label}<input className={field} value={value}
+    title={value || undefined} maxLength={max} list={list} required={required}
+    onChange={event => onChange(event.target.value)} /></label>;
 }
 
-function NumberField({ label, value, onChange, min = 0, max = 1000000, step = 1, disabled = false, required = false }: {
-  label: string; value: number | null; onChange: (value: number | null) => void; min?: number; max?: number;
-  step?: number | 'any'; disabled?: boolean; required?: boolean;
+function TextAreaField({ label, value, onChange, max = 800, rows = 2, placeholder, className = '' }: {
+  label: string; value: string; onChange: (value: string) => void;
+  max?: number; rows?: number; placeholder?: string; className?: string;
 }) {
-  return <label className="block text-xs font-medium text-slate-700">{label}<input className={field} type="number" value={value ?? ''} min={min}
+  const lineCount = value ? value.split('\n').length : 1;
+  const estimatedRows = Math.min(6, Math.max(rows, lineCount, Math.ceil(value.length / 46)));
+  return <label className={`block min-w-0 text-xs font-medium text-slate-700 ${className}`}>{label}<textarea
+    className={`${field} resize-y leading-5`} rows={estimatedRows} value={value} maxLength={max} placeholder={placeholder}
+    onChange={event => onChange(event.target.value)} /></label>;
+}
+
+function NumberField({ label, value, onChange, min = 0, max = 1000000, step = 1, disabled = false, required = false, className = '' }: {
+  label: string; value: number | null; onChange: (value: number | null) => void; min?: number; max?: number;
+  step?: number | 'any'; disabled?: boolean; required?: boolean; className?: string;
+}) {
+  return <label className={`block min-w-0 text-xs font-medium text-slate-700 ${className}`}>{label}<input className={field} type="number" value={value ?? ''} min={min}
     max={max} step={step} disabled={disabled} required={required}
     onChange={event => onChange(event.target.value === '' ? null : event.target.valueAsNumber)} /></label>;
 }
@@ -949,10 +976,10 @@ function RevisionEditor({ jobId, userId, result, suggestion, sidebarCollapsed, o
     <div className="min-h-0 flex-1 space-y-4 p-5 lg:overflow-y-auto">
       {error && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-700">{error}</p>}
       <fieldset disabled={saving} className="min-w-0 space-y-4">
-        <div className="grid gap-3 rounded-xl border border-slate-200 bg-white p-4 shadow-xs sm:grid-cols-3">
-          <TextField label="产品名称" value={draft.title} required onChange={title => setDraft({ ...draft, title })} />
-          <NumberField label="修订订单数量" value={draft.quantity || null} min={1} required onChange={quantity => setDraft({ ...draft, quantity: quantity ?? 0 })} />
-          <NumberField label="成品长度（mm）" value={draft.lengthMm} min={1} onChange={lengthMm => setDraft({ ...draft, lengthMm })} />
+        <div className="grid gap-3 rounded-xl border border-slate-200 bg-white p-4 shadow-xs sm:grid-cols-2 lg:grid-cols-12">
+          <TextField label="产品名称" value={draft.title} required className="sm:col-span-2 lg:col-span-6" onChange={title => setDraft({ ...draft, title })} />
+          <NumberField label="修订订单数量" value={draft.quantity || null} min={1} required className="lg:col-span-3" onChange={quantity => setDraft({ ...draft, quantity: quantity ?? 0 })} />
+          <NumberField label="成品长度（mm）" value={draft.lengthMm} min={1} className="lg:col-span-3" onChange={lengthMm => setDraft({ ...draft, lengthMm })} />
         </div>
 
         <section ref={questionsSectionRef} className="scroll-mt-4 space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
@@ -1107,25 +1134,27 @@ function RevisionEditor({ jobId, userId, result, suggestion, sidebarCollapsed, o
           </div>
           {draft.materials.map((item, index) => {
             const update = (changes: Partial<typeof item>) => setDraft({ ...draft, materials: replaceRow(draft.materials, index, { ...item, ...changes }) });
-            return <fieldset key={index} className="grid min-w-0 gap-2.5 rounded-lg border border-slate-200 bg-slate-50/50 p-3 sm:grid-cols-2 xl:grid-cols-3">
+            return <fieldset key={index} className="grid min-w-0 gap-2.5 rounded-lg border border-slate-200 bg-slate-50/50 p-3 sm:grid-cols-6 lg:grid-cols-12">
               <legend className="px-1.5 text-xs font-semibold text-slate-700">物料 {index + 1}</legend>
-              <TextField label="品类" value={item.category} required onChange={category => update({ category })} />
-              <TextField label="规格" value={item.spec} required onChange={spec => update({ spec })} />
-              <TextField label="品牌" value={item.brand} onChange={brand => update({ brand })} />
-              <TextField label="颜色 / 料号" value={item.colorOrCode} onChange={colorOrCode => update({ colorOrCode })} />
-              <label className="text-xs font-medium text-slate-700">计量单位<select className={field} value={item.unit}
+              <TextField label="品类" value={item.category} required className="sm:col-span-2 lg:col-span-3" onChange={category => update({ category })} />
+              <TextField label="规格" value={item.spec} required className="sm:col-span-4 lg:col-span-6" onChange={spec => update({ spec })} />
+              <TextField label="品牌" value={item.brand} className="sm:col-span-6 lg:col-span-3" onChange={brand => update({ brand })} />
+              <TextField label="颜色 / 料号" value={item.colorOrCode} className="sm:col-span-3 lg:col-span-4" onChange={colorOrCode => update({ colorOrCode })} />
+              <label className="block min-w-0 text-xs font-medium text-slate-700 sm:col-span-3 lg:col-span-2">计量单位<select className={field} value={item.unit}
                 onChange={event => update({ unit: event.target.value as AiQuoteMaterialUnit })}>
                 {AI_QUOTE_MATERIAL_UNITS.map(unit => <option key={unit}>{unit}</option>)}
               </select></label>
-              <NumberField label="净用量" value={item.netQty} max={item.cutQty} step="any" required onChange={netQty => update({ netQty: netQty ?? 0 })} />
-              <NumberField label="含余量用量" value={item.cutQty} max={100000} step="any" required onChange={cutQty => update({ cutQty: cutQty ?? 0 })} />
-              <NumberField label="含税单价" value={item.unitPrice} step="any" disabled={item.customerSupplied || !item.cutQty}
+              <NumberField label="净用量" value={item.netQty} max={item.cutQty} step="any" required className="sm:col-span-2 lg:col-span-2" onChange={netQty => update({ netQty: netQty ?? 0 })} />
+              <NumberField label="含余量用量" value={item.cutQty} max={100000} step="any" required className="sm:col-span-2 lg:col-span-2" onChange={cutQty => update({ cutQty: cutQty ?? 0 })} />
+              <NumberField label="含税单价" value={item.unitPrice} step="any" disabled={item.customerSupplied || !item.cutQty} className="sm:col-span-2 lg:col-span-2"
                 onChange={unitPrice => update({ unitPrice, priceEdited: true })} />
-              <TextField label="备注" value={item.note} onChange={note => update({ note })} />
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 sm:col-span-2 xl:col-span-3">
+              <TextAreaField label="备注" value={item.note} className="sm:col-span-6 lg:col-span-12"
+                placeholder="BOM 原文、页码、核价或工艺备注…" onChange={note => update({ note })} />
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 sm:col-span-6 lg:col-span-12">
                 <label className="flex items-center gap-2 text-xs font-medium text-slate-700"><input type="checkbox" checked={item.customerSupplied}
                   onChange={event => update({ customerSupplied: event.target.checked, unitPrice: null, priceEdited: true })} />客供</label>
-                <button type="button" className={secondary} disabled={draft.materials.length <= 1} aria-label={`删除物料 ${index + 1}`}
+                <button type="button" className="inline-flex items-center justify-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                  disabled={draft.materials.length <= 1} aria-label={`删除物料 ${index + 1}`}
                   onClick={() => setDraft({ ...draft, materials: draft.materials.filter((_, i) => i !== index) })}>删除物料</button>
               </div>
             </fieldset>;
@@ -1145,18 +1174,20 @@ function RevisionEditor({ jobId, userId, result, suggestion, sidebarCollapsed, o
           </datalist>
           {draft.labor.map((item, index) => {
             const update = (changes: Partial<typeof item>) => setDraft({ ...draft, labor: replaceRow(draft.labor, index, { ...item, ...changes }) });
-            return <fieldset key={index} className="grid min-w-0 gap-2.5 rounded-lg border border-slate-200 bg-slate-50/50 p-3 sm:grid-cols-2 xl:grid-cols-3">
+            return <fieldset key={index} className="grid min-w-0 gap-2.5 rounded-lg border border-slate-200 bg-slate-50/50 p-3 sm:grid-cols-6 lg:grid-cols-12">
               <legend className="px-1.5 text-xs font-semibold text-slate-700">工序 {index + 1}</legend>
-              <TextField label="工序名" value={item.name} list="ai-quote-process-names" required onChange={name => {
+              <TextField label="工序名" value={item.name} list="ai-quote-process-names" required className="sm:col-span-6 lg:col-span-5" onChange={name => {
                 const reference = references?.rates.find(rate => rate.name === name);
                 update({ name, ...(reference && !item.rateEdited ? { unit: reference.unit, rate: reference.rate, unitEdited: false } : {}) });
               }} />
-              <NumberField label="点数" value={item.points || null} min={1} max={100000} required onChange={points => update({ points: points ?? 0 })} />
-              <TextField label="工序单位" value={item.unit} max={16} required onChange={unit => update({ unit, unitEdited: true })} />
-              <NumberField label="工序单价" value={item.rate} step="any" onChange={rate => update({ rate, rateEdited: true })} />
-              <TextField label="说明" value={item.desc} onChange={desc => update({ desc })} />
-              <div className="flex items-end justify-end">
-                <button type="button" className={secondary} aria-label={`删除工序 ${index + 1}`}
+              <NumberField label="点数" value={item.points || null} min={1} max={100000} required className="sm:col-span-2 lg:col-span-2" onChange={points => update({ points: points ?? 0 })} />
+              <TextField label="工序单位" value={item.unit} max={16} required className="sm:col-span-2 lg:col-span-2" onChange={unit => update({ unit, unitEdited: true })} />
+              <NumberField label="工序单价" value={item.rate} step="any" className="sm:col-span-2 lg:col-span-3" onChange={rate => update({ rate, rateEdited: true })} />
+              <TextAreaField label="说明" value={item.desc} className="sm:col-span-6 lg:col-span-12"
+                placeholder="工序核算依据或工艺说明…" onChange={desc => update({ desc })} />
+              <div className="flex items-center justify-end pt-0.5 sm:col-span-6 lg:col-span-12">
+                <button type="button" className="inline-flex items-center justify-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50"
+                  aria-label={`删除工序 ${index + 1}`}
                   onClick={() => setDraft({ ...draft, labor: draft.labor.filter((_, i) => i !== index) })}>删除工序</button>
               </div>
             </fieldset>;
@@ -1737,6 +1768,7 @@ function QuoteWorkspace({ userId }: { userId: string }) {
           <Review key={selected.id} job={selected} result={currentDetail.result} currentTime={currentTime} userId={userId}
             sidebarCollapsed={effectiveSidebarCollapsed}
             onToggleSidebar={() => setSidebarCollapsed(prev => !prev)}
+            onSetSidebarCollapsed={setSidebarCollapsed}
             onRevised={next => {
               detailRequest.current?.abort();
               detailRequest.current = null;

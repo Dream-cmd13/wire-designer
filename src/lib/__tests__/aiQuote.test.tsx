@@ -703,6 +703,14 @@ it('sorts and collapses critique findings and hides no-op revision buttons', asy
 it('supports checklist confirmation, undo, filtering, multiline editing, and batch actions for pending questions', async () => {
   const initial: AiQuoteResult = {
     ...result,
+    materials: [{
+      ...materials[0],
+      note: 'P1，BOM项①（HOUSING），原文要求黑色阻燃外壳并配套防水栓，报价按MOLEX原厂基准核对。',
+    }],
+    labor: [{
+      name: '压接端子', points: 4, unit: '点', rate: 0.05, source: '系统工价',
+      desc: '4根导线两端压接28AWG微端子，需使用专用模具并按UL486A抽检拉力。',
+    }],
     questions: [
       '【反方阻断·规格】第1页BOM项⑤标注黑色热缩套管/布基胶带二选一，请明确实际工艺与规格长度。',
       '【端子拉力】技术要求第3条要求端子拉力符合UL486A-2001，请确认28AWG压接端子适用标准。',
@@ -763,12 +771,21 @@ it('supports checklist confirmation, undo, filtering, multiline editing, and bat
   fireEvent.change(thirdCard.getByLabelText('疑点 3'), { target: { value: '补充确认包装方式' } });
   fireEvent.click(thirdCard.getByRole('button', { name: '完成编辑' }));
 
-  fireEvent.click(detail().getByRole('button', { name: '宽屏复核' }));
+  const firstMaterial = within(detail().getByRole('group', { name: '物料 1' }));
+  expect(firstMaterial.getByLabelText<HTMLTextAreaElement>('备注').tagName).toBe('TEXTAREA');
+  expect(firstMaterial.getByLabelText<HTMLInputElement>('规格').title).toBe(materials[0].spec);
+  expect(detail().getByLabelText<HTMLInputElement>('产品名称').title).toBe(initial.title);
+  const firstLabor = within(detail().getByRole('group', { name: '工序 1' }));
+  expect(firstLabor.getByLabelText<HTMLTextAreaElement>('说明').tagName).toBe('TEXTAREA');
+
   expect(detail().getByRole('button', { name: '展开资料栏' })).toBeTruthy();
+  fireEvent.click(detail().getByRole('button', { name: '展开资料栏' }));
+  expect(detail().getByRole('button', { name: '宽屏复核' })).toBeTruthy();
 
   fireEvent.click(detail().getByRole('button', { name: '保存修订并重算' }));
   await waitFor(() => expect(saved?.questions).toEqual([
     '【端子拉力】已补充28AWG拉力测试要求',
     '补充确认包装方式',
   ]));
+  expect(await detail().findByRole('button', { name: '宽屏复核' })).toBeTruthy();
 });
