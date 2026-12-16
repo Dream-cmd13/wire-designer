@@ -798,40 +798,69 @@ interface DraftQuestionItem {
   editing: boolean;
 }
 
+function isMissingMaterialPrice(item: AiQuoteRevisionPayload['materials'][number]) {
+  return !item.customerSupplied && item.cutQty > 0 && (item.unitPrice == null || Number.isNaN(item.unitPrice));
+}
+
+function isMissingLaborPrice(item: AiQuoteRevisionPayload['labor'][number]) {
+  return item.rate == null || Number.isNaN(item.rate);
+}
+
+function buildInitialDraft(result: AiQuoteResult, suggestion?: AiQuoteAuditFinding): AiQuoteRevisionPayload {
+  const initial = initialRevision(result);
+  if (!suggestion || suggestion.targetIndex == null) return initial;
+  const { targetIndex: i, suggestedQty: qty, suggestedPrice: price, targetType } = suggestion;
+  if (targetType === 'labor' && initial.labor[i]) {
+    const row = initial.labor[i];
+    initial.labor[i] = { ...row, ...(price != null ? { rate: price, rateEdited: true } : {}),
+      ...(qty != null && Number.isInteger(qty) && qty > 0 ? { points: qty } : {}) };
+  } else if ((targetType === 'material' || targetType === 'price') && initial.materials[i]) {
+    const row = initial.materials[i];
+    initial.materials[i] = { ...row, ...(price != null ? { unitPrice: price, priceEdited: true } : {}),
+      ...(qty != null ? { cutQty: qty, netQty: Math.min(row.netQty, qty) } : {}) };
+  }
+  return initial;
+}
+
+function buildInitialQuestions(questions: string[]): DraftQuestionItem[] {
+  return questions.map((text, index) => ({
+    id: `q-${index}`,
+    text,
+    confirmed: false,
+    editing: false,
+  }));
+}
+
+function serializeRevisionState(draft: AiQuoteRevisionPayload, questionItems: DraftQuestionItem[]) {
+  return JSON.stringify({
+    title: draft.title,
+    quantity: draft.quantity,
+    lengthMm: draft.lengthMm,
+    materials: draft.materials,
+    labor: draft.labor,
+    questions: questionItems.map(({ text, confirmed }) => ({ text, confirmed })),
+  });
+}
+
 function RevisionEditor({ jobId, userId, result, suggestion, sidebarCollapsed, onToggleSidebar, onClose, onSaved }: {
   suggestion?: AiQuoteAuditFinding;
   jobId: string; userId: string; result: AiQuoteResult;
   sidebarCollapsed: boolean; onToggleSidebar: () => void;
   onClose: () => void; onSaved: (job: AiQuoteJobDetail) => void;
 }) {
-  const [draft, setDraft] = useState(() => {
-    const initial = initialRevision(result);
-    if (!suggestion || suggestion.targetIndex == null) return initial;
-    const { targetIndex: i, suggestedQty: qty, suggestedPrice: price, targetType } = suggestion;
-    if (targetType === 'labor' && initial.labor[i]) {
-      const row = initial.labor[i];
-      initial.labor[i] = { ...row, ...(price != null ? { rate: price, rateEdited: true } : {}),
-        ...(qty != null && Number.isInteger(qty) && qty > 0 ? { points: qty } : {}) };
-    } else if ((targetType === 'material' || targetType === 'price') && initial.materials[i]) {
-      const row = initial.materials[i];
-      initial.materials[i] = { ...row, ...(price != null ? { unitPrice: price, priceEdited: true } : {}),
-        ...(qty != null ? { cutQty: qty, netQty: Math.min(row.netQty, qty) } : {}) };
-    }
-    return initial;
-  });
-  const [questionItems, setQuestionItems] = useState<DraftQuestionItem[]>(() =>
-    result.questions.map((text, index) => ({
-      id: `q-${index}`,
-      text,
-      confirmed: false,
-      editing: false,
-    })),
+  const [draft, setDraft] = useState(() => buildInitialDraft(result, suggestion));
+  const [questionItems, setQuestionItems] = useState<DraftQuestionItem[]>(() => buildInitialQuestions(result.questions));
+  const [initialSnapshot] = useState(() =>
+    serializeRevisionState(initialRevision(result), buildInitialQuestions(result.questions)),
   );
+  const [confirmCancel, setConfirmCancel] = useState(false);
   const [hideConfirmed, setHideConfirmed] = useState(false);
   const nextQuestionId = useRef(result.questions.length);
   const questionsSectionRef = useRef<HTMLElement | null>(null);
   const materialsSectionRef = useRef<HTMLElement | null>(null);
   const laborSectionRef = useRef<HTMLElement | null>(null);
+  const materialRowRefs = useRef<Record<number, HTMLFieldSetElement | null>>({});
+  const laborRowRefs = useRef<Record<number, HTMLFieldSetElement | null>>({});
   const [references, setReferences] = useState<Awaited<ReturnType<typeof listExtendedLaborRates>> | null>(null);
   const [referenceError, setReferenceError] = useState('');
   const [saving, setSaving] = useState(false);
@@ -847,6 +876,16 @@ function RevisionEditor({ jobId, userId, result, suggestion, sidebarCollapsed, o
     });
     return () => { controller.abort(); request.current?.abort(); };
   }, [userId]);
+
+  useEffect(() => {
+    if (!suggestion || suggestion.targetIndex == null) return;
+    const target = suggestion.targetType === 'labor'
+      ? laborRowRefs.current[suggestion.targetIndex]
+      : (suggestion.targetType === 'material' || suggestion.targetType === 'price')
+        ? materialRowRefs.current[suggestion.targetIndex]
+        : null;
+    target?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+  }, [suggestion]);
 
   const draftMaterialSubtotal = draft.materials.reduce((sum, item) => {
     if (item.customerSupplied || item.unitPrice == null || Number.isNaN(item.unitPrice) || Number.isNaN(item.cutQty)) return sum;
@@ -868,6 +907,17 @@ function RevisionEditor({ jobId, userId, result, suggestion, sidebarCollapsed, o
   const visibleQuestions = hideConfirmed
     ? indexedQuestions.filter(({ item }) => !item.confirmed)
     : indexedQuestions;
+  const firstMissingMaterialIndex = draft.materials.findIndex(isMissingMaterialPrice);
+  const missingMaterialPriceCount = draft.materials.filter(isMissingMaterialPrice).length;
+  const firstMissingLaborIndex = draft.labor.findIndex(isMissingLaborPrice);
+  const missingLaborPriceCount = draft.labor.filter(isMissingLaborPrice).length;
+  const pendingBlockers = [
+    remainingQuestionCount > 0 ? `待确认疑点 ${remainingQuestionCount} 项` : null,
+    missingMaterialPriceCount > 0 ? `待填单价物料 ${missingMaterialPriceCount} 项` : null,
+    missingLaborPriceCount > 0 ? `待填单价工序 ${missingLaborPriceCount} 项` : null,
+  ].filter(Boolean) as string[];
+  const hasUnsavedChanges = serializeRevisionState(draft, questionItems) !== initialSnapshot;
+  const effectiveConfirmCancel = confirmCancel && hasUnsavedChanges;
 
   function toggleQuestionConfirmed(id: string) {
     setQuestionItems(prev => prev.map(item => (
@@ -911,6 +961,14 @@ function RevisionEditor({ jobId, userId, result, suggestion, sidebarCollapsed, o
 
   function scrollToSection(ref: RefObject<HTMLElement | null>) {
     ref.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+  }
+
+  function scrollToMaterialRow(index: number) {
+    materialRowRefs.current[index]?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+  }
+
+  function scrollToLaborRow(index: number) {
+    laborRowRefs.current[index]?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
   }
 
   async function save(event: SubmitEvent<HTMLFormElement>) {
@@ -960,10 +1018,22 @@ function RevisionEditor({ jobId, userId, result, suggestion, sidebarCollapsed, o
           className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-200/80 hover:text-slate-900">
           物料 {draft.materials.length}
         </button>
+        {missingMaterialPriceCount > 0 && (
+          <button type="button" onClick={() => scrollToMaterialRow(firstMissingMaterialIndex)}
+            className="rounded-full bg-amber-100 px-2.5 py-1 text-xs font-medium text-amber-900 transition-colors hover:bg-amber-200/80">
+            待填单价 {missingMaterialPriceCount}
+          </button>
+        )}
         <button type="button" onClick={() => scrollToSection(laborSectionRef)}
           className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-200/80 hover:text-slate-900">
           工序 {draft.labor.length}
         </button>
+        {missingLaborPriceCount > 0 && (
+          <button type="button" onClick={() => scrollToLaborRow(firstMissingLaborIndex)}
+            className="rounded-full bg-amber-100 px-2.5 py-1 text-xs font-medium text-amber-900 transition-colors hover:bg-amber-200/80">
+            待填工价 {missingLaborPriceCount}
+          </button>
+        )}
         <button type="button" onClick={onToggleSidebar}
           title={sidebarCollapsed ? '展开左侧资料栏' : '收起左侧资料栏，进入宽屏复核'}
           className="hidden items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 lg:inline-flex">
@@ -989,7 +1059,10 @@ function RevisionEditor({ jobId, userId, result, suggestion, sidebarCollapsed, o
               {totalQuestionCount > 0 && (
                 allQuestionsConfirmed ? (
                   <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-medium text-emerald-800">
-                    <Check size={12} />已全部确认 · 保存后解锁总价
+                    <Check size={12} />
+                    {missingMaterialPriceCount === 0 && missingLaborPriceCount === 0
+                      ? '已全部确认 · 保存后解锁总价'
+                      : '已全部确认 · 保存后移除'}
                   </span>
                 ) : (
                   <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-medium tabular-nums text-amber-900">
@@ -1134,8 +1207,30 @@ function RevisionEditor({ jobId, userId, result, suggestion, sidebarCollapsed, o
           </div>
           {draft.materials.map((item, index) => {
             const update = (changes: Partial<typeof item>) => setDraft({ ...draft, materials: replaceRow(draft.materials, index, { ...item, ...changes }) });
-            return <fieldset key={index} className="grid min-w-0 gap-2.5 rounded-lg border border-slate-200 bg-slate-50/50 p-3 sm:grid-cols-6 lg:grid-cols-12">
+            const isSuggested = (suggestion?.targetType === 'material' || suggestion?.targetType === 'price') && suggestion.targetIndex === index;
+            const missingPrice = isMissingMaterialPrice(item);
+            const rowTone = isSuggested
+              ? 'border-blue-300 bg-blue-50/35 ring-1 ring-blue-200/80'
+              : missingPrice
+                ? 'border-amber-300/90 bg-amber-50/25'
+                : 'border-slate-200 bg-slate-50/50';
+            return <fieldset key={index} ref={node => { materialRowRefs.current[index] = node; }}
+              className={`grid min-w-0 gap-2.5 rounded-lg border p-3 sm:grid-cols-6 lg:grid-cols-12 ${rowTone}`}>
               <legend className="px-1.5 text-xs font-semibold text-slate-700">物料 {index + 1}</legend>
+              {(isSuggested || missingPrice) && (
+                <div className="flex flex-wrap items-center gap-1.5 sm:col-span-6 lg:col-span-12">
+                  {isSuggested && (
+                    <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[11px] font-medium text-blue-800">
+                      已带入反方建议
+                    </span>
+                  )}
+                  {missingPrice && (
+                    <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-900">
+                      待填单价
+                    </span>
+                  )}
+                </div>
+              )}
               <TextField label="品类" value={item.category} required className="sm:col-span-2 lg:col-span-3" onChange={category => update({ category })} />
               <TextField label="规格" value={item.spec} required className="sm:col-span-4 lg:col-span-6" onChange={spec => update({ spec })} />
               <TextField label="品牌" value={item.brand} className="sm:col-span-6 lg:col-span-3" onChange={brand => update({ brand })} />
@@ -1174,8 +1269,30 @@ function RevisionEditor({ jobId, userId, result, suggestion, sidebarCollapsed, o
           </datalist>
           {draft.labor.map((item, index) => {
             const update = (changes: Partial<typeof item>) => setDraft({ ...draft, labor: replaceRow(draft.labor, index, { ...item, ...changes }) });
-            return <fieldset key={index} className="grid min-w-0 gap-2.5 rounded-lg border border-slate-200 bg-slate-50/50 p-3 sm:grid-cols-6 lg:grid-cols-12">
+            const isSuggested = suggestion?.targetType === 'labor' && suggestion.targetIndex === index;
+            const missingPrice = isMissingLaborPrice(item);
+            const rowTone = isSuggested
+              ? 'border-blue-300 bg-blue-50/35 ring-1 ring-blue-200/80'
+              : missingPrice
+                ? 'border-amber-300/90 bg-amber-50/25'
+                : 'border-slate-200 bg-slate-50/50';
+            return <fieldset key={index} ref={node => { laborRowRefs.current[index] = node; }}
+              className={`grid min-w-0 gap-2.5 rounded-lg border p-3 sm:grid-cols-6 lg:grid-cols-12 ${rowTone}`}>
               <legend className="px-1.5 text-xs font-semibold text-slate-700">工序 {index + 1}</legend>
+              {(isSuggested || missingPrice) && (
+                <div className="flex flex-wrap items-center gap-1.5 sm:col-span-6 lg:col-span-12">
+                  {isSuggested && (
+                    <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[11px] font-medium text-blue-800">
+                      已带入反方建议
+                    </span>
+                  )}
+                  {missingPrice && (
+                    <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-900">
+                      待填工价
+                    </span>
+                  )}
+                </div>
+              )}
               <TextField label="工序名" value={item.name} list="ai-quote-process-names" required className="sm:col-span-6 lg:col-span-5" onChange={name => {
                 const reference = references?.rates.find(rate => rate.name === name);
                 update({ name, ...(reference && !item.rateEdited ? { unit: reference.unit, rate: reference.rate, unitEdited: false } : {}) });
@@ -1198,12 +1315,28 @@ function RevisionEditor({ jobId, userId, result, suggestion, sidebarCollapsed, o
 
     <div className="sticky bottom-0 z-10 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-white/95 px-5 py-3 backdrop-blur-sm">
       <p className="text-xs text-slate-500">
-        {confirmedQuestionCount > 0
-          ? `保存后将移除已确认的 ${confirmedQuestionCount} 项疑点，自动重算总价并生成新版复核工作簿。`
-          : '保存后将自动重算总价并生成新版复核工作簿。'}
+        {pendingBlockers.length > 0
+          ? `尚有 ${pendingBlockers.join('、')}，保存后将更新复核稿并继续暂缓总价。`
+          : confirmedQuestionCount > 0
+            ? `所有疑点与单价已就绪，保存后将移除已确认的 ${confirmedQuestionCount} 项疑点、重算总价并生成新版复核工作簿。`
+            : '所有疑点与单价已就绪，保存后将自动重算总价并生成新版复核工作簿。'}
       </p>
-      <div className="flex flex-wrap gap-2">
-        <button type="button" className={secondary} disabled={saving} onClick={onClose}>取消修订</button>
+      <div className="flex flex-wrap items-center gap-2">
+        {effectiveConfirmCancel ? (
+          <>
+            <span className="text-xs font-medium text-amber-800">放弃未保存修改？</span>
+            <button type="button" className={secondary} disabled={saving} onClick={() => setConfirmCancel(false)}>继续编辑</button>
+            <button type="button" disabled={saving} onClick={onClose}
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-red-600 px-3 py-2 text-sm font-medium text-white shadow-xs transition-colors hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-50">
+              确认放弃
+            </button>
+          </>
+        ) : (
+          <button type="button" className={secondary} disabled={saving}
+            onClick={() => { if (hasUnsavedChanges) { setConfirmCancel(true); } else { onClose(); } }}>
+            取消修订
+          </button>
+        )}
         <button type="submit" className={action} disabled={saving}>{saving ? '正在重算…' : '保存修订并重算'}</button>
       </div>
     </div>

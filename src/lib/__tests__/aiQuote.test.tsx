@@ -523,6 +523,7 @@ it('shows graded market evidence and prefills a critique before confirmation', a
   expect(detail().getByText('建议用量 3')).toBeTruthy();
   fireEvent.click(detail().getByRole('button', { name: '带入建议修订' }));
   const row = within(detail().getByRole('group', { name: '物料 1' }));
+  expect(row.getByText('已带入反方建议')).toBeTruthy();
   expect(row.getByLabelText<HTMLInputElement>('含税单价').value).toBe('2.5');
   expect(saved).toBeUndefined();
   fireEvent.click(detail().getByRole('button', { name: '保存修订并重算' }));
@@ -706,7 +707,7 @@ it('supports checklist confirmation, undo, filtering, multiline editing, and bat
     materials: [{
       ...materials[0],
       note: 'P1，BOM项①（HOUSING），原文要求黑色阻燃外壳并配套防水栓，报价按MOLEX原厂基准核对。',
-    }],
+    }, materials[1]],
     labor: [{
       name: '压接端子', points: 4, unit: '点', rate: 0.05, source: '系统工价',
       desc: '4根导线两端压接28AWG微端子，需使用专用模具并按UL486A抽检拉力。',
@@ -751,8 +752,12 @@ it('supports checklist confirmation, undo, filtering, multiline editing, and bat
   fireEvent.click(within(detail().getByRole('article', { name: '疑点 1' })).getByRole('button', { name: '撤销确认' }));
   expect(detail().getByText('剩余 2 / 2 项')).toBeTruthy();
 
+  expect(detail().getByRole('button', { name: '待填单价 1' })).toBeTruthy();
+  expect(within(detail().getByRole('group', { name: '物料 2' })).getByText('待填单价')).toBeTruthy();
+
   fireEvent.click(detail().getByRole('button', { name: '全部确认' }));
-  expect(detail().getByText('已全部确认 · 保存后解锁总价')).toBeTruthy();
+  expect(detail().getByText('已全部确认 · 保存后移除')).toBeTruthy();
+  expect(detail().getByText(/尚有 待填单价物料 1 项/)).toBeTruthy();
   fireEvent.click(detail().getByRole('button', { name: '全部恢复' }));
   expect(detail().getByText('剩余 2 / 2 项')).toBeTruthy();
 
@@ -781,6 +786,11 @@ it('supports checklist confirmation, undo, filtering, multiline editing, and bat
   expect(detail().getByRole('button', { name: '展开资料栏' })).toBeTruthy();
   fireEvent.click(detail().getByRole('button', { name: '展开资料栏' }));
   expect(detail().getByRole('button', { name: '宽屏复核' })).toBeTruthy();
+
+  fireEvent.click(detail().getByRole('button', { name: '取消修订' }));
+  expect(detail().getByText('放弃未保存修改？')).toBeTruthy();
+  fireEvent.click(detail().getByRole('button', { name: '继续编辑' }));
+  expect(detail().queryByText('放弃未保存修改？')).toBeNull();
 
   fireEvent.click(detail().getByRole('button', { name: '保存修订并重算' }));
   await waitFor(() => expect(saved?.questions).toEqual([
