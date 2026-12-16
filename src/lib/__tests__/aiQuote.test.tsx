@@ -108,6 +108,7 @@ it('keeps the form editable during background jobs and submits two model variant
   fireEvent.change(form.quantity, { target: { value: '350' } });
   fireEvent.change(form.notes, { target: { value: '按图纸长度裁线' } });
   expect(screen.getByText(/图纸、补充说明和订单数量将经 SHUAI API/).textContent).toContain('重新提交可能再次计费');
+  fireEvent.change(screen.getByLabelText('反方复核模型'), { target: { value: 'gpt' } });
   fireEvent.click(form.submit);
   fireEvent.submit(form.submit.closest('form')!);
   await waitFor(() => expect(forms).toHaveLength(1));
@@ -121,12 +122,16 @@ it('keeps the form editable during background jobs and submits two model variant
   fireEvent.change(form.model, { target: { value: 'gpt' } });
   fireEvent.change(form.mode, { target: { value: 'bom' } });
   fireEvent.change(form.effort, { target: { value: 'xhigh' } });
+  fireEvent.change(screen.getByLabelText('分析深度'), { target: { value: 'fast' } });
+  expect(screen.queryByLabelText('反方复核模型')).toBeNull();
   fireEvent.click(form.submit);
   expect(await detail().findByRole('heading', { name: 'GPT 任务' })).toBeTruthy();
   expect(detail().getByText('推理强度：超高 (xhigh)')).toBeTruthy();
   expect(form.submit.disabled).toBe(false);
   expect(forms.map(body => body.getAll('modelKey'))).toEqual([['gemini'], ['gpt']]);
   expect(forms.map(body => body.getAll('reasoningEffort'))).toEqual([['high'], ['xhigh']]);
+  expect(forms.map(body => body.get('analysisDepth'))).toEqual(['deep', 'fast']);
+  expect(forms.map(body => body.get('criticModelKey'))).toEqual(['gpt', 'same']);
   expect(forms.map(body => body.get('mode'))).toEqual(['estimate', 'bom']);
   for (const body of forms) {
     expect(body.get('notes')).toBe('按图纸长度裁线');
@@ -155,6 +160,18 @@ it('restores active jobs, ticks elapsed time, advances stages and refreshes term
   expect(detail().getByText('00:12')).toBeTruthy();
   expect(screen.getByRole('button', { name: /产品 001.*已完成/ })).toBeTruthy();
 }, 10000);
+
+it('shows five steps and marks the active deep review stage', async () => {
+  const current = job({ analysisDepth: 'deep', stage: 'auditing' });
+  mockApi(query => Response.json(query.has('jobId') ? current : { jobs: [current] }));
+  render(<AiQuotePage userId="eng" />);
+  await detail().findByRole('list', { name: '拆图进度' });
+  const steps = within(detail().getByRole('list', { name: '拆图进度' })).getAllByRole('listitem');
+  expect(steps).toHaveLength(5);
+  expect(steps[2].textContent).toContain('多源搜证与行情检索');
+  expect(steps[3].getAttribute('aria-current')).toBe('step');
+  expect(steps[3].textContent).toContain('反方挑刺与证据核验');
+});
 
 it('recovers from the initial list error and from an interrupted terminal detail request', async () => {
   let failList = true;
@@ -380,6 +397,60 @@ it('shows purchasing sources and revises held totals while preserving a draft on
   expect(detail().getByText('人工修订 · A')).toBeTruthy();
   expect(detail().getByText('已修订 1 次')).toBeTruthy();
   expect(screen.getByRole('button', { name: /产品 001.*已完成.*80 件/ })).toBeTruthy();
+});
+
+it('shows graded market evidence and prefills a critique before confirmation', async () => {
+  const sourceUrl = 'https://www.mouser.com/product';
+  const initial: AiQuoteResult = {
+    ...result, materials: [
+      { ...materials[0], sourceType: '公开平台行情', confidence: 'B', sourceUrl,
+        priceRange: '1–2 元', queryDate: '2026-12-16', auditSeverity: 'blocker' },
+      { ...materials[1], confidence: 'B', sourceUrl: 'https://m.pinduoduo.com/item' },
+      { ...materials[1], confidence: 'B', sourceUrl: 'javascript:alert(1)' },
+    ],
+    evidenceSummary: {
+      analysisDepth: 'deep', criticModelLabel: 'GPT', catalogCount: 0, historicalCount: 0, verifiedWebCount: 1,
+      materialCounts: { A: 0, B: 1, C: 2, muted: 0 }, materialCostByGrade: { A: 0, B: 1.5, C: 1 },
+      pendingMaterialCount: 1, cGradeCostRatio: 0.4, cGradeRiskLevel: 'high', laborCounts: { A: 0, B: 0, C: 0 },
+      webSearch: { provider: 'tavily', status: 'matched', queriedCount: 2, hitCount: 1 },
+      audit: { status: 'completed', overallVerdict: 'needs_review', summary: '核查额定值',
+        findingCounts: { blocker: 1, warning: 0, info: 0 } },
+    },
+    auditFindings: [{
+      severity: 'blocker', targetType: 'price', targetIndex: 0, category: '型号',
+      issue: '核查替代规格', evidence: '图纸页 2', suggestion: '调整采购基准', suggestedPrice: 2.5, suggestedQty: 3,
+    }],
+  };
+  let saved: AiQuoteRevisionPayload | undefined;
+  let current = completed({ result: initial });
+  mockApi((query, init) => {
+    if (query.get('action') === 'list-extended-rates') return rateResponse([]);
+    if (query.get('action') === 'revise') {
+      saved = JSON.parse(init.body as string) as AiQuoteRevisionPayload;
+      current = completed({ result: { ...initial, revisionCount: 1 } });
+      return Response.json(current);
+    }
+    return Response.json(query.has('jobId') ? current : { jobs: [current] });
+  });
+  render(<AiQuotePage userId="eng" />);
+  fireEvent.click(await screen.findByRole('button', { name: /产品 001.*已完成/ }));
+  expect(await detail().findByRole('region', { name: '证据分级与风控看板' })).toBeTruthy();
+  expect(detail().getByText(/C 级材料费占比 40.0% · 高风险/)).toBeTruthy();
+  expect(detail().getByText('反方存疑 · 阻断')).toBeTruthy();
+  expect(detail().getByText('1–2 元')).toBeTruthy();
+  expect(detail().getByText('查询日期 2026-12-16')).toBeTruthy();
+  const link = detail().getByRole('link', { name: '查看行情来源' });
+  expect(link.getAttribute('href')).toBe(sourceUrl);
+  expect(link.getAttribute('target')).toBe('_blank');
+  expect(link.getAttribute('rel')).toBe('noopener noreferrer');
+  fireEvent.click(detail().getByRole('tab', { name: /反方挑刺/ }));
+  expect(detail().getByText('核查替代规格')).toBeTruthy();
+  fireEvent.click(detail().getByRole('button', { name: '带入建议修订' }));
+  const row = within(detail().getByRole('group', { name: '物料 1' }));
+  expect(row.getByLabelText<HTMLInputElement>('含税单价').value).toBe('2.5');
+  expect(saved).toBeUndefined();
+  fireEvent.click(detail().getByRole('button', { name: '保存修订并重算' }));
+  await waitFor(() => expect(saved?.materials[0]).toMatchObject({ unitPrice: 2.5, cutQty: 3, priceEdited: true }));
 });
 
 it('edits, adds, deletes and resets extended rates from the drawer', async () => {

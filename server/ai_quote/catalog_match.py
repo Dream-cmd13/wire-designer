@@ -39,6 +39,17 @@ class MaterialMatch:
     name: str
 
 
+@dataclass(frozen=True)
+class HistoricalPriceEntry:
+    platform_no: str
+    source_excel_file: str
+    category: str
+    spec: str
+    brand: str
+    unit: str
+    price: float
+
+
 def fetch_pages(client, table, params):
     rows = []
     for index in range(MAX_PAGES):
@@ -96,6 +107,38 @@ def fetch_catalog_prices(client):
         return []
 
 
+def fetch_historical_bom_prices(client):
+    units = {'M': 'M', '米': 'M', 'PCS': 'PCS', '个': 'PCS', '件': 'PCS', '只': 'PCS',
+             'SET': 'SET', '套': 'SET'}
+    try:
+        rows = fetch_pages(client, 'finished_harness_cost_analyses', {
+            'select': 'platform_no,source_excel_file,bom_items',
+        })
+    except (httpx.HTTPError, AttributeError, TypeError, ValueError) as error:
+        logger.warning('AI quote historical catalog unavailable (%s)', type(error).__name__)
+        return []
+    entries = []
+    for row in rows:
+        items = row.get('bom_items')
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict) or isinstance(item.get('unitPrice'), bool):
+                continue
+            try:
+                price = float(item.get('unitPrice'))
+            except (ValueError, TypeError, OverflowError):
+                continue
+            spec = str(item.get('spec') or '').strip()
+            unit = units.get(normalize(str(item.get('unit') or '')))
+            if spec and unit and math.isfinite(price) and price > 0:
+                entries.append(HistoricalPriceEntry(
+                    str(row.get('platform_no') or ''), str(row.get('source_excel_file') or ''),
+                    str(item.get('category') or item.get('type') or ''), spec, str(item.get('brand') or ''), unit, price,
+                ))
+    return entries
+
+
 def normalize(value):
     return unicodedata.normalize('NFKC', value).strip().upper()
 
@@ -107,7 +150,13 @@ def compact_model(value):
 def exact_model(item, entry):
     fields = [normalize(value) for value in (item.spec, item.colorOrCode)]
     text = ' '.join([*fields, normalize(item.note)])
-    for value in (entry.model, entry.code):
+    if isinstance(entry, HistoricalPriceEntry):
+        # UL/AWG describe a family, not a purchasing model.
+        tokens = [token for token in re.findall(r'[A-Z0-9]+(?:[-_][A-Z0-9]+)*', normalize(entry.spec))
+                  if not re.fullmatch(r'UL\d+|\d+AWG', token)]
+    else:
+        tokens = (entry.model, entry.code)
+    for value in tokens:
         token = normalize(value)
         if len(token) < 5 or not re.search('[A-Z]', token) or not re.search('[0-9]', token):
             continue
@@ -116,6 +165,21 @@ def exact_model(item, entry):
         if any(compact_model(field) == compact_model(token) for field in fields):
             return True
     return False
+
+
+def match_historical_material(item, historical_entries):
+    allowed = [entry for entry in historical_entries if entry.unit == item.unit]
+    exact = [entry for entry in allowed if exact_model(item, entry)]
+    spec = re.sub(r'\s+', '', normalize(item.spec))
+    hits = exact or ([entry for entry in allowed if re.sub(r'\s+', '', normalize(entry.spec)) == spec]
+                     if len(spec) >= 6 else [])
+    if len({round(entry.price, 4) for entry in hits}) != 1:
+        return None
+    entry = min(hits, key=lambda hit: (hit.platform_no, hit.source_excel_file, hit.spec, hit.price))
+    platform = entry.platform_no
+    return MaterialMatch(round(entry.price, 4), 'A', f'历史成品成本库（{platform}）',
+                         '历史成品成本库', f'已命中历史实单成本（{platform}），请按当前批量复核',
+                         '', entry.spec)
 
 
 def wire_features(text):

@@ -15,7 +15,7 @@ import httpx
 import openpyxl
 from PIL import Image
 
-from server.ai_quote import catalog_match, pipeline
+from server.ai_quote import catalog_match, pipeline, web_search
 from server.ai_quote.app import app, reset_store
 from server.ai_quote.jobs import JobStore, RESTART_ERROR
 from server.ai_quote.pipeline import BASELINE
@@ -76,12 +76,17 @@ class QuoteTest(TestCase):
         reset_store(self.store)
         self.addCleanup(reset_store)
         self.settings_reads = 0
+        self.audit = {'overallVerdict': 'pass', 'summary': '审核通过', 'findings': [], 'marketPrices': []}
+        self.historical_rows = []
+        self.market_response = lambda request: httpx.Response(503)
         self.catalog_rows = []
         self.price_rows = []
         self.catalog_ranges = []
         self.catalog_unavailable = False
 
     def database(self, request):
+        if request.url.host == 'api.tavily.com':
+            return self.market_response(request)
         if request.url.path == '/auth/v1/user':
             token = request.headers['authorization'].removeprefix('Bearer ')
             if token == 'expired':
@@ -97,24 +102,27 @@ class QuoteTest(TestCase):
             start, end = map(int, range_header.split('-'))
             rows = self.catalog_rows if request.url.path.endswith('catalog_items') else self.price_rows
             return httpx.Response(200, json=rows[start:end + 1])
+        if request.url.path == '/rest/v1/finished_harness_cost_analyses':
+            return httpx.Response(200, json=self.historical_rows)
         self.assertEqual(request.url.path, '/rest/v1/pricing_settings')
         self.settings_reads += 1
         settings = {**BASELINE['formulaDefaults'], 'laborRates': {'裁线': '0.12'},
                     'finishingLaborRates': BASELINE['finishingByLengthMm']}
         return httpx.Response(200, json=[{'settings': settings}])
 
-    def model_result(self, key):
+    def model_result(self, key, payload=None):
+        encoded = json.dumps(self.result if payload is None else payload)
         if key == 'gemini':
             return {
                 'type': 'message', 'role': 'assistant', 'stop_reason': 'end_turn',
-                'content': [{'type': 'text', 'text': json.dumps(self.result)}],
+                'content': [{'type': 'text', 'text': encoded}],
             }
-        output = {'type': 'output_text', 'text': json.dumps(self.result)}
+        output = {'type': 'output_text', 'text': encoded}
         return {'status': 'completed', 'output': [{'type': 'message', 'content': [output]}]}
 
-    def model_events(self, key):
+    def model_events(self, key, payload=None):
         if key == 'gemini':
-            text = self.model_result(key)['content'][0]['text']
+            text = self.model_result(key, payload)['content'][0]['text']
             midpoint = len(text) // 2
             return [
                 {'type': 'message_start', 'message': {'type': 'message', 'role': 'assistant'}},
@@ -127,7 +135,7 @@ class QuoteTest(TestCase):
         return [
             {'type': 'response.created', 'response': {'status': 'in_progress'}},
             {'type': 'response.output_text.delta', 'delta': '{"partial":'},
-            {'type': 'response.completed', 'response': self.model_result(key)},
+            {'type': 'response.completed', 'response': self.model_result(key, payload)},
         ]
 
     @contextmanager
@@ -135,7 +143,10 @@ class QuoteTest(TestCase):
         self.assertEqual(method, 'POST')
         self.assertIn(url, ('https://gemini.invalid/v1/messages', 'https://gpt.invalid/v1/responses'))
         key = 'gemini' if url == 'https://gemini.invalid/v1/messages' else 'gpt'
-        with self.model_response(sse(self.model_events(key))) as response:
+        body = kwargs['json']
+        is_audit = ('overallVerdict' in body['system'] if key == 'gemini' else
+                    body['text']['format']['name'] == 'harness_audit')
+        with self.model_response(sse(self.model_events(key, self.audit if is_audit else None))) as response:
             yield response
 
     @contextmanager
@@ -151,7 +162,7 @@ class QuoteTest(TestCase):
 
     def submit(self, token='test', **changes):
         return self.client.post('/api/ai-quote', headers={'Authorization': f'Bearer {token}'}, data={
-            'drawings': [image()], 'quantity': '100', 'mode': 'estimate', 'modelKey': 'gpt', **changes,
+            'drawings': [image()], 'quantity': '100', 'mode': 'estimate', 'modelKey': 'gpt', 'analysisDepth': 'fast', **changes,
         })
 
     def complete(self, **changes):
@@ -190,6 +201,115 @@ class QuoteTest(TestCase):
                 'labor': [{'originalIndex': index, **{key: row[key] for key in labor_fields}}
                           for index, row in enumerate(result['labor'])],
                 'questions': result['questions'], **changes}
+
+    def test_deep_cross_model_pipeline_evidence_lock_and_revision(self):
+        first = self.result['bomItems'][0]
+        first.update(spec='WL-HIST-01 线材')
+        self.result['bomItems'] += [
+            {**first, 'spec': 'WL-MARKET-02 线材'},
+            {**first, 'spec': 'WL-ESTIMATE-03 线材'},
+        ]
+        self.historical_rows = [{'platform_no': 'WL-100', 'source_excel_file': 'cost.xlsx',
+                                 'bom_items': [{'spec': 'WL-HIST-01', 'unit': '米', 'unitPrice': 3}]}]
+        url = 'https://www.mouser.com/product'
+        self.audit.update(overallVerdict='needs_review', findings=[
+            {'severity': 'blocker', 'targetType': 'material', 'targetIndex': 1, 'category': '规格',
+             'issue': '核对耐压', 'evidence': '图 1', 'suggestion': '确认额定值',
+             'suggestedPrice': 5, 'suggestedQty': None},
+        ], marketPrices=[
+            {'materialIndex': 1, 'verified': True, 'unitPrice': 4, 'sourceUrl': url,
+             'sourcePlatform': 'Mouser', 'priceRange': '3–5 元/米', 'unitConversionNote': '含税', 'rejectReason': ''},
+        ])
+        stages = []
+        transition = self.store.transition
+
+        def record(row, current, assignments, values=()):
+            stages.append(assignments.split("stage = '")[1].split("'")[0])
+            return transition(row, current, assignments, values)
+
+        def market(request):
+            self.assertEqual(request.url.host, 'api.tavily.com')
+            self.assertNotIn('WL-HIST-01', json.loads(request.content)['query'])
+            return httpx.Response(200, json={'results': [
+                {'url': url, 'title': 'Mouser', 'content': '4 元/米 含税'},
+                {'url': 'https://m.yangkeduo.com/item', 'title': '拒绝'},
+                {'url': 'http://www.mouser.com/http', 'title': '拒绝'},
+            ]})
+
+        self.market_response = market
+        with patch.object(self.store, 'transition', side_effect=record), patch.dict(
+            os.environ, AI_QUOTE_SEARCH_PROVIDER='tavily', AI_QUOTE_SEARCH_API_KEY='test',
+            AI_QUOTE_SEARCH_ENDPOINT='',
+        ):
+            response = self.complete(analysisDepth='deep', modelKey='gemini', criticModelKey='gpt')
+        self.assertEqual(response.json['status'], 'completed', response.json.get('error'))
+        self.assertEqual(stages, ['analyzing', 'researching', 'auditing', 'building', 'completed'])
+        self.assertEqual([call.args[1].split('.')[0] for call in self.model.call_args_list],
+                         ['https://gemini', 'https://gpt'])
+        job = response.json
+        result = job['result']
+        self.assertEqual([row['confidence'] for row in result['materials']], ['A', 'B', 'C'])
+        self.assertEqual(result['materials'][1]['sourceUrl'], url)
+        self.assertEqual(result['materials'][1]['auditSeverity'], 'blocker')
+        self.assertIsNone(result['totals'])
+        self.assertIn('【反方阻断·规格】', result['questions'][0])
+        summary = result['evidenceSummary']
+        self.assertEqual(summary['materialCounts'], {'A': 1, 'B': 1, 'C': 1, 'muted': 0})
+        self.assertEqual(summary['materialCostByGrade'], {'A': 2.4, 'B': 3.2, 'C': 1.6})
+        self.assertEqual(summary['audit']['findingCounts']['blocker'], 1)
+        with io.BytesIO(self.download(job['id']).data) as data:
+            workbook = openpyxl.load_workbook(data)
+            cells = [str(cell.value) for row in workbook['价格数据来源说明'] for cell in row]
+            self.assertTrue(any('四、AI 反方挑刺' in value for value in cells))
+            self.assertTrue(any(url in value for value in cells))
+            workbook.close()
+        draft = self.draft(job)
+        draft['materials'][1].update(unitPrice=5, priceEdited=True)
+        draft['materials'][2].update(unitPrice=2.5, priceEdited=True)
+        edited = self.post_json({'action': 'revise', 'jobId': job['id'], **draft}).json['result']
+        self.assertEqual(edited['evidenceSummary']['cGradeCostRatio'], 0)
+        self.assertEqual(edited['evidenceSummary']['materialCounts']['A'], 3)
+        self.assertNotIn('sourceUrl', edited['materials'][1])
+        self.assertEqual(edited['auditFindings'], result['auditFindings'])
+
+    def test_search_failure_and_unconfigured_degrade_and_fast_skips_calls(self):
+        self.result['bomItems'][0]['spec'] = 'WL-PUBLIC-01'
+        with patch.dict(os.environ, AI_QUOTE_SEARCH_PROVIDER='', AI_QUOTE_SEARCH_API_KEY=''):
+            job = self.complete(analysisDepth='deep').json
+        self.assertEqual(job['result']['evidenceSummary']['webSearch']['status'], 'unconfigured')
+        with patch.dict(os.environ, AI_QUOTE_SEARCH_PROVIDER='tavily', AI_QUOTE_SEARCH_API_KEY='test',
+                        AI_QUOTE_SEARCH_ENDPOINT=''), patch.object(
+            web_search, 'request_results', side_effect=TimeoutError,
+        ):
+            job = self.complete(analysisDepth='deep').json
+        self.assertEqual(job['result']['evidenceSummary']['webSearch']['status'], 'error')
+        self.model.reset_mock()
+        with patch.object(web_search, 'search_materials') as search, patch.object(pipeline, 'audit_and_verify') as audit:
+            job = self.complete(analysisDepth='fast', criticModelKey='gemini').json
+        self.assertEqual(job['result']['evidenceSummary']['webSearch']['status'], 'skipped_fast_mode')
+        self.model.assert_called_once()
+        search.assert_not_called()
+        audit.assert_not_called()
+        with patch.dict(os.environ, AI_QUOTE_GPT_API_KEY=''):
+            self.assertEqual(self.submit(analysisDepth='deep', modelKey='gemini', criticModelKey='gpt').status_code, 503)
+
+    def test_audit_cannot_change_a_prices_or_accept_unrelated_urls(self):
+        rows = [{'style': 'normal', 'cutQty': 1, 'customerSupplied': False,
+                 'confidence': grade, 'unitPrice': price, 'sourceType': source}
+                for grade, price, source in [('A', 2, '系统物料库'), ('A', 3, '历史成品成本库'),
+                                            ('C', 4, 'AI 类比估价，未联网'), ('C', 5, 'AI 类比估价，未联网')]]
+        valid = 'https://www.mouser.com/valid'
+        blocked = 'https://s.pinduoduo.com/product'
+        snippets = {i: [web_search.SearchSnippet('', url, '', '', '', '')]
+                    for i, url in enumerate([valid, valid, valid, blocked])}
+        audit = pipeline.AuditReview.model_validate({**self.audit, 'marketPrices': [
+            {'materialIndex': i, 'verified': True, 'unitPrice': 9, 'priceRange': '', 'sourcePlatform': '',
+             'sourceUrl': url, 'unitConversionNote': '', 'rejectReason': ''}
+            for i, url in enumerate([valid, valid, 'https://www.mouser.com/forged', blocked])
+        ]})
+        *_, verified = pipeline.apply_audit_review(rows, [], [], audit, snippets, True, '')
+        self.assertEqual(verified, 0)
+        self.assertEqual([row['unitPrice'] for row in rows], [2, 3, 4, 5])
 
     def test_catalog_model_pagination_and_bom_workbook(self):
         self.add_price('a', 'WL-REF-01', '库存线1')
@@ -837,9 +957,11 @@ class QuoteTest(TestCase):
             return self.stream_respond(method, url, **kwargs)
 
         self.model.side_effect = blocking
-        with patch('server.ai_quote.pipeline.build_quote') as build:
+        with (patch('server.ai_quote.pipeline.build_quote') as build,
+              patch.object(web_search, 'search_materials') as search,
+              patch.object(pipeline, 'audit_and_verify') as audit):
             try:
-                running = self.submit()
+                running = self.submit(analysisDepth='deep')
                 self.assertTrue(entered.wait(5))
                 queued = self.submit()
                 for job in (queued, running):
@@ -853,6 +975,8 @@ class QuoteTest(TestCase):
                 release.set()
             self.assertTrue(self.store.wait_for_idle())
             build.assert_not_called()
+            search.assert_not_called()
+            audit.assert_not_called()
         self.model.assert_called_once()
         self.assertEqual(self.request(jobId=queued.json['id']).json['status'], 'cancelled')
         self.assertEqual(list(self.store.pending.iterdir()), [])
@@ -862,7 +986,7 @@ class QuoteTest(TestCase):
         entered = Event()
         release = Event()
 
-        def build(*_args):
+        def build(*_args, **_kwargs):
             entered.set()
             self.assertTrue(release.wait(10))
             return {'title': '不应保留'}, b'workbook'

@@ -158,6 +158,7 @@ function Invoke-LocalSystem {
     $privateKeys = @(
         'AI_QUOTE_GEMINI_ENDPOINT', 'AI_QUOTE_GEMINI_MODEL', 'AI_QUOTE_GEMINI_API_KEY', 'AI_QUOTE_GEMINI_AUTH',
         'AI_QUOTE_GPT_ENDPOINT', 'AI_QUOTE_GPT_MODEL', 'AI_QUOTE_GPT_API_KEY',
+        'AI_QUOTE_SEARCH_PROVIDER', 'AI_QUOTE_SEARCH_API_KEY', 'AI_QUOTE_SEARCH_ENDPOINT',
         'SUPABASE_URL', 'SUPABASE_PUBLISHABLE_KEY'
     )
     $base = Read-DotEnv -Path $basePath -AllowedKeys @('VITE_SUPABASE_URL', 'VITE_SUPABASE_PUBLISHABLE_KEY')
@@ -180,6 +181,13 @@ function Invoke-LocalSystem {
 
     $geminiReady = Show-ChannelStatus -Name Gemini -Prefix AI_QUOTE_GEMINI -Config $config -CheckAuth
     $gptReady = Show-ChannelStatus -Name GPT -Prefix AI_QUOTE_GPT -Config $config
+    $searchProvider = ([string]$config.AI_QUOTE_SEARCH_PROVIDER).Trim().ToLowerInvariant()
+    if ($searchProvider -in @('tavily', 'serper', 'bocha', 'brave') -and
+        -not [string]::IsNullOrWhiteSpace($config.AI_QUOTE_SEARCH_API_KEY)) {
+        Write-Host "联网搜索：已提供 $searchProvider 配置，后端将校验地址。"
+    } else {
+        Write-Host '联网搜索：未配置有效的服务商和密钥，拆图时将跳过。'
+    }
     if (-not ($geminiReady -and $gptReady)) {
         Write-Host '提示：请在 .env.ai-quote.local 填入对应渠道配置后，关闭 5199 后端窗口并重新双击本脚本；当前仍继续启动以便访问页面或测试已配好的渠道' -ForegroundColor Yellow
     }

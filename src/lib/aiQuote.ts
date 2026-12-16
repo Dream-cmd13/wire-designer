@@ -19,13 +19,27 @@ export function isAiQuoteReasoningEffort(value: string): value is AiQuoteReasoni
   return Object.prototype.hasOwnProperty.call(AI_QUOTE_REASONING_EFFORT_LABELS, value);
 }
 
+export const AI_QUOTE_DEPTH_LABELS = { deep: '深度搜证复核', fast: '标准快速' } as const;
+export const AI_QUOTE_CRITIC_MODEL_LABELS = { same: '同主模型独立复核', ...AI_QUOTE_MODEL_LABELS } as const;
+export type AiQuoteDepth = keyof typeof AI_QUOTE_DEPTH_LABELS;
+export type AiQuoteCriticModel = keyof typeof AI_QUOTE_CRITIC_MODEL_LABELS;
+export const DEFAULT_AI_QUOTE_DEPTH: AiQuoteDepth = 'deep';
+export const DEFAULT_AI_QUOTE_CRITIC_MODEL: AiQuoteCriticModel = 'same';
+export function isAiQuoteDepth(value: string): value is AiQuoteDepth {
+  return Object.hasOwn(AI_QUOTE_DEPTH_LABELS, value);
+}
+export function isAiQuoteCriticModel(value: string): value is AiQuoteCriticModel {
+  return Object.hasOwn(AI_QUOTE_CRITIC_MODEL_LABELS, value);
+}
+
 export const AI_QUOTE_JOB_STATUS_LABELS = {
   queued: '排队中', running: '进行中', completed: '已完成', failed: '已失败', cancelled: '已取消',
 } as const;
 export type AiQuoteJobStatus = keyof typeof AI_QUOTE_JOB_STATUS_LABELS;
 
 export const AI_QUOTE_JOB_STAGE_LABELS = {
-  queued: '等待模型识别', analyzing: '模型识别图纸', building: '匹配工价与生成 Excel',
+  queued: '等待模型识别', analyzing: '模型识别图纸', researching: '多源搜证与行情检索',
+  auditing: '反方挑刺与证据核验', building: '匹配工价与生成 Excel',
   completed: '已完成', failed: '已失败', cancelled: '已取消',
 } as const;
 export type AiQuoteJobStage = keyof typeof AI_QUOTE_JOB_STAGE_LABELS;
@@ -39,6 +53,9 @@ export interface AiQuoteJobSummary {
   mode: 'estimate' | 'bom';
   modelKey: AiQuoteModelKey;
   modelLabel: string;
+  analysisDepth?: AiQuoteDepth;
+  criticModelKey?: AiQuoteCriticModel;
+  criticModelLabel?: string | null;
   reasoningEffort: AiQuoteReasoningEffort;
   status: AiQuoteJobStatus;
   stage: AiQuoteJobStage;
@@ -62,7 +79,43 @@ export function isActiveAiQuoteJob(job: AiQuoteJobSummary) {
 export const AI_QUOTE_MATERIAL_UNITS = ['M', 'PCS', 'SET', 'G', 'ML'] as const;
 export type AiQuoteMaterialUnit = typeof AI_QUOTE_MATERIAL_UNITS[number];
 
-export interface AiQuoteMaterialItem {
+export interface AiQuoteAuditFinding {
+  severity: 'blocker' | 'warning' | 'info';
+  targetType: 'drawing' | 'material' | 'labor' | 'price';
+  targetIndex: number | null;
+  category: string;
+  issue: string;
+  evidence: string;
+  suggestion: string;
+  suggestedPrice: number | null;
+  suggestedQty: number | null;
+}
+
+export interface AiQuoteEvidenceSummary {
+  analysisDepth: AiQuoteDepth;
+  criticModelLabel: string | null;
+  catalogCount: number;
+  historicalCount: number;
+  verifiedWebCount: number;
+  materialCounts: Record<'A' | 'B' | 'C' | 'muted', number>;
+  materialCostByGrade: Record<'A' | 'B' | 'C', number>;
+  pendingMaterialCount: number;
+  cGradeCostRatio: number;
+  cGradeRiskLevel: 'low' | 'medium' | 'high';
+  laborCounts: Record<'A' | 'B' | 'C', number>;
+  webSearch: { status: string; provider: string | null; queriedCount: number; hitCount: number };
+  audit: {
+    status: string; overallVerdict: 'pass' | 'needs_review' | 'high_risk' | null;
+    summary: string; findingCounts: Record<AiQuoteAuditFinding['severity'], number>;
+  };
+}
+
+interface AuditFlag {
+  auditStatus?: 'passed' | 'flagged';
+  auditSeverity?: AiQuoteAuditFinding['severity'];
+}
+
+export interface AiQuoteMaterialItem extends AuditFlag {
   category: string;
   spec: string;
   brand: string;
@@ -78,9 +131,13 @@ export interface AiQuoteMaterialItem {
   confidence?: 'A' | 'B' | 'C';
   matchedName?: string;
   matchedModel?: string;
+  priceRange?: string;
+  sourceUrl?: string;
+  queryDate?: string;
+  reviewAdvice?: string;
 }
 
-export interface AiQuoteLaborItem {
+export interface AiQuoteLaborItem extends AuditFlag {
   name: string;
   points: number;
   unit: string;
@@ -92,14 +149,14 @@ export interface AiQuoteLaborItem {
 }
 
 export interface AiQuoteRevisionMaterial extends Omit<AiQuoteMaterialItem,
-  'sourceChannel' | 'sourceType' | 'confidence' | 'matchedModel' | 'matchedName'> {
+  'sourceChannel' | 'sourceType' | 'confidence' | 'matchedModel' | 'matchedName' | 'priceRange' | 'sourceUrl' | 'queryDate' | 'reviewAdvice' | keyof AuditFlag> {
   originalIndex?: number;
   netQty: number;
   customerSupplied: boolean;
   priceEdited?: boolean;
 }
 
-export interface AiQuoteRevisionLabor extends Omit<AiQuoteLaborItem, 'rate' | 'source' | 'confidence' | 'status'> {
+export interface AiQuoteRevisionLabor extends Omit<AiQuoteLaborItem, 'rate' | 'source' | 'confidence' | 'status' | keyof AuditFlag> {
   originalIndex?: number;
   rate: number | null;
   rateEdited?: boolean;
@@ -145,6 +202,8 @@ export interface AiQuoteResult {
   techRequirements?: string[];
   revisionCount?: number;
   questions: string[];
+  evidenceSummary?: AiQuoteEvidenceSummary;
+  auditFindings?: AiQuoteAuditFinding[];
   totals: { unitPrice: string; totalPrice: string } | null;
 }
 

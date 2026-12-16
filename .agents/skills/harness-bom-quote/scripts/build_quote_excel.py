@@ -320,6 +320,7 @@ def infer_material_source_fields(
         "confidenceLabel": conf_label,
         "priceRange": basis,
         "queryDate": q_date,
+        "sourceUrl": str(item.get("sourceUrl") or ""),
         "reviewAdvice": raw_advice or default_advice,
     }
 
@@ -361,6 +362,39 @@ def infer_labor_source_fields(op: dict[str, Any]) -> dict[str, str]:
     }
 
 
+def append_critique_ledger(ws, row, widths, findings):
+    ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=9)
+    ws.cell(row, 1, f'四、AI 反方挑刺与工程复核台账（共 {len(findings)} 项）')
+    style_range(ws, 1, row, 9, row, font=font_section, fill=fill_section, alignment=align_left)
+    ws.row_dimensions[row].height = 22
+    columns = ((1, 1), (2, 2), (3, 3), (4, 5), (6, 7), (8, 8), (9, 9))
+    labels = ('序号', '严重度', '类别', '涉及对象', '反方挑刺问题', '反方依据', '修正建议')
+    severity = {'blocker': ('阻断', fill_warn), 'warning': ('警告', fill_uv), 'info': ('提示', fill_conf_a)}
+    targets = {'drawing': '图纸', 'material': '物料', 'price': '物料核价', 'labor': '工序'}
+
+    def write_row(values, number, header=False, severity_fill=None):
+        for index, ((start, end), value) in enumerate(zip(columns, values)):
+            if end > start:
+                ws.merge_cells(start_row=number, start_column=start, end_row=number, end_column=end)
+            ws.cell(number, start, value)
+            fill = fill_header if header else severity_fill if index == 1 else fill_white
+            style_range(ws, start, number, end, number, font=font_header if header else font_body,
+                        fill=fill, alignment=align_left, border=border_cell)
+        ws.row_dimensions[number].height = estimate_height(
+            [(str(value), sum(widths[start - 1:end])) for (start, end), value in zip(columns, values)],
+            min_height=24,
+        )
+
+    write_row(labels, row + 1, header=True)
+    for index, finding in enumerate(findings, 1):
+        label, fill = severity.get(finding.get('severity'), ('提示', fill_conf_a))
+        target = targets.get(finding.get('targetType'), '其他')
+        if finding.get('targetIndex') is not None:
+            target += f" #{finding['targetIndex'] + 1}"
+        write_row((index, label, finding.get('category', ''), target, finding.get('issue', ''),
+                   finding.get('evidence', ''), finding.get('suggestion', '')), row + 1 + index, severity_fill=fill)
+
+
 def build_price_sources_sheet(
     wb: openpyxl.Workbook,
     title: str,
@@ -374,6 +408,7 @@ def build_price_sources_sheet(
     cost_col: str,
     total_mat_cell: str,
     pricing_mode: str,
+    audit_findings: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build the standardized '价格数据来源说明' audit ledger sheet."""
     ws = wb.create_sheet("价格数据来源说明")
@@ -432,7 +467,7 @@ def build_price_sources_sheet(
                 m["unit"],
                 m["sourceType"],
                 m["confidenceLabel"],
-                m["channel"],
+                '\n'.join(filter(None, (m['channel'], m.get('sourceUrl')))),
                 m["priceRange"],
                 m["reviewAdvice"],
             ]
@@ -454,7 +489,7 @@ def build_price_sources_sheet(
                 else:
                     c.alignment = align_left
             ws.row_dimensions[r].height = estimate_height(
-                [(m["spec"], widths[1]), (m["channel"], widths[6]), (m["priceRange"], widths[7]), (m["reviewAdvice"], widths[8])],
+                [(m["spec"], widths[1]), (vals[6], widths[6]), (m["priceRange"], widths[7]), (m["reviewAdvice"], widths[8])],
                 min_height=24,
             )
             cur_r += 1
@@ -625,6 +660,9 @@ def build_price_sources_sheet(
         style_range(ws, 7, r, 9, r, font=font_body, fill=rf, alignment=align_left)
         ws.row_dimensions[r].height = 24
         cur_r += 1
+
+    if audit_findings:
+        append_critique_ledger(ws, cur_r + 1, widths, audit_findings)
 
     for idx, w in enumerate(widths, 1):
         ws.column_dimensions[get_column_letter(idx)].width = w
@@ -1274,6 +1312,7 @@ def build_single_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.
             cost_col="H",
             total_mat_cell=f"H{mat_sub_r}",
             pricing_mode=pricing_mode,
+            audit_findings=spec.get('auditFindings'),
         )
 
     # -----------------------------------------------------------------------

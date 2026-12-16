@@ -18,6 +18,10 @@ import {
   X,
 } from 'lucide-react';
 import {
+  AI_QUOTE_DEPTH_LABELS, AI_QUOTE_CRITIC_MODEL_LABELS,
+  DEFAULT_AI_QUOTE_DEPTH, DEFAULT_AI_QUOTE_CRITIC_MODEL,
+  isAiQuoteDepth, isAiQuoteCriticModel,
+  type AiQuoteDepth, type AiQuoteCriticModel, type AiQuoteAuditFinding, type AiQuoteEvidenceSummary,
   AI_QUOTE_JOB_STAGE_LABELS,
   AI_QUOTE_JOB_STATUS_LABELS,
   AI_QUOTE_MODEL_LABELS,
@@ -105,6 +109,8 @@ function materialSourceBadgeClass(item: AiQuoteMaterialItem) {
   if (item.sourceType === '系统物料库') {
     return item.confidence === 'A' ? 'bg-emerald-100 text-emerald-800' : 'bg-cyan-100 text-cyan-900';
   }
+  if (item.sourceType === '历史成品成本库') return 'bg-emerald-100 text-emerald-900';
+  if (item.sourceType === '公开平台行情') return 'bg-sky-100 text-sky-900';
   if (item.sourceType === '人工修订') return 'bg-blue-100 text-blue-900';
   if (item.sourceChannel === '待采购询价') return 'bg-amber-100 text-amber-900';
   return 'bg-slate-100 text-slate-700';
@@ -112,7 +118,7 @@ function materialSourceBadgeClass(item: AiQuoteMaterialItem) {
 
 function materialSourceBadgeLabel(item: AiQuoteMaterialItem) {
   if (item.customerSupplied) return '客供';
-  if (item.sourceType === '系统物料库' || item.sourceType === '人工修订') {
+  if (['系统物料库', '历史成品成本库', '公开平台行情', '人工修订'].includes(item.sourceType ?? '')) {
     return `${item.sourceType} · ${item.confidence}`;
   }
   if (item.sourceChannel.startsWith('AI 类比估价')) return 'AI 类比估价 · C';
@@ -169,14 +175,16 @@ function JobHeading({ job, currentTime, revisionCount = 0 }: {
 function Progress({ job, currentTime, cancelling, onCancel }: {
   job: AiQuoteJobSummary; currentTime: number; cancelling: boolean; onCancel: () => void;
 }) {
-  const stages = ['解析图纸', AI_QUOTE_JOB_STAGE_LABELS.analyzing, AI_QUOTE_JOB_STAGE_LABELS.building];
-  const step = job.stage === 'queued' ? 0 : job.stage === 'building' ? 2 : 1;
+  const deep = job.analysisDepth === 'deep' || job.stage === 'researching' || job.stage === 'auditing';
+  const stages = ['queued', 'analyzing', ...(deep ? ['researching', 'auditing'] as const : []), 'building'] as const;
+  const step = stages.findIndex(stage => stage === job.stage);
   return <div className="flex-1 overflow-y-auto p-5 sm:p-6">
     <div className="mx-auto max-w-3xl space-y-5 rounded-xl border border-slate-200 bg-white p-5 shadow-xs sm:p-6">
       <JobHeading job={job} currentTime={currentTime} />
-      <ol aria-label="拆图进度" className="grid gap-2.5 sm:grid-cols-3">
-        {stages.map((label, index) => {
-          const done = index === 0 || index < step;
+      <ol aria-label="拆图进度" className={`grid gap-2.5 ${deep ? 'sm:grid-cols-5' : 'sm:grid-cols-3'}`}>
+        {stages.map((stage, index) => {
+          const label = stage === 'queued' ? '解析图纸' : AI_QUOTE_JOB_STAGE_LABELS[stage];
+          const done = index < step;
           const current = !done && index === step;
           return <li key={label} aria-current={current ? 'step' : undefined}
             className={`flex items-center gap-2 rounded-lg border p-3 text-xs ${
@@ -206,13 +214,72 @@ function Progress({ job, currentTime, cancelling, onCancel }: {
   </div>;
 }
 
-type ReviewSectionFilter = 'all' | 'questions' | 'materials' | 'labor';
+type ReviewSectionFilter = 'all' | 'questions' | 'materials' | 'labor' | 'audit';
+
+const severityLabels = { blocker: '阻断', warning: '警告', info: '提示' };
+const riskLabels = { high: '高风险', medium: '中风险', low: '低风险' };
+const verdictLabels = { pass: '通过', needs_review: '待复核', high_risk: '高风险' };
+const searchLabels: Record<string, string> = {
+  matched: '已获取行情摘要', no_results: '无可用结果', unconfigured: '未配置联网搜索 API，已跳过',
+  skipped_bom_mode: '留空采购价，已跳过', skipped_fast_mode: '标准快速，已跳过',
+  skipped_all_matched: '无待搜索物料', error: '行情服务异常，已降级',
+};
+
+function safeMarketUrl(value?: string) {
+  if (!value?.startsWith('https://') || /[\s\\#]/.test(value)) return;
+  try {
+    const url = new URL(value);
+    const host = url.hostname.replace(/\.$/, '');
+    if (url.username || url.password || !host.includes('.') ||
+      ['pinduoduo.com', 'yangkeduo.com'].some(domain => host === domain || host.endsWith('.' + domain))) return;
+    return url.href;
+  } catch {
+    return;
+  }
+}
+
+function AuditFlag({ severity }: { severity?: AiQuoteAuditFinding['severity'] }) {
+  return severity && <span className="ml-1 rounded bg-amber-100 px-1.5 py-0.5 text-xs text-amber-900">
+    反方存疑 · {severityLabels[severity]}
+  </span>;
+}
+
+function EvidenceBoard({ summary }: { summary: AiQuoteEvidenceSummary }) {
+  const grades = ['A', 'B', 'C'] as const;
+  const total = grades.reduce((sum, grade) => sum + summary.materialCounts[grade], 0);
+  const tones = { A: 'bg-emerald-500', B: 'bg-sky-500', C: 'bg-amber-500' };
+  const { webSearch, audit } = summary;
+  return <section aria-label="证据分级与风控看板" className="space-y-2 rounded-xl border border-slate-200 bg-white p-4 text-sm">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h3 className="font-semibold">证据分级与风控看板</h3>
+      <span className={summary.cGradeRiskLevel === 'high' ? 'font-semibold text-red-700' : 'font-medium text-slate-700'}>
+        C 级材料费占比 {(summary.cGradeCostRatio * 100).toFixed(1)}% · {riskLabels[summary.cGradeRiskLevel]}
+        {summary.pendingMaterialCount > 0 && <> · 待核价 {summary.pendingMaterialCount} 项</>}
+      </span>
+    </div>
+    <div className="flex h-2 overflow-hidden rounded-full bg-slate-100" aria-hidden="true">
+      {grades.map(grade => <span key={grade} className={tones[grade]} style={{ width: total ? (100 * summary.materialCounts[grade] / total) + '%' : 0 }} />)}
+    </div>
+    <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-700">
+      {grades.map(grade => <span key={grade}>{grade} 级 {summary.materialCounts[grade]} 项 · {formatCurrency(summary.materialCostByGrade[grade])} / 件</span>)}
+    </div>
+    <p className="text-xs text-slate-700">系统库 {summary.catalogCount} 项 · 历史库 {summary.historicalCount} 项 · 联网采信 {summary.verifiedWebCount} 项</p>
+    <p className="text-xs text-slate-700">联网行情 · {searchLabels[webSearch.status] ?? webSearch.status} · 查询 {webSearch.queriedCount} 项 · 命中 {webSearch.hitCount} 项</p>
+    {audit.overallVerdict && <p className="text-xs text-slate-700">
+      反方总评 · {verdictLabels[audit.overallVerdict]} · {audit.findingCounts.blocker} 阻断 / {audit.findingCounts.warning} 警告 / {audit.findingCounts.info} 提示
+      {audit.summary && <> · {audit.summary}</>}
+    </p>}
+  </section>;
+}
 
 function Review({ job, result, currentTime, downloading, onDownload, userId, onRevised, sidebarCollapsed, onToggleSidebar }: {
   job: AiQuoteJobSummary; result: AiQuoteResult; currentTime: number; downloading: boolean; onDownload: () => void;
   userId: string; onRevised: (next: AiQuoteJobDetail) => void; sidebarCollapsed: boolean; onToggleSidebar: () => void;
 }) {
   const [editing, setEditing] = useState(false);
+  const [suggestion, setSuggestion] = useState<AiQuoteAuditFinding>();
+  const findings = result.auditFindings ?? [];
+  const openRevision = (finding?: AiQuoteAuditFinding) => { setSuggestion(finding); setEditing(true); };
   const [sectionFilter, setSectionFilter] = useState<ReviewSectionFilter>('all');
   const [questionsExpanded, setQuestionsExpanded] = useState(false);
   const [expandedNotes, setExpandedNotes] = useState<Record<number, boolean>>({});
@@ -238,7 +305,7 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
   const visibleQuestions = effectiveQuestionsExpanded ? questions : questions.slice(0, DEFAULT_VISIBLE_QUESTIONS);
 
   if (editing) {
-    return <RevisionEditor userId={userId} jobId={job.id} result={result}
+    return <RevisionEditor userId={userId} jobId={job.id} result={result} suggestion={suggestion}
       onClose={() => setEditing(false)} onSaved={next => { onRevised(next); setEditing(false); }} />;
   }
 
@@ -247,6 +314,7 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
     ...(questions.length > 0 ? [{ id: 'questions' as const, label: '待确认', count: questions.length, tone: 'amber' as const }] : []),
     { id: 'materials', label: '物料清单', count: materials.length, tone: 'slate' },
     { id: 'labor', label: '加工工艺', count: labor.length, tone: 'slate' },
+    ...(result.evidenceSummary?.audit.status === 'completed' || findings.length ? [{ id: 'audit' as const, label: '反方挑刺', count: findings.length, tone: findings.some(f => f.severity !== 'info') ? 'amber' as const : 'slate' as const }] : []),
   ];
 
   const blockerTags = [
@@ -268,7 +336,7 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
             {sidebarCollapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
             {sidebarCollapsed ? '展开资料栏' : '宽屏复核'}
           </button>
-          <button type="button" className={secondary} onClick={() => setEditing(true)}>
+          <button type="button" className={secondary} onClick={() => openRevision()}>
             <Pencil size={15} />在线修订
           </button>
           <button type="button" className={action} disabled={downloading} onClick={onDownload}>
@@ -342,7 +410,7 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
                 )}
               </div>
             </div>
-            <button type="button" onClick={() => setEditing(true)}
+            <button type="button" onClick={() => openRevision()}
               className="shrink-0 rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-medium text-amber-950 transition-colors hover:bg-amber-100/60">
               前往修订处理
             </button>
@@ -362,6 +430,28 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
         </div>
       )}
 
+      {result.evidenceSummary && <EvidenceBoard summary={result.evidenceSummary} />}
+      {(activeFilter === 'all' || activeFilter === 'audit') && (findings.length > 0 || activeFilter === 'audit') && (
+        <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-4">
+          <h3 className="text-sm font-semibold">反方挑刺 · {findings.length}</h3>
+          {findings.length === 0 && <p className="text-sm text-slate-600">本次复核未发现问题。</p>}
+          {findings.map((finding, i) => {
+            const index = finding.targetIndex;
+            const process = finding.targetType === 'labor';
+            const material = finding.targetType === 'material' || finding.targetType === 'price';
+            const target = index == null ? undefined : process ? labor[index]?.name : material ? materials[index]?.spec : undefined;
+            const canApply = target && (finding.suggestedPrice != null ||
+              (finding.suggestedQty != null && (!process || Number.isInteger(finding.suggestedQty) && finding.suggestedQty > 0)));
+            return <article key={i} className="space-y-1 rounded-lg border border-slate-100 p-3 text-sm">
+              <p className="font-medium">{severityLabels[finding.severity]} · {finding.category}{target && <> · {target}</>}</p>
+              <p>{finding.issue}</p>
+              {finding.evidence && <p className="text-slate-600">依据 · {finding.evidence}</p>}
+              {finding.suggestion && <p className="text-slate-600">建议 · {finding.suggestion}</p>}
+              {canApply && <button type="button" className={secondary} onClick={() => openRevision(finding)}>带入建议修订</button>}
+            </article>;
+          })}
+        </section>
+      )}
       {showQuestions && (
         <section className="rounded-xl border border-amber-200/90 bg-white shadow-xs">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-100 bg-amber-50/60 px-4 py-2.5">
@@ -424,10 +514,12 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
                     const metaText = [item.brand, item.colorOrCode].filter(Boolean).join(' · ');
                     const longNote = item.note.length > 72;
                     const noteExpanded = Boolean(expandedNotes[i]);
+                    const marketUrl = item.confidence === 'B' ? safeMarketUrl(item.sourceUrl) : undefined;
                     return <tr key={i} className="align-top transition-colors hover:bg-slate-50/60">
                       <td className="min-w-52 px-4 py-3 wrap-anywhere">
                         <div className="flex flex-wrap items-baseline gap-1.5">
                           <span className="font-medium text-slate-900">{item.category} · {item.spec}</span>
+                          <AuditFlag severity={item.auditSeverity} />
                           {metaText && <span className="text-slate-500">({metaText})</span>}
                         </div>
                         {item.note && (
@@ -461,6 +553,12 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
                             {materialSourceBadgeLabel(item)}
                           </span>
                         </div>
+                        {(item.priceRange || item.queryDate || marketUrl || item.reviewAdvice) && <div className="max-w-56 whitespace-normal break-words text-[11px] text-slate-600">
+                          {item.priceRange && <p>{item.priceRange}</p>}
+                          {item.queryDate && <p>查询日期 {item.queryDate}</p>}
+                          {marketUrl && <a href={marketUrl} target="_blank" rel="noopener noreferrer" className="text-blue-700 underline">查看行情来源</a>}
+                          {item.reviewAdvice && <p>{item.reviewAdvice}</p>}
+                        </div>}
                         {item.matchedModel && <p className="mt-1 text-[11px] text-slate-500">{item.matchedModel}</p>}
                       </td>
                       <td className="whitespace-nowrap px-4 py-3 text-right font-medium text-slate-900">
@@ -513,7 +611,7 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
                     const subtotal = pendingPrice ? null : item.points * item.rate;
                     return <tr key={i} className="align-top transition-colors hover:bg-slate-50/60">
                       <td className="min-w-52 px-4 py-3 wrap-anywhere">
-                        <div className="font-medium text-slate-900">{item.name}</div>
+                        <div className="font-medium text-slate-900">{item.name}<AuditFlag severity={item.auditSeverity} /></div>
                         {item.desc && <p className="mt-1 leading-5 text-slate-500">{item.desc}</p>}
                       </td>
                       <td className="whitespace-nowrap px-3 py-3 text-right">
@@ -580,10 +678,25 @@ function NumberField({ label, value, onChange, min = 0, max = 1000000, step = 1,
     onChange={event => onChange(event.target.value === '' ? null : event.target.valueAsNumber)} /></label>;
 }
 
-function RevisionEditor({ jobId, userId, result, onClose, onSaved }: {
+function RevisionEditor({ jobId, userId, result, suggestion, onClose, onSaved }: {
+  suggestion?: AiQuoteAuditFinding;
   jobId: string; userId: string; result: AiQuoteResult; onClose: () => void; onSaved: (job: AiQuoteJobDetail) => void;
 }) {
-  const [draft, setDraft] = useState(() => initialRevision(result));
+  const [draft, setDraft] = useState(() => {
+    const initial = initialRevision(result);
+    if (!suggestion || suggestion.targetIndex == null) return initial;
+    const { targetIndex: i, suggestedQty: qty, suggestedPrice: price, targetType } = suggestion;
+    if (targetType === 'labor' && initial.labor[i]) {
+      const row = initial.labor[i];
+      initial.labor[i] = { ...row, ...(price != null ? { rate: price, rateEdited: true } : {}),
+        ...(qty != null && Number.isInteger(qty) && qty > 0 ? { points: qty } : {}) };
+    } else if ((targetType === 'material' || targetType === 'price') && initial.materials[i]) {
+      const row = initial.materials[i];
+      initial.materials[i] = { ...row, ...(price != null ? { unitPrice: price, priceEdited: true } : {}),
+        ...(qty != null ? { cutQty: qty, netQty: Math.min(row.netQty, qty) } : {}) };
+    }
+    return initial;
+  });
   const [references, setReferences] = useState<Awaited<ReturnType<typeof listExtendedLaborRates>> | null>(null);
   const [referenceError, setReferenceError] = useState('');
   const [saving, setSaving] = useState(false);
@@ -654,7 +767,7 @@ function RevisionEditor({ jobId, userId, result, onClose, onSaved }: {
         <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
           <div className="flex items-center justify-between gap-2">
             <h3 className="text-sm font-semibold text-slate-900">待工程确认（{draft.questions.length}）</h3>
-            <button type="button" className={secondary} disabled={draft.questions.length >= 50}
+            <button type="button" className={secondary} disabled={draft.questions.length >= 300}
               onClick={() => setDraft({ ...draft, questions: [...draft.questions, ''] })}>+ 添加疑点</button>
           </div>
           {draft.questions.length === 0 && <p className="text-xs text-slate-500">所有工程疑点均已确认。</p>}
@@ -886,6 +999,8 @@ function QuoteWorkspace({ userId }: { userId: string }) {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [showExtendedRates, setShowExtendedRates] = useState(false);
   const [modelKey, setModelKey] = useState<AiQuoteModelKey | ''>('');
+  const [analysisDepth, setAnalysisDepth] = useState<AiQuoteDepth>(DEFAULT_AI_QUOTE_DEPTH);
+  const [criticModel, setCriticModel] = useState<AiQuoteCriticModel>(DEFAULT_AI_QUOTE_CRITIC_MODEL);
   const [reasoningEffort, setReasoningEffort] = useState<AiQuoteReasoningEffort>(DEFAULT_AI_QUOTE_REASONING_EFFORT);
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
@@ -1044,6 +1159,8 @@ function QuoteWorkspace({ userId }: { userId: string }) {
     const form = new FormData(event.currentTarget);
     form.set('modelKey', modelKey);
     form.set('reasoningEffort', reasoningEffort);
+    form.set('analysisDepth', analysisDepth);
+    form.set('criticModelKey', analysisDepth === 'deep' ? criticModel : DEFAULT_AI_QUOTE_CRITIC_MODEL);
     files.forEach(file => form.append('drawings', file));
     const controller = new AbortController();
     submitRequest.current = controller;
@@ -1159,8 +1276,24 @@ function QuoteWorkspace({ userId }: { userId: string }) {
               </label>
             </div>
 
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label className="block text-xs font-medium text-slate-700">分析深度
+                <select name="analysisDepth" className={field} value={analysisDepth} onChange={e => {
+                  if (isAiQuoteDepth(e.target.value)) setAnalysisDepth(e.target.value);
+                }}>
+                  {Object.entries(AI_QUOTE_DEPTH_LABELS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                </select>
+              </label>
+              {analysisDepth === 'deep' && <label className="block text-xs font-medium text-slate-700">反方复核模型
+                <select name="criticModelKey" className={field} value={criticModel} onChange={e => {
+                  if (isAiQuoteCriticModel(e.target.value)) setCriticModel(e.target.value);
+                }}>
+                  {Object.entries(AI_QUOTE_CRITIC_MODEL_LABELS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                </select>
+              </label>}
+            </div>
             <p className="text-[11px] leading-5 text-slate-500">
-              图纸、补充说明和订单数量将经 SHUAI API 转交所选模型服务处理。请确认资料允许外发。优先匹配系统采购价，AI 类比估价仅供内部复核。重新提交可能再次计费。
+              {analysisDepth === 'deep' ? '深度模式包含多源搜证与反方复核，共 2 次模型调用。' : '标准快速仅调用 1 次模型。'}图纸、补充说明和订单数量将经 SHUAI API 发送至所选模型。请确认资料允许外发。重新提交可能再次计费。
             </p>
             <div className="space-y-1.5">
               <button type="submit" disabled={!files.length || !modelKey || pending} className={`${action} w-full py-2.5`}>

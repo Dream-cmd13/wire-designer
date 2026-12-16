@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from pydantic import Field, ValidationError
 
-from . import pipeline
+from . import pipeline, web_search
 
 logger = logging.getLogger(__name__)
 render_lock = Lock()
@@ -51,7 +51,8 @@ def serialize(row, detail=False):
     fields = {
         'id': 'id', 'title': 'title', 'pageCount': 'page_count', 'quantity': 'quantity',
         'mode': 'mode', 'modelKey': 'model_key', 'modelLabel': 'model_label',
-        'reasoningEffort': 'reasoning_effort', 'status': 'status', 'stage': 'stage',
+        'analysisDepth': 'analysis_depth', 'criticModelKey': 'critic_model_key',
+        'criticModelLabel': 'critic_model_label', 'reasoningEffort': 'reasoning_effort', 'status': 'status', 'stage': 'stage',
         'createdAt': 'created_at', 'startedAt': 'started_at', 'finishedAt': 'finished_at',
         'updatedAt': 'updated_at', 'revisionCount': 'revision_count',
     }
@@ -139,6 +140,8 @@ class JobStore:
             """)
             columns = {row['name'] for row in connection.execute('PRAGMA table_info(ai_quote_jobs)')}
             for name, definition in (
+                ('analysis_depth', "TEXT NOT NULL DEFAULT 'deep'"),
+                ('critic_model_key', "TEXT NOT NULL DEFAULT 'same'"), ('critic_model_label', 'TEXT'),
                 ('settings_json', 'TEXT'), ('meta_json', 'TEXT'), ('revision_count', 'INTEGER NOT NULL DEFAULT 0'),
             ):
                 if name not in columns:
@@ -243,7 +246,9 @@ class JobStore:
             self.reserved[user_id] += 1
 
     def submit(self, user_id, files, model_key, channel, reasoning_effort, notes, quantity, mode, settings,
-               catalog_prices=(), extended_rates=None):
+               catalog_prices=(), extended_rates=None, analysis_depth=pipeline.DEFAULT_ANALYSIS_DEPTH,
+               critic_model_key=pipeline.DEFAULT_CRITIC_MODEL_KEY, critic_channel=None, historical_prices=()):
+        critic_channel = (critic_channel or channel) if analysis_depth == 'deep' else None
         self.reserve(user_id)
         reserved = True
         folder = future = None
@@ -259,17 +264,19 @@ class JobStore:
                     row = connection.execute("""
                         INSERT INTO ai_quote_jobs (
                             id, user_id, title, file_names_json, page_count, notes, quantity, mode,
-                            model_key, model_label, reasoning_effort, status, stage, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'queued', ?, ?)
+                            model_key, model_label, reasoning_effort, analysis_depth, critic_model_key, critic_model_label,
+                            status, stage, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'queued', ?, ?)
                         RETURNING *
                     """, (job_id, user_id, file_names[0], json.dumps(file_names), len(pages), notes,
-                          quantity, mode, model_key, channel.label, reasoning_effort, timestamp,
-                          timestamp)).fetchone()
+                          quantity, mode, model_key, channel.label, reasoning_effort, analysis_depth,
+                          critic_model_key, critic_channel.label if critic_channel else None, timestamp, timestamp)).fetchone()
                 self.release_reservation(user_id)
                 reserved = False
             try:
                 with self.futures_changed:
-                    future = self.executor.submit(self.run, row, pages, channel, settings, catalog_prices, extended_rates)
+                    future = self.executor.submit(self.run, row, pages, channel, settings, catalog_prices,
+                                                  extended_rates, critic_channel, historical_prices)
                     self.futures[job_id] = future
             except RuntimeError:
                 self.fail(row, FAILURE_ERROR)
@@ -301,7 +308,7 @@ class JobStore:
                                (message, now())):
                 break
 
-    def run(self, row, pages, channel, settings, catalog_prices, extended_rates):
+    def run(self, row, pages, channel, settings, catalog_prices, extended_rates, critic_channel, historical_prices):
         job_id = row['id']
         workbook = self.workbooks / f'{job_id}.xlsx'
         temporary = workbook.with_suffix('.tmp')
@@ -313,10 +320,28 @@ class JobStore:
             notes, quantity, effort = row['notes'], row['quantity'], row['reasoning_effort']
             pricing = row['mode'] == 'estimate'
             drawing = pipeline.extract(pages, notes, quantity, pricing, channel, effort, extended_rates)
+            depth = row['analysis_depth']
+            prepared = review = search = None
+            snippets = {}
+            if depth == 'deep':
+                if not self.transition(row, 'running', "stage = 'researching'"):
+                    return
+                prepared = pipeline.prepare_quote(drawing, pricing, settings, catalog_prices, extended_rates,
+                                                  historical_prices)
+                if pricing:
+                    snippets, search = web_search.search_materials(prepared[0], quantity)
+                if not self.transition(row, 'running', "stage = 'auditing'"):
+                    return
+                review = pipeline.audit_and_verify(pages, drawing, *prepared[:2], snippets, notes, quantity,
+                                                   pricing, critic_channel, effort)
             if not self.transition(row, 'running', "stage = 'building'"):
                 return
             result, contents = pipeline.build_quote(drawing, pages, notes, quantity, pricing, settings,
-                                                    channel.label, effort, catalog_prices, extended_rates)
+                                                    channel.label, effort, catalog_prices, extended_rates,
+                                                    historical_prices=historical_prices, analysis_depth=depth,
+                                                    critic_model_label=row['critic_model_label'],
+                                                    web_snippets_by_index=snippets, search_meta=search,
+                                                    audit_review=review, prepared=prepared)
             page_directory.mkdir(mode=0o700)
             for page in pages:
                 page.replace(page_directory / page.name)

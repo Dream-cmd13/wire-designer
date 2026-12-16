@@ -29,7 +29,13 @@
 | JSON `{ "action": "reset-extended-rates" }` | 恢复默认扩展工价并返回保存后的工序。 |
 | JSON `{ "action": "delete", "jobId": "..." }` | 删除已结束任务，返回 `{ "deleted": true }`。进行中返回 `409`。 |
 
-找不到任务或工作簿时返回 `404`。任务状态为 `queued`、`running`、`completed`、`failed`、`cancelled`。阶段为 `queued`、`analyzing`、`building`、`completed`、`failed`、`cancelled`。时间字段为 UTC ISO 8601。创建时同步校验并渲染图纸，只有 PyMuPDF 渲染经过进程锁。线程池并发执行模型识别与工作簿生成。历史记录支持刷新页面后继续查询。取消会结束本地任务和结果接收，已经送达中转站的请求仍可能计费。服务按所选渠道请求一次。手动重提前应核对用量记录，业务结果须由工程师复核。
+找不到任务或工作簿时返回 `404`。任务状态为 `queued`、`running`、`completed`、`failed`、`cancelled`。阶段为 `queued`、`analyzing`、`building`、`completed`、`failed`、`cancelled`。时间字段为 UTC ISO 8601。创建时同步校验并渲染图纸，只有 PyMuPDF 渲染经过进程锁。线程池并发执行模型识别与工作簿生成。历史记录支持刷新页面后继续查询。取消会结束本地任务和结果接收，已经送达中转站的请求仍可能计费。服务每个模型阶段按所选渠道请求一次。手动重提前应核对用量记录，业务结果须由工程师复核。
+
+可选字段 `analysisDepth` 接受 `deep`（默认）与 `fast`。深度模式依次排队、识别图纸（`analyzing`）、搜证（`researching`）、反方复核（`auditing`）和生成 Excel（`building`）。快速模式只调用一次模型，跳过公开行情与反方复核。深度模式的 `criticModelKey` 可选 `same`（默认）、`gemini` 或 `gpt`。复核渠道配置缺失时提交返回 `503`。
+
+两种模式均使用调用方的 Bearer 令牌与现有 RLS 读取实时采购库和历史成品成本。实时库未命中时，历史实单同单位、同型号或同规格且价格一致的记录标为 A。深度估价模式对尚未达到 A 级的主材查询公开行情。反方仅能采信同一物料搜索结果中的安全 HTTPS 链接，阻断问题自动加入待确认清单。任务结果记录证据等级、C 级成本占比、搜证状态和反方结论。在线修订会重算分级，并保留反方记录。Excel 的价格来源说明页可查看来源和复核台账。
+
+联网搜索配置为服务端环境变量 `AI_QUOTE_SEARCH_PROVIDER`（`tavily`、`serper`、`bocha` 或 `brave`）、`AI_QUOTE_SEARCH_API_KEY` 和可选的 `AI_QUOTE_SEARCH_ENDPOINT`（完整 HTTPS API 地址）。缺少配置或上游报错时降级，拆图和复核继续。搜索仅发送物料规范、品牌及料号组成的关键词。旧任务启动时通过 SQLite 新增列保留原记录。
 
 ## 云服务器配置
 

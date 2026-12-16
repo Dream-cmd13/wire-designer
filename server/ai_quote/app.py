@@ -210,6 +210,12 @@ def submit_job(user_id, settings):
         return {'error': '请选择有效的推理强度档位。'}, 400
     if any(len(form.getlist(field)) > 1 or field in request.files for field in ('notes', 'quantity', 'mode')):
         return {'error': '补充说明、订单数量和报价模式不能重复提交或上传为文件。'}, 400
+    if any(len(form.getlist(field)) > 1 or field in request.files for field in ('analysisDepth', 'criticModelKey')):
+        return {'error': '分析深度和反方复核模型不能重复提交或上传为文件。'}, 400
+    depth = form.get('analysisDepth', pipeline.DEFAULT_ANALYSIS_DEPTH)
+    critic_key = form.get('criticModelKey', pipeline.DEFAULT_CRITIC_MODEL_KEY)
+    if depth not in pipeline.ANALYSIS_DEPTHS or critic_key not in pipeline.CRITIC_MODEL_KEYS:
+        return {'error': '请选择有效的分析深度和反方复核模型。'}, 400
     notes = form.get('notes', '').strip()
     quantity = form.get('quantity', type=int)
     mode = form.get('mode')
@@ -224,12 +230,17 @@ def submit_job(user_id, settings):
         upload.stream.seek(0)
     try:
         channel = pipeline.load_channel(model_keys[0])
+        critic = None
+        if depth == 'deep':
+            critic = channel if critic_key == 'same' else pipeline.load_channel(critic_key)
         store = get_store()
         with authenticated_client() as client:
             catalog = catalog_match.fetch_catalog_prices(client)
+            historical = catalog_match.fetch_historical_bom_prices(client)
         return store.submit(
             user_id, files, model_keys[0], channel, reasoning_effort, notes, quantity, mode, settings,
-            catalog, store.extended_rates(),
+            catalog, store.extended_rates(), analysis_depth=depth, critic_model_key=critic_key,
+            critic_channel=critic, historical_prices=historical,
         ), 202
     except pipeline.QuoteError as error:
         return {'error': str(error)}, error.status
