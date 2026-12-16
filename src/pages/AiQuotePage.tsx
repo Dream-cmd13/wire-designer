@@ -1065,6 +1065,10 @@ function QuoteWorkspace({ userId }: { userId: string }) {
   }
 
   const effectiveSidebarCollapsed = sidebarCollapsed && Boolean(selectedId);
+  const missingRequirements = [
+    !files.length ? '上传至少 1 份图纸' : null,
+    !modelKey ? '选择分析模型' : null,
+  ].filter(Boolean) as string[];
 
   return <div className="h-full overflow-y-auto bg-slate-50/70 lg:overflow-hidden">
     <div className={`grid min-h-full lg:h-full ${
@@ -1094,7 +1098,7 @@ function QuoteWorkspace({ userId }: { userId: string }) {
               onDrop={e => { e.preventDefault(); setDragging(false); updateFiles([...files, ...e.dataTransfer.files]); }}
             >
               <UploadCloud className="text-blue-600" size={24} />
-              <span className="text-sm font-medium text-blue-700">选择或拖入图纸</span>
+              <span className="text-sm font-medium text-blue-700">选择或拖入图纸<span aria-hidden="true" className="ml-0.5 text-red-500">*</span></span>
               <span className="text-xs leading-5 text-slate-500">PDF、JPG、PNG · 最多 5 份 · 合计不超过 6 页、20 MB</span>
               <input type="file" multiple aria-label="上传图纸" accept=".pdf,.jpg,.jpeg,.png" className="sr-only"
                 onChange={e => { updateFiles([...files, ...Array.from(e.target.files ?? [])]); e.target.value = ''; }} />
@@ -1133,7 +1137,8 @@ function QuoteWorkspace({ userId }: { userId: string }) {
             </div>
 
             <div className="grid gap-3 sm:grid-cols-2">
-              <label className="block text-xs font-medium text-slate-700">分析模型
+              <label className="block text-xs font-medium text-slate-700">
+                <span>分析模型</span><span aria-hidden="true" className="ml-0.5 text-red-500">*</span>
                 <select name="modelKey" className={field} required value={modelKey}
                   onChange={e => {
                     const value = e.target.value;
@@ -1143,7 +1148,7 @@ function QuoteWorkspace({ userId }: { userId: string }) {
                   {Object.entries(AI_QUOTE_MODEL_LABELS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
                 </select>
               </label>
-              <label className="block text-xs font-medium text-slate-700">推理强度（可选，默认 high）
+              <label className="block text-xs font-medium text-slate-700">推理强度
                 <select name="reasoningEffort" className={field} value={reasoningEffort}
                   onChange={e => {
                     const value = e.target.value;
@@ -1157,9 +1162,16 @@ function QuoteWorkspace({ userId }: { userId: string }) {
             <p className="text-[11px] leading-5 text-slate-500">
               图纸、补充说明和订单数量将经 SHUAI API 转交所选模型服务处理。请确认资料允许外发。优先匹配系统采购价，AI 类比估价仅供内部复核。重新提交可能再次计费。
             </p>
-            <button type="submit" disabled={!files.length || !modelKey || pending} className={`${action} w-full py-2.5`}>
-              <ScanLine size={16} />{pending ? '正在上传并解析图纸…' : '开始拆图报价'}
-            </button>
+            <div className="space-y-1.5">
+              <button type="submit" disabled={!files.length || !modelKey || pending} className={`${action} w-full py-2.5`}>
+                <ScanLine size={16} />{pending ? '正在上传并解析图纸…' : '开始拆图报价'}
+              </button>
+              {!pending && missingRequirements.length > 0 && (
+                <p className="text-center text-[11px] text-slate-500">
+                  请先完成：{missingRequirements.join(' · ')}
+                </p>
+              )}
+            </div>
           </fieldset>
           {error && <p role="alert" className="mt-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">{error}</p>}
         </form>
@@ -1177,7 +1189,14 @@ function QuoteWorkspace({ userId }: { userId: string }) {
               <RefreshCw size={15} />
             </button>
           </div>
-          {historyError && <p role="alert" className="mt-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">{historyError}</p>}
+          {historyError && (
+            <div className="mt-2 flex items-start justify-between gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+              <p role="alert" className="min-w-0 flex-1 leading-5">{historyError}</p>
+              <button type="button"
+                className="shrink-0 rounded border border-red-200 bg-white px-2 py-0.5 font-medium text-red-700 transition-colors hover:bg-red-100/60"
+                onClick={() => { void refreshHistory(jobs === null); }}>重试</button>
+            </div>
+          )}
           {!jobs && !historyError && <p role="status" className="mt-2 text-xs text-slate-500">正在读取历史记录…</p>}
           {jobs?.length === 0 && <p className="mt-2 text-xs text-slate-500">暂无拆图记录</p>}
           <ul className="mt-2.5 space-y-2">
@@ -1289,12 +1308,40 @@ function QuoteWorkspace({ userId }: { userId: string }) {
           </div>
         )}
         {!selectedId && (
-          <div className="flex min-h-72 flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
-            <div className="rounded-2xl border border-blue-100 bg-white p-4 text-blue-600 shadow-xs">
-              <FileSpreadsheet size={32} />
+          <div className="flex min-h-72 flex-1 flex-col items-center justify-center p-6">
+            <div className="w-full max-w-xl rounded-2xl border border-slate-200/90 bg-white p-6 text-center shadow-xs sm:p-8">
+              <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl border border-blue-100 bg-blue-50/70 text-blue-600">
+                <FileSpreadsheet size={28} />
+              </div>
+              <h2 className="mt-4 text-base font-semibold text-slate-900">
+                {files.length ? '等待提交拆图分析' : '等待上传产品图纸'}
+              </h2>
+              <p className="mx-auto mt-1.5 max-w-md text-sm text-slate-500">
+                提交产品图纸，或从左侧历史记录查看进度与复核稿。
+              </p>
+
+              <ol className="mt-6 grid gap-3 text-left sm:grid-cols-3">
+                {[
+                  { step: '01', title: '上传图纸资料', desc: '合并同一产品的 PDF 图纸、实物照片或询价截图。' },
+                  { step: '02', title: 'AI 拆解与匹配', desc: '提取 BOM、加工工艺与工程疑点，自动匹配采购价。' },
+                  { step: '03', title: '修订核价导出', desc: '在线补齐待核价与确认疑点，一键下载复核 Excel。' },
+                ].map(item => (
+                  <li key={item.step} className="rounded-xl border border-slate-200/80 bg-slate-50/60 p-3.5">
+                    <span className="inline-flex rounded-md bg-blue-100/80 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-blue-800">
+                      {item.step}
+                    </span>
+                    <div className="mt-2 text-xs font-semibold text-slate-900">{item.title}</div>
+                    <p className="mt-1 text-[11px] leading-5 text-slate-500">{item.desc}</p>
+                  </li>
+                ))}
+              </ol>
+
+              <div className="mt-5 flex flex-wrap items-center justify-center gap-2 text-[11px] text-slate-500">
+                <span className="rounded-full bg-slate-100 px-2.5 py-1">支持 PDF / JPG / PNG</span>
+                <span className="rounded-full bg-slate-100 px-2.5 py-1">云端后台运行，可切换页面</span>
+                <span className="rounded-full bg-slate-100 px-2.5 py-1">支持在线修订与重算</span>
+              </div>
             </div>
-            <h2 className="text-base font-semibold text-slate-900">{files.length ? '等待提交拆图分析' : '等待上传产品图纸'}</h2>
-            <p className="max-w-sm text-sm text-slate-500">提交产品图纸，或从历史记录查看进度与复核稿。</p>
           </div>
         )}
       </section>
