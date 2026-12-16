@@ -223,6 +223,12 @@ it('switches between history records and downloads with authorization, loading s
   await waitFor(() => expect(filenames).toEqual(['线束估价-内部复核-350件-gemini.xlsx']));
   expect(createObjectURL).toHaveBeenCalledOnce();
   fireEvent.click(screen.getByRole('button', { name: '删除 产品 001' }));
+  expect(screen.getByText('确认删除此拆图记录？')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: '取消' }));
+  expect(screen.queryByText('确认删除此拆图记录？')).toBeNull();
+  expect(screen.getByRole('button', { name: /产品 001.*已完成/ })).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: '删除 产品 001' }));
+  fireEvent.click(screen.getByRole('button', { name: '确认删除' }));
   expect(await detail().findByText('等待上传产品图纸')).toBeTruthy();
   expect(screen.queryByRole('button', { name: /产品 001.*已完成/ })).toBeNull();
   await waitFor(() => expect(revokeObjectURL).toHaveBeenCalledWith('blob:excel'), { timeout: 2000 });
@@ -413,4 +419,57 @@ it('edits, adds, deletes and resets extended rates from the drawer', async () =>
   expect(drawer.queryByLabelText('删除扩展工序 新工价')).toBeNull();
   fireEvent.click(drawer.getByRole('button', { name: '关闭' }));
   expect(screen.queryByRole('dialog')).toBeNull();
+});
+
+it('collapses long question lists, filters review sections, and displays material and labor subtotals', async () => {
+  const richResult: AiQuoteResult = {
+    ...result,
+    questions: [
+      '【阻抗冲突】请确认 90Ω 还是 120Ω',
+      '【线规核对】确认 17AWG 规格书',
+      '【套管选型】明确热缩管还是布基胶带',
+      '【端头处理】明确电源线剥皮长度',
+    ],
+    materials: [
+      {
+        category: '连接器', spec: 'XT30(2+2)', brand: 'Amass', colorOrCode: '黑', unit: 'PCS',
+        cutQty: 2, netQty: 2, unitPrice: 2, customerSupplied: false,
+        sourceChannel: 'AI 类比估价', sourceType: 'AI 类比估价', note: '示例备注',
+      },
+      {
+        category: '线材', spec: 'UL10464', brand: '拓自达', colorOrCode: '黑/红', unit: 'M',
+        cutQty: 0.45, netQty: 0.4, unitPrice: null, customerSupplied: false,
+        sourceChannel: '待采购询价', sourceType: '待采购询价', note: '',
+      },
+    ],
+    labor: [
+      { name: '裁线', points: 4, unit: '半米', rate: 0.05, source: '系统工价', desc: '4根线' },
+      { name: '打UV胶', points: 1, unit: '处', rate: 1, source: '非标工艺参考价', desc: 'CN1固化' },
+    ],
+    totals: null,
+  };
+  const richJob = completed({ result: richResult });
+  mockApi(query => Response.json(query.has('jobId') ? richJob : { jobs: [richJob] }));
+
+  render(<AiQuotePage userId="eng" />);
+  fireEvent.click(await screen.findByRole('button', { name: /产品 001.*已完成/ }));
+
+  expect(await detail().findByText('待工程确认 4 项')).toBeTruthy();
+  expect(detail().getByText('待采购询价 1 项')).toBeTruthy();
+  expect(detail().getByText('¥4.00 / 件')).toBeTruthy();
+  expect(detail().getByText('¥1.20 / 件')).toBeTruthy();
+
+  expect(detail().getByText(/确认 90Ω 还是 120Ω/)).toBeTruthy();
+  expect(detail().queryByText(/明确电源线剥皮长度/)).toBeNull();
+  fireEvent.click(detail().getByRole('button', { name: '展开全部 4 项' }));
+  expect(detail().getByText(/明确电源线剥皮长度/)).toBeTruthy();
+
+  fireEvent.click(detail().getByRole('tab', { name: /加工工艺/ }));
+  expect(detail().queryByText('物料清单 · 2')).toBeNull();
+  expect(detail().getByText('加工工艺 · 2')).toBeTruthy();
+  expect(detail().getByText('¥0.20')).toBeTruthy();
+  expect(detail().getByText('¥1.00')).toBeTruthy();
+
+  fireEvent.click(detail().getByRole('button', { name: '宽屏复核' }));
+  expect(detail().getByRole('button', { name: '展开资料栏' })).toBeTruthy();
 });
