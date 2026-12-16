@@ -439,7 +439,7 @@ it('shows purchasing sources and revises held totals while preserving a draft on
   fireEvent.click(detail().getByRole('button', { name: '在线修订' }));
   fireEvent.change(detail().getByLabelText('修订订单数量'), { target: { value: '80' } });
   fireEvent.change(detail().getByLabelText('成品长度（mm）'), { target: { value: '800' } });
-  fireEvent.click(detail().getByRole('button', { name: '已确认 / 移除' }));
+  fireEvent.click(detail().getByRole('checkbox', { name: '确认疑点 1' }));
   fireEvent.change(within(detail().getByRole('group', { name: '物料 2' })).getByLabelText('含税单价'), {
     target: { value: '0.75' },
   });
@@ -698,4 +698,77 @@ it('sorts and collapses critique findings and hides no-op revision buttons', asy
   expect(detail().queryByText('低优先级提示项')).toBeNull();
   fireEvent.click(detail().getByRole('button', { name: '展开全部 4 项' }));
   expect(detail().getByText('低优先级提示项')).toBeTruthy();
+});
+
+it('supports checklist confirmation, undo, filtering, multiline editing, and batch actions for pending questions', async () => {
+  const initial: AiQuoteResult = {
+    ...result,
+    questions: [
+      '【反方阻断·规格】第1页BOM项⑤标注黑色热缩套管/布基胶带二选一，请明确实际工艺与规格长度。',
+      '【端子拉力】技术要求第3条要求端子拉力符合UL486A-2001，请确认28AWG压接端子适用标准。',
+    ],
+    totals: null,
+  };
+  let saved: AiQuoteRevisionPayload | undefined;
+  let current = completed({ result: initial });
+  mockApi((query, init) => {
+    if (query.get('action') === 'list-extended-rates') return rateResponse([]);
+    if (query.get('action') === 'revise') {
+      saved = JSON.parse(init.body as string) as AiQuoteRevisionPayload;
+      current = completed({ result: { ...initial, revisionCount: 1, questions: saved.questions } });
+      return Response.json(current);
+    }
+    return Response.json(query.has('jobId') ? current : { jobs: [current] });
+  });
+
+  render(<AiQuotePage userId="eng" />);
+  fireEvent.click(await screen.findByRole('button', { name: /产品 001.*已完成/ }));
+  fireEvent.click(await detail().findByRole('button', { name: '去逐项确认' }));
+
+  const firstCard = within(detail().getByRole('article', { name: '疑点 1' }));
+  expect(firstCard.getByText('反方阻断·规格')).toBeTruthy();
+  expect(firstCard.getByText(/黑色热缩套管\/布基胶带二选一/)).toBeTruthy();
+  expect(detail().getByText('剩余 2 / 2 项')).toBeTruthy();
+
+  fireEvent.click(firstCard.getByRole('button', { name: '确认' }));
+  expect(firstCard.getByText('已确认 · 保存后移除')).toBeTruthy();
+  expect(detail().getByText('剩余 1 / 2 项 · 已确认 1 项')).toBeTruthy();
+
+  fireEvent.click(detail().getByRole('button', { name: '隐藏已确认（1）' }));
+  expect(detail().queryByRole('article', { name: '疑点 1' })).toBeNull();
+  expect(detail().getByRole('article', { name: '疑点 2' })).toBeTruthy();
+  fireEvent.click(detail().getByRole('button', { name: '显示已确认（1）' }));
+  expect(detail().getByRole('article', { name: '疑点 1' })).toBeTruthy();
+
+  fireEvent.click(within(detail().getByRole('article', { name: '疑点 1' })).getByRole('button', { name: '撤销确认' }));
+  expect(detail().getByText('剩余 2 / 2 项')).toBeTruthy();
+
+  fireEvent.click(detail().getByRole('button', { name: '全部确认' }));
+  expect(detail().getByText('已全部确认 · 保存后解锁总价')).toBeTruthy();
+  fireEvent.click(detail().getByRole('button', { name: '全部恢复' }));
+  expect(detail().getByText('剩余 2 / 2 项')).toBeTruthy();
+
+  fireEvent.click(within(detail().getByRole('article', { name: '疑点 1' })).getByRole('checkbox', { name: '确认疑点 1' }));
+  const secondCard = within(detail().getByRole('article', { name: '疑点 2' }));
+  fireEvent.click(secondCard.getByRole('button', { name: '编辑疑点 2' }));
+  const textarea = secondCard.getByLabelText<HTMLTextAreaElement>('疑点 2');
+  expect(textarea.tagName).toBe('TEXTAREA');
+  fireEvent.change(textarea, { target: { value: '【端子拉力】已补充28AWG拉力测试要求' } });
+  fireEvent.click(secondCard.getByRole('button', { name: '完成编辑' }));
+  expect(secondCard.getByText('【端子拉力】')).toBeTruthy();
+  expect(secondCard.getByText('已补充28AWG拉力测试要求')).toBeTruthy();
+
+  fireEvent.click(detail().getByRole('button', { name: '添加疑点' }));
+  const thirdCard = within(detail().getByRole('article', { name: '疑点 3' }));
+  fireEvent.change(thirdCard.getByLabelText('疑点 3'), { target: { value: '补充确认包装方式' } });
+  fireEvent.click(thirdCard.getByRole('button', { name: '完成编辑' }));
+
+  fireEvent.click(detail().getByRole('button', { name: '宽屏复核' }));
+  expect(detail().getByRole('button', { name: '展开资料栏' })).toBeTruthy();
+
+  fireEvent.click(detail().getByRole('button', { name: '保存修订并重算' }));
+  await waitFor(() => expect(saved?.questions).toEqual([
+    '【端子拉力】已补充28AWG拉力测试要求',
+    '补充确认包装方式',
+  ]));
 });

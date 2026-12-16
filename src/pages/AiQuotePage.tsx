@@ -1,17 +1,22 @@
-import { useCallback, useEffect, useRef, useState, type SubmitEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type RefObject, type SubmitEvent } from 'react';
 import {
   AlertTriangle,
   Check,
+  CheckCheck,
   ChevronDown,
   ChevronUp,
   Download,
+  Eye,
+  EyeOff,
   FileSpreadsheet,
   FileText,
   LoaderCircle,
   PanelLeftClose,
   PanelLeftOpen,
   Pencil,
+  Plus,
   RefreshCw,
+  RotateCcw,
   ScanLine,
   Trash2,
   UploadCloud,
@@ -134,12 +139,23 @@ function laborSourceBadgeClass(source: string) {
   return 'bg-slate-100 text-slate-700';
 }
 
+function parseQuestionText(text: string) {
+  const match = text.match(/^【([^】]+)】\s*([\s\S]*)$/);
+  if (!match) return { tag: null as string | null, body: text, isBlocker: false };
+  const tag = match[1].trim();
+  return { tag, body: match[2], isBlocker: tag.startsWith('反方阻断') };
+}
+
 function renderQuestionText(text: string) {
-  const match = text.match(/^(【[^】]+】)\s*(.*)$/);
-  if (!match) return text;
+  const { tag, body, isBlocker } = parseQuestionText(text);
+  if (!tag) return text;
   return <>
-    <strong className="font-semibold text-amber-950">{match[1]}</strong>
-    {match[2] ? ` ${match[2]}` : ''}
+    <span className={isBlocker
+      ? 'mr-1.5 inline-block rounded bg-red-100 px-1.5 py-0.5 text-xs font-semibold text-red-800'
+      : 'font-semibold text-amber-950'}>
+      {isBlocker ? tag : `【${tag}】`}
+    </span>
+    {body ? (isBlocker ? body : ` ${body}`) : ''}
   </>;
 }
 
@@ -336,6 +352,7 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
 
   if (editing) {
     return <RevisionEditor userId={userId} jobId={job.id} result={result} suggestion={suggestion}
+      sidebarCollapsed={sidebarCollapsed} onToggleSidebar={onToggleSidebar}
       onClose={() => setEditing(false)} onSaved={next => { onRevised(next); setEditing(false); }} />;
   }
 
@@ -519,15 +536,21 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
         <section className="rounded-xl border border-amber-200/90 bg-white shadow-xs">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-100 bg-amber-50/60 px-4 py-2.5">
             <h3 className="text-sm font-semibold text-amber-950">待工程确认 · {questions.length}</h3>
-            {questions.length > DEFAULT_VISIBLE_QUESTIONS && activeFilter === 'all' && (
-              <button type="button" aria-expanded={effectiveQuestionsExpanded}
-                onClick={() => setQuestionsExpanded(prev => !prev)}
-                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-amber-900 transition-colors hover:bg-amber-100/80">
-                {effectiveQuestionsExpanded
-                  ? <>收起疑点 <ChevronUp size={14} /></>
-                  : <>展开全部 {questions.length} 项 <ChevronDown size={14} /></>}
+            <div className="flex flex-wrap items-center gap-2">
+              <button type="button" onClick={() => openRevision()}
+                className="inline-flex items-center gap-1 rounded-md border border-amber-300/90 bg-white px-2.5 py-1 text-xs font-medium text-amber-950 transition-colors hover:bg-amber-100/70">
+                <Check size={13} />去逐项确认
               </button>
-            )}
+              {questions.length > DEFAULT_VISIBLE_QUESTIONS && activeFilter === 'all' && (
+                <button type="button" aria-expanded={effectiveQuestionsExpanded}
+                  onClick={() => setQuestionsExpanded(prev => !prev)}
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-amber-900 transition-colors hover:bg-amber-100/80">
+                  {effectiveQuestionsExpanded
+                    ? <>收起疑点 <ChevronUp size={14} /></>
+                    : <>展开全部 {questions.length} 项 <ChevronDown size={14} /></>}
+                </button>
+              )}
+            </div>
           </div>
           <ol className="list-decimal space-y-2 px-4 py-3.5 pl-9 text-sm leading-6 text-amber-950/90 wrap-anywhere">
             {visibleQuestions.map((q, i) => <li key={i} className="pl-1">{renderQuestionText(q)}</li>)}
@@ -741,9 +764,18 @@ function NumberField({ label, value, onChange, min = 0, max = 1000000, step = 1,
     onChange={event => onChange(event.target.value === '' ? null : event.target.valueAsNumber)} /></label>;
 }
 
-function RevisionEditor({ jobId, userId, result, suggestion, onClose, onSaved }: {
+interface DraftQuestionItem {
+  id: string;
+  text: string;
+  confirmed: boolean;
+  editing: boolean;
+}
+
+function RevisionEditor({ jobId, userId, result, suggestion, sidebarCollapsed, onToggleSidebar, onClose, onSaved }: {
   suggestion?: AiQuoteAuditFinding;
-  jobId: string; userId: string; result: AiQuoteResult; onClose: () => void; onSaved: (job: AiQuoteJobDetail) => void;
+  jobId: string; userId: string; result: AiQuoteResult;
+  sidebarCollapsed: boolean; onToggleSidebar: () => void;
+  onClose: () => void; onSaved: (job: AiQuoteJobDetail) => void;
 }) {
   const [draft, setDraft] = useState(() => {
     const initial = initialRevision(result);
@@ -760,6 +792,19 @@ function RevisionEditor({ jobId, userId, result, suggestion, onClose, onSaved }:
     }
     return initial;
   });
+  const [questionItems, setQuestionItems] = useState<DraftQuestionItem[]>(() =>
+    result.questions.map((text, index) => ({
+      id: `q-${index}`,
+      text,
+      confirmed: false,
+      editing: false,
+    })),
+  );
+  const [hideConfirmed, setHideConfirmed] = useState(false);
+  const nextQuestionId = useRef(result.questions.length);
+  const questionsSectionRef = useRef<HTMLElement | null>(null);
+  const materialsSectionRef = useRef<HTMLElement | null>(null);
+  const laborSectionRef = useRef<HTMLElement | null>(null);
   const [references, setReferences] = useState<Awaited<ReturnType<typeof listExtendedLaborRates>> | null>(null);
   const [referenceError, setReferenceError] = useState('');
   const [saving, setSaving] = useState(false);
@@ -785,6 +830,62 @@ function RevisionEditor({ jobId, userId, result, suggestion, onClose, onSaved }:
     return sum + item.points * item.rate;
   }, 0);
 
+  const totalQuestionCount = questionItems.length;
+  const confirmedQuestionCount = questionItems.filter(item => item.confirmed).length;
+  const remainingQuestionCount = totalQuestionCount - confirmedQuestionCount;
+  const allQuestionsConfirmed = totalQuestionCount > 0 && remainingQuestionCount === 0;
+  const questionProgressPercent = totalQuestionCount > 0
+    ? Math.round((confirmedQuestionCount / totalQuestionCount) * 100)
+    : 100;
+  const indexedQuestions = questionItems.map((item, index) => ({ item, index }));
+  const visibleQuestions = hideConfirmed
+    ? indexedQuestions.filter(({ item }) => !item.confirmed)
+    : indexedQuestions;
+
+  function toggleQuestionConfirmed(id: string) {
+    setQuestionItems(prev => prev.map(item => (
+      item.id === id
+        ? { ...item, confirmed: !item.confirmed, editing: !item.confirmed ? false : item.editing }
+        : item
+    )));
+  }
+
+  function toggleQuestionEditing(id: string) {
+    setQuestionItems(prev => prev.map(item => (
+      item.id === id
+        ? { ...item, editing: !item.editing, confirmed: !item.editing ? false : item.confirmed }
+        : item
+    )));
+  }
+
+  function updateQuestionText(id: string, text: string) {
+    setQuestionItems(prev => prev.map(item => (item.id === id ? { ...item, text } : item)));
+  }
+
+  function removeQuestionItem(id: string) {
+    setQuestionItems(prev => prev.filter(item => item.id !== id));
+  }
+
+  function addQuestionItem() {
+    const id = `q-${nextQuestionId.current++}`;
+    setQuestionItems(prev => [...prev, { id, text: '', confirmed: false, editing: true }]);
+    setHideConfirmed(false);
+  }
+
+  function toggleAllQuestionsConfirmed() {
+    const nextConfirmed = !allQuestionsConfirmed;
+    setQuestionItems(prev => prev.map(item => ({
+      ...item,
+      confirmed: nextConfirmed,
+      editing: nextConfirmed ? false : item.editing,
+    })));
+    if (!nextConfirmed) setHideConfirmed(false);
+  }
+
+  function scrollToSection(ref: RefObject<HTMLElement | null>) {
+    ref.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+  }
+
   async function save(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     if (request.current) return;
@@ -794,7 +895,11 @@ function RevisionEditor({ jobId, userId, result, suggestion, onClose, onSaved }:
     setError('');
     try {
       const next = await reviseAiQuoteJob(userId, jobId, {
-        ...draft, questions: draft.questions.map(question => question.trim()).filter(Boolean),
+        ...draft,
+        questions: questionItems
+          .filter(item => !item.confirmed)
+          .map(item => item.text.trim())
+          .filter(Boolean),
       }, controller.signal);
       if (!controller.signal.aborted) onSaved(next);
     } catch (problem) {
@@ -813,9 +918,32 @@ function RevisionEditor({ jobId, userId, result, suggestion, onClose, onSaved }:
           已填物料小计 <strong className="tabular-nums text-slate-800">{formatCurrency(draftMaterialSubtotal)}</strong> · 已填工艺小计 <strong className="tabular-nums text-slate-800">{formatCurrency(draftLaborSubtotal)}</strong> / 件
         </p>
       </div>
-      <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs text-slate-600">
-        疑点 {draft.questions.length} · 物料 {draft.materials.length} · 工序 {draft.labor.length}
-      </span>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <button type="button" onClick={() => scrollToSection(questionsSectionRef)}
+          className={`rounded-full px-2.5 py-1 text-xs font-medium transition-colors ${
+            allQuestionsConfirmed
+              ? 'bg-emerald-100 text-emerald-800 hover:bg-emerald-200/80'
+              : remainingQuestionCount > 0
+                ? 'bg-amber-100 text-amber-900 hover:bg-amber-200/80'
+                : 'bg-slate-100 text-slate-600 hover:bg-slate-200/80'
+          }`}>
+          {allQuestionsConfirmed ? '疑点已全确认' : `待确认 ${remainingQuestionCount}`}
+        </button>
+        <button type="button" onClick={() => scrollToSection(materialsSectionRef)}
+          className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-200/80 hover:text-slate-900">
+          物料 {draft.materials.length}
+        </button>
+        <button type="button" onClick={() => scrollToSection(laborSectionRef)}
+          className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-200/80 hover:text-slate-900">
+          工序 {draft.labor.length}
+        </button>
+        <button type="button" onClick={onToggleSidebar}
+          title={sidebarCollapsed ? '展开左侧资料栏' : '收起左侧资料栏，进入宽屏复核'}
+          className="hidden items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 lg:inline-flex">
+          {sidebarCollapsed ? <PanelLeftOpen size={14} /> : <PanelLeftClose size={14} />}
+          {sidebarCollapsed ? '展开资料栏' : '宽屏复核'}
+        </button>
+      </div>
     </div>
 
     <div className="min-h-0 flex-1 space-y-4 p-5 lg:overflow-y-auto">
@@ -827,21 +955,148 @@ function RevisionEditor({ jobId, userId, result, suggestion, onClose, onSaved }:
           <NumberField label="成品长度（mm）" value={draft.lengthMm} min={1} onChange={lengthMm => setDraft({ ...draft, lengthMm })} />
         </div>
 
-        <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
-          <div className="flex items-center justify-between gap-2">
-            <h3 className="text-sm font-semibold text-slate-900">待工程确认（{draft.questions.length}）</h3>
-            <button type="button" className={secondary} disabled={draft.questions.length >= 300}
-              onClick={() => setDraft({ ...draft, questions: [...draft.questions, ''] })}>+ 添加疑点</button>
+        <section ref={questionsSectionRef} className="scroll-mt-4 space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="text-sm font-semibold text-slate-900">待工程确认</h3>
+              {totalQuestionCount > 0 && (
+                allQuestionsConfirmed ? (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-medium text-emerald-800">
+                    <Check size={12} />已全部确认 · 保存后解锁总价
+                  </span>
+                ) : (
+                  <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-medium tabular-nums text-amber-900">
+                    剩余 {remainingQuestionCount} / {totalQuestionCount} 项
+                    {confirmedQuestionCount > 0 && ` · 已确认 ${confirmedQuestionCount} 项`}
+                  </span>
+                )
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {confirmedQuestionCount > 0 && (
+                <button type="button" onClick={() => setHideConfirmed(prev => !prev)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100">
+                  {hideConfirmed ? <><Eye size={13} />显示已确认（{confirmedQuestionCount}）</> : <><EyeOff size={13} />隐藏已确认（{confirmedQuestionCount}）</>}
+                </button>
+              )}
+              {totalQuestionCount > 0 && (
+                <button type="button" onClick={toggleAllQuestionsConfirmed}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50">
+                  {allQuestionsConfirmed ? <><RotateCcw size={13} />全部恢复</> : <><CheckCheck size={14} />全部确认</>}
+                </button>
+              )}
+              <button type="button" disabled={totalQuestionCount >= 300} onClick={addQuestionItem}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50">
+                <Plus size={13} />添加疑点
+              </button>
+            </div>
           </div>
-          {draft.questions.length === 0 && <p className="text-xs text-slate-500">所有工程疑点均已确认。</p>}
-          {draft.questions.map((question, index) => <div key={index} className="grid items-end gap-2 sm:grid-cols-[1fr_auto]">
-            <TextField label={`疑点 ${index + 1}`} value={question}
-              onChange={value => setDraft({ ...draft, questions: replaceRow(draft.questions, index, value) })} />
-            <button type="button" className={secondary} onClick={() => setDraft({ ...draft, questions: draft.questions.filter((_, i) => i !== index) })}>已确认 / 移除</button>
-          </div>)}
+          {totalQuestionCount > 0 && (
+            <div className="h-1.5 overflow-hidden rounded-full bg-slate-100" aria-hidden="true">
+              <div className="h-full rounded-full bg-emerald-500 transition-all duration-200" style={{ width: `${questionProgressPercent}%` }} />
+            </div>
+          )}
+          {totalQuestionCount === 0 ? (
+            <p className="text-xs text-slate-500">所有工程疑点均已确认。</p>
+          ) : visibleQuestions.length === 0 ? (
+            <div className="rounded-lg border border-emerald-200/80 bg-emerald-50/50 px-3.5 py-3 text-xs text-emerald-900">
+              所有疑点均已标记确认，点击下方「保存修订并重算」即可生效，或点击「显示已确认」复核。
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {visibleQuestions.map(({ item, index }) => {
+                const parsed = parseQuestionText(item.text);
+                const cardTone = item.confirmed
+                  ? 'border-emerald-200/90 bg-emerald-50/40'
+                  : parsed.isBlocker
+                    ? 'border-red-200/90 bg-red-50/25 hover:border-red-300'
+                    : 'border-amber-200/80 bg-amber-50/20 hover:border-amber-300';
+                return <article key={item.id} aria-label={`疑点 ${index + 1}`}
+                  className={`rounded-lg border p-3.5 transition-colors ${cardTone}`}>
+                  <div className="flex items-start gap-3">
+                    <input type="checkbox" checked={item.confirmed}
+                      aria-label={`确认疑点 ${index + 1}`}
+                      onChange={() => toggleQuestionConfirmed(item.id)}
+                      className="mt-1 h-4 w-4 shrink-0 cursor-pointer rounded border-slate-300 accent-emerald-600" />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className={`text-xs font-semibold tabular-nums ${
+                          item.confirmed ? 'text-slate-400' : parsed.isBlocker ? 'text-red-700' : 'text-amber-800'
+                        }`}>疑点 {index + 1}</span>
+                        {!item.editing && parsed.tag && (
+                          parsed.isBlocker ? (
+                            <span className={`rounded px-1.5 py-0.5 text-xs font-semibold ${
+                              item.confirmed ? 'bg-slate-200/80 text-slate-500 line-through' : 'bg-red-100 text-red-800'
+                            }`}>{parsed.tag}</span>
+                          ) : (
+                            <span className={`text-sm font-semibold wrap-anywhere ${
+                              item.confirmed ? 'text-slate-400 line-through' : 'text-slate-900'
+                            }`}>【{parsed.tag}】</span>
+                          )
+                        )}
+                        {item.confirmed && (
+                          <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
+                            已确认 · 保存后移除
+                          </span>
+                        )}
+                      </div>
+                      {item.editing ? (
+                        <div className="mt-2 space-y-2">
+                          <textarea rows={3} maxLength={2500}
+                            aria-label={`疑点 ${index + 1}`}
+                            placeholder="请输入待工程确认的疑点说明，支持【主题】正文格式…"
+                            className={`${field} mt-0 min-h-22 resize-y leading-6`}
+                            value={item.text}
+                            onChange={event => updateQuestionText(item.id, event.target.value)} />
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[11px] text-slate-500">支持【主题】正文格式，保存时仅保留未确认的非空疑点。</span>
+                            <div className="flex items-center gap-1.5">
+                              <button type="button" onClick={() => removeQuestionItem(item.id)}
+                                className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-600 transition-colors hover:border-red-200 hover:bg-red-50 hover:text-red-700">
+                                <Trash2 size={12} />移除
+                              </button>
+                              <button type="button" onClick={() => toggleQuestionEditing(item.id)}
+                                className="inline-flex items-center gap-1 rounded-md bg-slate-900 px-2.5 py-1 text-xs font-medium text-white transition-colors hover:bg-slate-800">
+                                完成编辑
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      ) : (
+                        <p className={`mt-1.5 whitespace-pre-wrap text-sm leading-6 wrap-anywhere ${
+                          item.confirmed ? 'text-slate-400 line-through' : 'text-slate-700'
+                        }`}>
+                          {parsed.tag
+                            ? (parsed.body || '（暂无补充说明）')
+                            : (item.text.trim() || '（空白疑点，请点击编辑或移除）')}
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                      {!item.editing && !item.confirmed && (
+                        <button type="button" onClick={() => toggleQuestionEditing(item.id)}
+                          aria-label={`编辑疑点 ${index + 1}`}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900">
+                          <Pencil size={12} />编辑
+                        </button>
+                      )}
+                      <button type="button" onClick={() => toggleQuestionConfirmed(item.id)}
+                        className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                          item.confirmed
+                            ? 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                            : 'border-emerald-300 bg-white text-emerald-800 hover:bg-emerald-50'
+                        }`}>
+                        {item.confirmed ? <><RotateCcw size={12} />撤销确认</> : <><Check size={13} />确认</>}
+                      </button>
+                    </div>
+                  </div>
+                </article>;
+              })}
+            </div>
+          )}
         </section>
 
-        <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
+        <section ref={materialsSectionRef} className="scroll-mt-4 space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
           <div className="flex items-center justify-between gap-2">
             <h3 className="text-sm font-semibold text-slate-900">物料清单（{draft.materials.length}）</h3>
             <button type="button" className={secondary} disabled={draft.materials.length >= 100}
@@ -877,7 +1132,7 @@ function RevisionEditor({ jobId, userId, result, suggestion, onClose, onSaved }:
           })}
         </section>
 
-        <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
+        <section ref={laborSectionRef} className="scroll-mt-4 space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
           <div className="flex items-center justify-between gap-2">
             <h3 className="text-sm font-semibold text-slate-900">加工工艺（{draft.labor.length}）</h3>
             <button type="button" className={secondary} disabled={draft.labor.length >= 100}
@@ -911,7 +1166,11 @@ function RevisionEditor({ jobId, userId, result, suggestion, onClose, onSaved }:
     </div>
 
     <div className="sticky bottom-0 z-10 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-white/95 px-5 py-3 backdrop-blur-sm">
-      <p className="text-xs text-slate-500">保存后将自动重算总价并生成新版复核工作簿。</p>
+      <p className="text-xs text-slate-500">
+        {confirmedQuestionCount > 0
+          ? `保存后将移除已确认的 ${confirmedQuestionCount} 项疑点，自动重算总价并生成新版复核工作簿。`
+          : '保存后将自动重算总价并生成新版复核工作簿。'}
+      </p>
       <div className="flex flex-wrap gap-2">
         <button type="button" className={secondary} disabled={saving} onClick={onClose}>取消修订</button>
         <button type="submit" className={action} disabled={saving}>{saving ? '正在重算…' : '保存修订并重算'}</button>
