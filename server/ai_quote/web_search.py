@@ -188,7 +188,8 @@ def build_search_query(row, provider):
         'serper': f'价格 OR 单价 立创商城 OR 1688 OR szlcsc OR Mouser OR DigiKey {SITE_EXCLUSIONS}',
         'brave': f'{GROUPED_PRICES} (立创 OR szlcsc OR Mouser OR DigiKey) {SITE_EXCLUSIONS}',
     }
-    return f'{terms} {suffixes[provider]}'
+    demand = f" {row['orderDemand']:f} {row.get('unit', '')} 阶梯价" if row.get('orderDemand') else ''
+    return f'{terms}{demand} {suffixes[provider]}'
 
 
 def clean_text(value, limit):
@@ -211,6 +212,8 @@ def build_part_number_query(row, provider):
         model, price_terms = short_spec, '单价 价格'
     brand = clean_text(row.get('brand'), 800)
     terms = [brand, model, price_terms] if brand and brand != '未指定' else [model, price_terms]
+    if row.get('orderDemand'):
+        terms.append(f"{row['orderDemand']:f} {row.get('unit', '')} 阶梯价")
     if provider in ('serper', 'brave'):
         terms.append(SITE_EXCLUSIONS)
     return ' '.join(terms)
@@ -235,6 +238,29 @@ def collect_snippets(rows, query, date, snippets):
         existing = snippets.get(url)
         if existing is None or (has_price_signal(snippet) and not has_price_signal(existing)):
             snippets[url] = snippet
+
+
+def combined_search_key(row):
+    return tuple(normalize(str(row.get(field) or '')) for field in ('category', 'spec', 'brand', 'unit'))
+
+
+def combined_search_demand(drawings, cancel_event=None):
+    from decimal import Decimal
+
+    combined = {}
+    for materials, quantity in drawings:
+        for row in materials:
+            if not row.get('cutQty') or row.get('customerSupplied'):
+                continue
+            key = combined_search_key(row)
+            amount = Decimal(str(row['cutQty'])) * quantity
+            entry = combined.setdefault(key, {**row, 'orderDemand': Decimal(0)})
+            entry['orderDemand'] += amount
+            if is_searchable_material(row) and not is_searchable_material(entry):
+                combined[key] = {**row, 'orderDemand': entry['orderDemand']}
+    candidates = list(combined.values())
+    snippets, metadata = search_materials(candidates, None, cancel_event=cancel_event)
+    return {key: snippets[index] for index, key in enumerate(combined) if index in snippets}, metadata
 
 
 def search_materials(materials, quantity, config=None, cancel_event=None):
@@ -289,7 +315,8 @@ async def search_candidates(candidates, config, cancel_event):
     check_cancelled(cancel_event)
     async with httpx.AsyncClient(timeout=SINGLE_QUERY_TIMEOUT, follow_redirects=False) as client:
         tasks = [asyncio.create_task(search_one(client, index, row))
-                 for index, row in candidates[:MAX_SEARCH_MATERIALS]]
+                 for index, row in (candidates if any('orderDemand' in row for _, row in candidates)
+                                    else candidates[:MAX_SEARCH_MATERIALS])]
         try:
             outcomes = await asyncio.gather(*tasks)
         except BaseException:

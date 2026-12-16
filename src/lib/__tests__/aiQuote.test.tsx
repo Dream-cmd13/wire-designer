@@ -36,7 +36,7 @@ function completed(overrides: Partial<AiQuoteJobDetail> = {}) {
   });
 }
 
-function mockApi(handler: (query: URLSearchParams, init: RequestInit) => Response | Promise<Response>) {
+function mockApi(handler: (query: URLSearchParams, init: RequestInit) => Response | Promise<Response>, projectRequests = false) {
   const fetchMock = vi.fn(async (url: string, init: RequestInit) => {
     expect(url).toBe('/api/ai-quote');
     expect(init.method).toBe('POST');
@@ -47,6 +47,7 @@ function mockApi(handler: (query: URLSearchParams, init: RequestInit) => Respons
       if (typeof parsed.action === 'string') params.set('action', parsed.action);
       if (typeof parsed.jobId === 'string') params.set('jobId', parsed.jobId);
     }
+    if (params.get('action') === 'list-projects' && !projectRequests) return Response.json({ projects: [] });
     return handler(params, init);
   });
   vi.stubGlobal('fetch', fetchMock);
@@ -76,11 +77,100 @@ function getForm() {
 
 const detail = () => within(screen.getByRole('region', { name: '拆图结果' }));
 
+it('uploads groups in order and resumes a partially failed project, then synchronizes prices and downloads Excel', async () => {
+  const material = { materialKey: 'material-1', materialCode: 'M01', spec: 'XT30', unit: 'PCS', brand: '', customerSupplied: false,
+    unitPrice: 1, confidence: 'C', sourceChannel: 'AI', partNos: ['0449'], jobIds: ['drawing-1'], orderQty: '200', setNetQty: '1', setCutQty: '1' };
+  const first = { ...completed({ id: 'drawing-1' }), partNo: '0449', itemKey: 'P01', itemOrder: 1, qtyPerSet: 2, included: true };
+  const second = { ...job({ id: 'drawing-2', status: 'failed', stage: 'failed', error: '模拟失败' }),
+    partNo: '0450', itemKey: 'P02', itemOrder: 2, qtyPerSet: 1, included: false };
+  const initial = { id: 'project-1', name: '机械臂', status: 'draft', stage: 'draft', quantityMode: 'set', setQuantity: 100,
+    modelLabel: 'Gemini', createdAt: '2026-12-15T00:00:00Z', updatedAt: '2026-12-15T00:00:00Z',
+    itemCount: 0, completedCount: 0, failedCount: 0, revisionCount: 0, hasWorkbook: false, items: [], summary: null, aggregatedBom: [] };
+  const summary = { totals: { unitPrice: '10', totalWithExtra: '1000', hasHoldItems: false,
+    totalMaterialCost: '200', totalLaborCost: '50' }, questions: [], auditFindings: [],
+    evidenceSummary: { A: 0, B: 0, C: 1 }, items: [] };
+  let current: Record<string, unknown> = initial;
+  const forms: FormData[] = [];
+  const actions: string[] = [];
+  let uploads = 0;
+  const createUrl = vi.fn(() => 'blob:project');
+  const clicked = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+  const testUrl = class extends URL {
+    static createObjectURL = createUrl;
+    static revokeObjectURL = vi.fn();
+  };
+  vi.stubGlobal('URL', testUrl);
+  mockApi((query, init) => {
+    const action = query.get('action') ?? 'upload';
+    actions.push(action);
+    const payload = typeof init.body === 'string' ? JSON.parse(init.body) : null;
+    switch (action) {
+      case 'list': return Response.json({ jobs: [] });
+      case 'list-projects': return Response.json({ projects: current === initial ? [] : [current] });
+      case 'get-project': return Response.json(current);
+      case 'create-project':
+        expect(payload).toMatchObject({ name: '机械臂', quantityMode: 'set', setQuantity: 100, reasoningEffort: 'high' });
+        return Response.json(initial, { status: 201 });
+      case 'upload':
+        forms.push(init.body as FormData);
+        uploads += 1;
+        return Response.json(uploads === 1 ? first : second, { status: 201 });
+      case 'start-project':
+        expect(uploads).toBe(2);
+        current = { ...initial, status: 'partial_failed', stage: 'partial_failed', itemCount: 2,
+          completedCount: 1, failedCount: 1, items: [first, second] };
+        return Response.json(current, { status: 202 });
+      case 'retry-project-item':
+        expect(payload.jobId).toBe(second.id);
+        current = { ...current, revisionCount: 1, status: 'completed', stage: 'completed', failedCount: 0, completedCount: 2,
+          items: [first, { ...second, status: 'completed', stage: 'completed', error: null, result }], summary, hasWorkbook: true, aggregatedBom: [material] };
+        return Response.json(current, { status: 202 });
+      case 'revise-project-prices':
+        expect(payload).toMatchObject({ projectId: 'project-1', expectedRevision: 1, updates: [{ materialKey: 'material-1', unitPrice: 2 }] });
+        current = { ...current, revisionCount: 2, aggregatedBom: [{ ...material, unitPrice: 2, sourceChannel: '人工修订', confidence: 'A' }] };
+        return Response.json(current);
+      case 'download-project': return new Response('workbook', { headers: { 'Content-Type': workbookMime } });
+      default: return new Response(null, { status: 400 });
+    }
+  }, true);
+  render(<AiQuotePage userId="eng" />);
+  fireEvent.click(screen.getByRole('button', { name: '项目批量' }));
+  expect(screen.getByRole<HTMLSelectElement>('combobox', { name: '计价方式' }).value).toBe('set');
+  expect(screen.getByLabelText<HTMLInputElement>('订单套数').value).toBe('100');
+  const input = screen.getByLabelText(/选择或拖入子图/);
+  fireEvent.change(input, { target: { files: Array.from({ length: 31 }, (_, i) => new File(['drawing'], i + '.png')) } });
+  expect(screen.getByRole('alert').textContent).toContain('30 张');
+  fireEvent.change(screen.getByLabelText('项目名称'), { target: { value: '机械臂' } });
+  fireEvent.change(input, { target: { files: [new File(['drawing'], '0449+产品.png'), new File(['drawing'], '0450.png')] } });
+  fireEvent.change(screen.getAllByLabelText('追加同产品文件')[0], { target: { files: [new File(['photo'], '近照.jpg')] } });
+  fireEvent.change(screen.getAllByLabelText('每套根数')[0], { target: { value: '2' } });
+  fireEvent.change(screen.getAllByLabelText('装机状态')[1], { target: { value: 'reference' } });
+  fireEvent.click(screen.getByRole('button', { name: '上传并启动项目' }));
+  fireEvent.click(await detail().findByRole('button', { name: '重试此图' }));
+  expect(forms[0].getAll('drawings')).toHaveLength(2);
+  expect(forms[0].get('qtyPerSet')).toBe('2');
+  expect(forms[1].get('included')).toBe('false');
+  expect(actions.filter(action => ['create-project', 'upload', 'start-project'].includes(action)))
+    .toEqual(['create-project', 'upload', 'upload', 'start-project']);
+  await waitFor(() => expect(detail().getByRole<HTMLButtonElement>('button', { name: '下载整套 Excel' }).disabled).toBe(false));
+  fireEvent.click(detail().getByRole('button', { name: '整套汇总 BOM' }));
+  fireEvent.click(detail().getByRole('button', { name: '同料一键改价' }));
+  fireEvent.change(detail().getByLabelText('XT30 单价'), { target: { value: '2' } });
+  expect(detail().getByText('影响 1 张子图')).toBeTruthy();
+  fireEvent.click(detail().getByRole('button', { name: '保存并同步重算整套 Excel' }));
+  await detail().findByText('人工修订 · A');
+  fireEvent.click(detail().getByRole('button', { name: '下载整套 Excel' }));
+  await waitFor(() => expect(clicked).toHaveBeenCalledTimes(1));
+  expect(actions).toContain('download-project');
+});
+
+
+
 it('keeps the form editable during background jobs and submits two model variants with retained inputs', async () => {
   const first = deferredResponse();
   const jobs: AiQuoteJobDetail[] = [];
   const forms: FormData[] = [];
-  const gemini = job({ status: 'queued', stage: 'queued', startedAt: null, reasoningEffort: 'medium' });
+  const gemini = job({ status: 'queued', stage: 'queued', startedAt: null, reasoningEffort: 'high' });
   const gpt = job({ id: 'job-2', title: 'GPT 任务', modelKey: 'gpt', modelLabel: 'GPT · gpt-test', mode: 'bom', reasoningEffort: 'xhigh' });
   mockApi((query, init) => {
     if (!query.get('action')) {
@@ -99,7 +189,7 @@ it('keeps the form editable during background jobs and submits two model variant
   expect(form.submit.disabled).toBe(true);
   expect(screen.getByText('请先完成：上传至少 1 份图纸')).toBeTruthy();
   expect(form.model.value).toBe('gemini');
-  expect(form.effort.value).toBe('medium');
+  expect(form.effort.value).toBe('high');
   expect(Array.from(form.effort.options, option => option.value)).toEqual(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
   upload('线束.pdf');
   expect(form.submit.disabled).toBe(false);
@@ -108,7 +198,7 @@ it('keeps the form editable during background jobs and submits two model variant
   fireEvent.change(form.notes, { target: { value: '按图纸长度裁线' } });
   expect(screen.getByText(/请确认上传资料允许用于 AI 分析/)).toBeTruthy();
   expect(screen.queryByText(/SHUAI API/)).toBeNull();
-  fireEvent.change(screen.getByLabelText('反方复核模型'), { target: { value: 'gpt' } });
+  fireEvent.change(screen.getByRole('combobox', { name: '反方复核模型' }), { target: { value: 'gpt' } });
   fireEvent.click(form.submit);
   fireEvent.submit(form.submit.closest('form')!);
   await waitFor(() => expect(forms).toHaveLength(1));
@@ -122,14 +212,14 @@ it('keeps the form editable during background jobs and submits two model variant
   fireEvent.change(form.model, { target: { value: 'gpt' } });
   fireEvent.change(form.mode, { target: { value: 'bom' } });
   fireEvent.change(form.effort, { target: { value: 'xhigh' } });
-  fireEvent.change(screen.getByLabelText('分析深度'), { target: { value: 'fast' } });
-  expect(screen.queryByLabelText('反方复核模型')).toBeNull();
+  fireEvent.change(screen.getByRole('combobox', { name: '分析深度' }), { target: { value: 'fast' } });
+  expect(screen.queryByRole('combobox', { name: '反方复核模型' })).toBeNull();
   fireEvent.click(form.submit);
   expect(await detail().findByRole('heading', { name: 'GPT 任务' })).toBeTruthy();
   expect(detail().getByText('推理强度：超高 (xhigh)')).toBeTruthy();
   expect(form.submit.disabled).toBe(false);
   expect(forms.map(body => body.getAll('modelKey'))).toEqual([['gemini'], ['gpt']]);
-  expect(forms.map(body => body.getAll('reasoningEffort'))).toEqual([['medium'], ['xhigh']]);
+  expect(forms.map(body => body.getAll('reasoningEffort'))).toEqual([['high'], ['xhigh']]);
   expect(forms.map(body => body.get('analysisDepth'))).toEqual(['deep', 'fast']);
   expect(forms.map(body => body.get('criticModelKey'))).toEqual(['gpt', 'same']);
   expect(forms.map(body => body.get('mode'))).toEqual(['estimate', 'bom']);

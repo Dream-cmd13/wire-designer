@@ -7,13 +7,13 @@ export const AI_QUOTE_REASONING_EFFORT_LABELS = {
   none: '关闭 (none)',
   minimal: '极简 (minimal)',
   low: '低 (low)',
-  medium: '中 (medium · 默认)',
-  high: '高 (high)',
+  medium: '中 (medium)',
+  high: '高 (high · 默认)',
   xhigh: '超高 (xhigh)',
   max: '最高 (max)',
 } as const;
 export type AiQuoteReasoningEffort = keyof typeof AI_QUOTE_REASONING_EFFORT_LABELS;
-export const DEFAULT_AI_QUOTE_REASONING_EFFORT: AiQuoteReasoningEffort = 'medium';
+export const DEFAULT_AI_QUOTE_REASONING_EFFORT: AiQuoteReasoningEffort = 'high';
 
 export function isAiQuoteReasoningEffort(value: string): value is AiQuoteReasoningEffort {
   return Object.prototype.hasOwnProperty.call(AI_QUOTE_REASONING_EFFORT_LABELS, value);
@@ -291,6 +291,124 @@ export async function saveExtendedLaborRates(userId: string, rates: ExtendedLabo
 export async function resetExtendedLaborRates(userId: string, signal?: AbortSignal) {
   const response = await postJsonAction(userId, { action: 'reset-extended-rates' }, signal);
   return readQuoteJson<ExtendedLaborRates>(response, 'rates', Array.isArray);
+}
+
+
+export type QuantityMode = 'set' | 'independent';
+export type ProjectStatus = AiQuoteJobStatus | 'draft' | 'partial_failed';
+export interface ProjectOptions {
+  name: string;
+  quantityMode: QuantityMode;
+  setQuantity: number;
+  notes: string;
+  mode: 'estimate' | 'bom';
+  modelKey: AiQuoteModelKey;
+  reasoningEffort: AiQuoteReasoningEffort;
+  analysisDepth: AiQuoteDepth;
+  criticModelKey: AiQuoteCriticModel;
+}
+export interface ProjectItem extends Omit<AiQuoteJobDetail, 'status' | 'stage'> {
+  status: ProjectStatus;
+  stage: AiQuoteJobStage | 'draft';
+  partNo: string;
+  itemKey: string;
+  itemOrder: number;
+  qtyPerSet: number;
+  included: boolean;
+}
+export interface ProjectMaterial {
+  materialKey: string;
+  materialCode: string;
+  spec: string;
+  unit: string;
+  brand: string;
+  customerSupplied: boolean;
+  unitPrice: number | null;
+  sourceChannel: string;
+  confidence: string;
+  partNos: string[];
+  jobIds: string[];
+  setNetQty: string;
+  setCutQty: string;
+  orderQty: string;
+}
+export interface ProjectSummary {
+  totals: {
+    unitPrice: string | null; totalPrice: string | null; totalWithExtra: string | null;
+    hasHoldItems: boolean; knownSubtotal: string; totalMaterialCost: string; totalLaborCost: string;
+  };
+  questions: { jobId?: string; partNo?: string; question: string; severity?: string }[];
+  auditFindings: (AiQuoteAuditFinding & { jobId: string; partNo: string })[];
+  evidenceSummary: Record<'A' | 'B' | 'C', number>;
+  items: { jobId: string; orderQuantity: number; materialCost: string; laborCost: string; unitPrice: string | null; totalPrice: string | null }[];
+}
+export interface QuoteProject extends ProjectOptions {
+  id: string;
+  status: ProjectStatus;
+  stage: string;
+  modelLabel: string;
+  itemCount: number;
+  completedCount: number;
+  failedCount: number;
+  revisionCount: number;
+  createdAt: string;
+  updatedAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  error: string | null;
+  hasWorkbook: boolean;
+  items: ProjectItem[];
+  summary: ProjectSummary | null;
+  aggregatedBom: ProjectMaterial[];
+}
+export type QuoteProjectHistory = Omit<QuoteProject, 'items' | 'summary' | 'aggregatedBom' | 'notes'>;
+export interface ProjectRevision {
+  expectedRevision: number;
+  quantityMode?: QuantityMode;
+  setQuantity?: number;
+  itemSettings?: ({jobId: string} & Partial<Pick<ProjectItem, 'included' | 'quantity' | 'qtyPerSet'>>)[];
+  updates?: ({materialKey: string; note?: string} & Partial<Pick<ProjectMaterial, 'unitPrice' | 'customerSupplied'>>)[];
+}
+
+export const PROJECT_STATUS_LABELS: Record<ProjectStatus, string> = {
+  ...AI_QUOTE_JOB_STATUS_LABELS, draft: '草稿', partial_failed: '部分失败',
+};
+export const isActiveProject = (project: QuoteProjectHistory) => project.status === 'queued' || project.status === 'running';
+
+export async function listQuoteProjects(userId: string, signal?: AbortSignal) {
+  const response = await postJsonAction(userId, { action: 'list-projects' }, signal);
+  return (await readQuoteJson<{ projects: QuoteProjectHistory[] }>(response, 'projects', Array.isArray)).projects;
+}
+export async function createQuoteProject(userId: string, options: ProjectOptions, signal?: AbortSignal) {
+  const response = await postJsonAction(userId, { action: 'create-project', ...options }, signal);
+  return readQuoteJson<QuoteProject>(response, 'id', isJobId);
+}
+export async function uploadQuoteProjectItem(userId: string, form: FormData, signal?: AbortSignal) {
+  return submitAiQuoteJob(userId, form, signal);
+}
+export async function quoteProjectAction(userId: string, projectId: string,
+  action: 'get-project' | 'start-project' | 'retry-project-item' | 'retry-project-failed' | 'remove-project-item'
+    | 'rebuild-project-workbook' | 'cancel-project' | 'revise-project-prices',
+  payload: Omit<ProjectRevision, 'expectedRevision'> & { jobId?: string; expectedRevision?: number } = {}, signal?: AbortSignal) {
+  const response = await postJsonAction(userId, { action, projectId, ...payload }, signal);
+  return readQuoteJson<QuoteProject>(response, 'id', isJobId);
+}
+export async function deleteQuoteProject(userId: string, projectId: string, signal?: AbortSignal) {
+  await postJsonAction(userId, { action: 'delete-project', projectId }, signal);
+}
+export async function downloadQuoteProject(userId: string, project: QuoteProject, signal?: AbortSignal) {
+  const response = await postJsonAction(userId, { action: 'download-project', projectId: project.id }, signal);
+  if (!response.headers.get('Content-Type')?.startsWith('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')) {
+    throw new Error('工作簿下载失败，请稍后再试。');
+  }
+  const blob = await response.blob();
+  signal?.throwIfAborted();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  const quantity = project.quantityMode === 'set' ? '_' + project.setQuantity + '套' : '';
+  link.download = project.name.replace(/[\\/:*?"<>|]/g, '_') + quantity + '_内部复核_v' + project.revisionCount + '.xlsx';
+  try { link.click(); } finally { setTimeout(() => URL.revokeObjectURL(url), 0); }
 }
 
 export async function downloadAiQuoteWorkbook(userId: string, job: AiQuoteJobSummary, signal?: AbortSignal) {

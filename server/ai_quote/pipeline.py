@@ -10,6 +10,7 @@ import tempfile
 import time
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field
+from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Literal
@@ -36,7 +37,7 @@ CRITIC_MODEL_KEYS = ('same', 'gemini', 'gpt')
 DEFAULT_CRITIC_MODEL_KEY = 'same'
 MAX_PAGES = 6
 REASONING_EFFORTS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
-DEFAULT_REASONING_EFFORT = 'medium'
+DEFAULT_REASONING_EFFORT = 'high'
 DEFAULT_MAX_OUTPUT_TOKENS = 24000
 MODEL_TIMEOUT = httpx.Timeout(connect=30.0, read=180.0, write=60.0, pool=30.0)
 MODEL_TOTAL_TIMEOUT_SECONDS = 480.0
@@ -973,6 +974,169 @@ def build_quote(drawing, pages, text, quantity, pricing, settings, model_label,
     }, pages, settings, hold)
 
 
+def project_material_key(row):
+    return json.dumps(excel.batch_material_key(row), ensure_ascii=False, separators=(',', ':'))
+
+
+def project_order_quantity(project, item):
+    return project['set_quantity'] * item['qty_per_set'] if project['quantity_mode'] == 'set' else item['quantity']
+
+
+def extract_and_prepare(pages, notes, quantity, pricing, channel, effort, settings,
+                        catalog, rates, historical, cancel_event):
+    drawing = extract(pages, notes, quantity, pricing, channel, effort, rates, cancel_event=cancel_event)
+    prepared = prepare_quote(drawing, pricing, settings, catalog, rates, historical)
+    return drawing, prepared
+
+
+def finish_project_drawing(drawing, prepared, pages, notes, quantity, pricing, settings,
+                           model_label, effort, depth, critic, snippets, search, cancel_event):
+    review, audit_error = None, None
+    if critic is not None:
+        try:
+            review = audit_and_verify(pages, drawing, *prepared[:2], snippets, notes, quantity, pricing,
+                                      critic, effort, cancel_event=cancel_event)
+        except QuoteError as error:
+            check_cancelled(cancel_event)
+            audit_error = str(error)
+    check_cancelled(cancel_event)
+    return build_quote(drawing, pages, notes, quantity, pricing, settings, model_label, effort,
+                       analysis_depth=depth, critic_model_label=critic.label if critic else None,
+                       web_snippets_by_index=snippets, search_meta=search, audit_review=review,
+                       prepared=prepared, audit_error=audit_error)
+
+
+def project_price_rank(row):
+    if row.get('unitPrice') is None:
+        return -1
+    source = row.get('sourceType', '')
+    if source == '人工修订':
+        return 5
+    if source == '系统物料库':
+        return 4
+    if '历史' in source:
+        return 3
+    return {'A': 4, 'B': 2, 'C': 1}.get(row.get('confidence'), 0)
+
+
+PROJECT_PRICE_FIELDS = ('unitPrice', 'sourceChannel', 'sourceType', 'confidence', 'priceRange',
+                        'queryDate', 'sourceUrl', 'reviewAdvice')
+
+
+def project_copy_price(row, source):
+    for field in PROJECT_PRICE_FIELDS:
+        if field in source:
+            row[field] = source[field]
+        else:
+            row.pop(field, None)
+
+
+def refresh_project_result(result, quantity, pages, settings):
+    result['quantity'] = quantity
+    evidence = result['evidenceSummary']
+    result['evidenceSummary'] = compute_evidence_summary(
+        result['materials'], result['labor'], evidence['analysisDepth'], evidence.get('criticModelLabel'),
+        evidence['webSearch'], evidence['audit'], result['auditFindings'])
+    hold = project_result_hold(result)
+    return compile_quote(result, pages, settings, hold)
+
+
+def project_result_hold(result):
+    return bool(
+        result['questions'] or any(f['severity'] == 'blocker' and not f.get('resolved') for f in result['auditFindings'])
+        or any(row.get('cutQty', 0) and row.get('unitPrice') is None and not row.get('customerSupplied')
+               for row in result['materials'])
+        or any(row.get('points', 0) and (row.get('rate') is None or row.get('status') == '待确认')
+               for row in result['labor'])
+    )
+
+
+def compile_project(project, items, results, pages, settings):
+    is_set = project['quantity_mode'] == 'set'
+    groups, questions, findings, drawings, sources = {}, [], [], [], []
+    for item in items:
+        job_id = item['id']
+        result = results.get(job_id)
+        part = item['part_no']
+        item_key = f"P{item['item_order']:02}"
+        quantity = project_order_quantity(project, item)
+        materials = result['materials'] if result else []
+        for row in materials:
+            if not item['included']:
+                continue
+            key = project_material_key(row)
+            group = groups.setdefault(key, {
+                'materialKey': key, 'materialCode': f'M{len(groups) + 1:02}',
+                **{field: row.get(field) for field in ('spec', 'unit', 'brand', 'category', 'customerSupplied')},
+                'items': {}, 'setNetQty': Decimal(0), 'setCutQty': Decimal(0), 'orderQty': Decimal(0),
+                'winner': row, 'manualPrices': set(),
+            })
+            group['items'][job_id] = part
+            cut = Decimal(str(row['cutQty']))
+            if is_set:
+                group['setNetQty'] += Decimal(str(row['netQty'])) * item['qty_per_set']
+                group['setCutQty'] += cut * item['qty_per_set']
+            group['orderQty'] += cut * quantity
+            if project_price_rank(row) > project_price_rank(group['winner']):
+                group['winner'] = row
+            if row.get('sourceType') == '人工修订':
+                group['manualPrices'].add(row['unitPrice'])
+        if result:
+            questions.extend({'jobId': job_id, 'partNo': part, 'question': question}
+                             for question in result['questions'])
+            findings.extend({**finding, 'jobId': job_id, 'partNo': part} for finding in result['auditFindings'])
+        elif item['error']:
+            questions.append({'jobId': job_id, 'partNo': part, 'severity': 'blocker', 'question': item['error']})
+        drawings.append({
+            'itemKey': item_key, 'partNo': part, 'name': item['title'], 'included': bool(item['included']),
+            'qtyPerSet': item['qty_per_set'], 'quantity': item['quantity'], 'note': item['notes'],
+            'holdQuote': not result or project_result_hold(result), 'bomItems': materials,
+            'laborItems': result['labor'] if result else [],
+        })
+        sources.extend({'path': str(page), 'title': f'{part} · {index}'} for index, page in enumerate(pages[job_id], 1))
+
+    aggregate, conflicts = [], []
+    for group in groups.values():
+        winner = group.pop('winner')
+        manual = group.pop('manualPrices')
+        if len(manual) > 1:
+            conflicts.append(group['spec'])
+        group.update({field: winner.get(field) for field in PROJECT_PRICE_FIELDS})
+        group['jobIds'] = list(group['items'])
+        group['partNos'] = list(group.pop('items').values())
+        aggregate.append(group)
+    for spec in conflicts:
+        questions.append({'question': f'{spec} 存在不同人工单价，请统一核价。', 'severity': 'blocker'})
+
+    workbook_spec = {
+        'title': project['name'] + ' · 内部复核稿', 'batchSummaryIsSet': is_set,
+        'pricingMode': 'ai_estimate' if project['mode'] == 'estimate' else 'blank_for_procurement',
+        'params': {'quantity': project['set_quantity'], **{field: settings[field] for field in BASELINE['formulaDefaults']}},
+        'drawings': drawings, 'questions': questions, 'auditFindings': findings,
+        'holdQuote': bool(conflicts),
+    }
+    with tempfile.TemporaryDirectory(prefix='ai_quote_project_') as folder:
+        safe_spec = excel_text(workbook_spec)
+        # Product numbers and specifications are written as literal text in batch tables.
+        for safe, raw in zip(safe_spec['drawings'], drawings):
+            safe['partNo'] = raw['partNo']
+            for safe_row, row in zip(safe['bomItems'], raw['bomItems']):
+                safe_row['spec'] = row['spec']
+        safe_spec['sources'] = sources
+        workbook, meta = excel.build_batch_workbook(safe_spec, folder)
+        path = Path(folder) / 'project.xlsx'
+        workbook.save(path)
+        totals = excel.verify_workbook(path, meta, report=False)
+        contents = path.read_bytes()
+    item_totals = [{**drawing, 'jobId': item['id']} for drawing, item in zip(totals.pop('drawings'), items)]
+    grades = {grade: sum(row.get('confidence') == grade for row in aggregate) for grade in ('A', 'B', 'C')}
+    summary = {
+        'totals': totals, 'aggregatedBom': aggregate, 'items': item_totals,
+        'questions': questions, 'auditFindings': findings, 'evidenceSummary': grades,
+    }
+    return summary, contents
+
+
 def original_rows(rows, originals):
     used = set()
     for row in rows:
@@ -1019,7 +1183,7 @@ def revise_audit_findings(findings, revision, materials, labor, changed_rows, au
     return updated
 
 
-def rebuild_quote(payload, original, pages, settings, extended_rates):
+def rebuild_quote(payload, original, pages, settings, extended_rates, *, order_quantity=None):
     try:
         revision = RevisedQuote.model_validate(payload)
     except ValidationError:
@@ -1080,7 +1244,8 @@ def rebuild_quote(payload, original, pages, settings, extended_rates):
         audit, findings,
     )
     return compile_quote({
-        **original, 'evidenceSummary': summary, 'auditFindings': findings, 'title': revision.title, 'quantity': revision.quantity, 'lengthMm': revision.lengthMm,
+        **original, 'evidenceSummary': summary, 'auditFindings': findings, 'title': revision.title,
+        'quantity': revision.quantity if order_quantity is None else order_quantity, 'lengthMm': revision.lengthMm,
         'materials': materials, 'labor': labor, 'questions': revision.questions,
         'techRequirements': original.get('techRequirements', []), 'revisionCount': original.get('revisionCount', 0) + 1,
     }, pages, settings, hold)

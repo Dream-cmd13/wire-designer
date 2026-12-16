@@ -11,7 +11,8 @@ import os
 import sys
 import tempfile
 import zipfile
-from collections import defaultdict
+import re
+import unicodedata
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
@@ -159,6 +160,7 @@ def build_images_sheet(
     title: str,
     sources: list[dict[str, Any]],
     tmp_dir: str,
+    *, compress: bool = False,
 ) -> int:
     """Create the embedded original drawings sheet and return embedded image count."""
     ws = wb.create_sheet(sheet_name)
@@ -171,7 +173,7 @@ def build_images_sheet(
     ws.row_dimensions[1].height = 30
 
     ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=max_col)
-    ws.cell(row=2, column=1, value=f"说明：已无损嵌入全部 {len(sources)} 份原始图纸/参考图片，可在 Excel 内自由缩放核对细节。")
+    ws.cell(row=2, column=1, value=f"说明：已嵌入全部 {len(sources)} 页图纸。" + ("超过 8 页，使用 JPEG 压缩。" if compress else ""))
     style_range(ws, 1, 2, max_col, 2, font=font_label, fill=fill_label, alignment=align_left)
     ws.row_dimensions[2].height = 24
     ws.row_dimensions[3].height = 8
@@ -199,7 +201,13 @@ def build_images_sheet(
             disp_w = int(src.get("displayWidth", 1040 if len(sources) == 1 else 960))
             disp_h = round(disp_w * ih / iw)
 
-        xl_img = XLImage(png_path)
+        embedded_path = png_path
+        if compress:
+            embedded_path = os.path.join(tmp_dir, f'drawing_{idx}.jpg')
+            with Image.open(png_path) as page:
+                page.thumbnail((2000, 2000), Image.Resampling.LANCZOS)
+                page.convert('RGB').save(embedded_path, 'JPEG', quality=82)
+        xl_img = XLImage(embedded_path)
         xl_img.width = disp_w
         xl_img.height = disp_h
         ws.add_image(xl_img, f"A{cur_row + 1}")
@@ -1354,622 +1362,332 @@ def build_single_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.
     return wb, meta
 
 
+def batch_material_key(item):
+    spec = unicodedata.normalize("NFKC", str(item.get("spec", "")))
+    unit = unicodedata.normalize("NFKC", str(item.get("unit", "PCS")))
+    return (" ".join(spec.casefold().split()), unit.strip().casefold(), bool(item.get("customerSupplied")))
+
+
+def batch_price(item, pricing):
+    return 0 if item.get("customerSupplied") else item.get("unitPrice") if pricing == "ai_estimate" else None
+
+
+def batch_table(wb, name, title, note, headers, header=3):
+    ws = wb.create_sheet(name)
+    ws.sheet_view.showGridLines = False
+    for row, value, fill, font in [(1, f"{title} — {name}", fill_title, font_title),
+                                   (2, note, fill_label, font_label)]:
+        ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=len(headers))
+        ws.cell(row, 1, value)
+        style_range(ws, 1, row, len(headers), row, fill=fill, font=font, alignment=align_left)
+        ws.row_dimensions[row].height = 28
+    for col, label in enumerate(headers, 1):
+        ws.cell(header, col, label)
+        ws.column_dimensions[get_column_letter(col)].width = max(12, min(38, len(label) * 2 + 8))
+    style_range(ws, 1, header, len(headers), header, fill=fill_header, font=font_header, alignment=align_center)
+    ws.freeze_panes = f"C{header + 1}"
+    setup_print(ws)
+    return ws
+
+
 def build_batch_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.Workbook, dict[str, Any]]:
-    """Build multi-drawing/multi-spec workbook (up to 7 sheets with Price Sources)."""
     wb = openpyxl.Workbook()
-    pricing_mode = spec.get("pricingMode", "ai_estimate")
-    default_query_date = str(spec.get("queryDate", "")).strip()
-    params = spec.get("params", {})
-    global_qty = int(params.get("quantity", 100))
-    m_loss = float(params.get("materialLossRate", 0.03))
-    p_loss = float(params.get("processingLossRate", 0.05))
-    margin = float(params.get("marginRate", 0.20))
-    freight = float(params.get("freightRate", 0.03))
-    extra_fee = float(params.get("extraFee", 0))
-    is_set_mode = bool(spec.get("batchSummaryIsSet", True))
-    drawings = spec.get("drawings", [])
-
-    # Flatten BOM & Labor rows first so row ranges are exact
-    flat_bom = []
-    flat_labor = []
-    for d in drawings:
-        pno = d["partNo"]
-        pname = d.get("name", "")
-        dims = d.get("dims", d.get("summary", ""))
-        for b in d.get("bomItems", []):
-            flat_bom.append((pno, pname, dims, b))
-        for op in d.get("laborItems", []):
-            flat_labor.append((pno, pname, op))
-
-    last_bom_row = 3 + len(flat_bom)
-    last_labor_row = 3 + len(flat_labor)
-
-    # -----------------------------------------------------------------------
-    # Sheet 1: 整套报价汇总 (13 cols A..M)
-    # -----------------------------------------------------------------------
-    ws1 = wb.active
-    ws1.title = "整套报价汇总"
-    ws1_widths = [15, 24, 34, 12, 12, 12, 12, 14, 14, 12, 16, 16, 32]
-
-    ws1.merge_cells("A1:M1")
-    ws1["A1"] = spec.get("title", "线束批量套组 — AI 完整 BOM 与成本报价总览")
-    style_range(ws1, 1, 1, 13, 1, font=font_title, fill=fill_title, alignment=align_center)
-    ws1.row_dimensions[1].height = 30
-
-    ws1.merge_cells("A2:M2")
-    ws1["A2"] = spec.get("subtitle", "说明：修改第 3 行参数，或在「单图明细BOM」「单图工艺明细」中微调后，本页与汇总 BOM 将通过 SUMIFS 自动重算。")
-    style_range(ws1, 1, 2, 13, 2, font=font_label, fill=fill_label, alignment=align_left)
-    ws1.row_dimensions[2].height = 26
-
-    p_cells = [
-        (1, spec.get("quantityLabel", "订单套数(套)" if is_set_mode else "总数量(根)"), True, None),
-        (2, global_qty if is_set_mode else sum(int(d.get("quantity", 1)) for d in drawings), False, "#,##0"),
-        (3, "材料损耗率", True, None), (4, m_loss, False, "0.0%"),
-        (5, "加工损耗率", True, None), (6, p_loss, False, "0.0%"),
-        (7, "目标毛利率", True, None), (8, margin, False, "0.0%"),
-        (9, "运费率(含包材)", True, None), (10, freight, False, "0.0%"),
+    wb.remove(wb.active)
+    title = spec.get("title", "线束批量套组")
+    pricing = spec.get("pricingMode", "ai_estimate")
+    is_set = bool(spec.get("batchSummaryIsSet", True))
+    raw_params = spec.get("params", {})
+    defaults = dict(quantity=100, materialLossRate=.03, processingLossRate=.05,
+                    marginRate=.20, freightRate=.03, extraFee=0)
+    params = {key: to_dec(raw_params.get(key, default)) for key, default in defaults.items()}
+    drawings = [
+        {**item, "itemKey": item.get("itemKey") or f"P{i:02}", "included": item.get("included", not item.get("excludeFromSummaryBom")),
+         "qtyPerSet": int(item.get("qtyPerSet", 1)), "quantity": int(item.get("quantity", 1))}
+        for i, item in enumerate(spec.get("drawings", []), 1)
     ]
-    for c_idx, val, is_lbl, nfmt in p_cells:
-        c = ws1.cell(row=3, column=c_idx, value=val)
-        c.border = border_cell
-        c.font = font_label if is_lbl else font_body_bold
-        c.fill = fill_label if is_lbl else fill_input
-        c.alignment = align_center if is_lbl else align_right
-        if nfmt:
-            c.number_format = nfmt
-    ws1.merge_cells("K3:L3")
-    ws1["K3"] = "可选附加调机/运费(元)"
-    style_range(ws1, 11, 3, 12, 3, font=font_label, fill=fill_label, alignment=align_right)
-    ws1["M3"] = extra_fee
-    ws1["M3"].border = border_cell
-    ws1["M3"].font = font_body_bold
-    ws1["M3"].fill = fill_input
-    ws1["M3"].alignment = align_right
-    ws1["M3"].number_format = "#,##0.00"
-    ws1.row_dimensions[3].height = 24
-    ws1.row_dimensions[4].height = 8
+    keys = [item["itemKey"] for item in drawings]
+    if len(keys) != len(set(keys)) or any(not re.fullmatch(r"P[0-9]+", key) for key in keys):
+        raise ValueError("产品 ID 必须唯一且采用 P01 格式")
+    if any(item["qtyPerSet"] < 1 or item["quantity"] < 0 for item in drawings):
+        raise ValueError("图纸数量无效")
 
-    ws1.merge_cells("A5:M5")
-    ws1["A5"] = f"一、逐项成本与对外报价明细（共 {len(drawings)} 项，全公式联动）"
-    style_range(ws1, 1, 5, 13, 5, font=font_section, fill=fill_section, alignment=align_left)
-    ws1.row_dimensions[5].height = 22
+    bom_rows = [(item, row) for item in drawings for row in item.get("bomItems", [])]
+    labor_rows = [(item, row) for item in drawings for row in item.get("laborItems", [])]
+    groups = {}
+    for item, row in bom_rows:
+        if item["included"]:
+            group = groups.setdefault(batch_material_key(row), {"code": f"M{len(groups) + 1:02}", "row": row, "parts": {}})
+            group["parts"][item["itemKey"]] = item["partNo"]
 
-    q_hdrs = [
-        "图号/规格号", "产品名称", "线长与特征摘要" if is_set_mode else "订单数量(条)",
-        "材料费 M(元)", "材料损耗(3%)", "加工费 P(元)", "加工损耗(5%)",
-        "含税成本 C(元)", "含税售价 S(元)", "运费(3%)", "最终含税单价 U(元)", "订单总价(元)", "核价说明"
-    ]
-    for idx, text in enumerate(q_hdrs, 1):
-        c = ws1.cell(row=6, column=idx, value=text)
-        c.font = font_header
-        c.fill = fill_header
-        c.alignment = align_center
-        c.border = border_header
-    ws1.row_dimensions[6].height = 28
+    holds = {}
+    for item in drawings:
+        missing = any(to_dec(row.get("cutQty", row.get("netQty"))) > 0 and (
+            batch_price(row, pricing) is None or item["included"] and
+            batch_price(groups[batch_material_key(row)]["row"], pricing) is None
+        ) for row in item.get("bomItems", []))
+        pending = any(to_dec(row.get("points")) > 0 and (row.get("rate") is None or row.get("status") == "待确认")
+                      for row in item.get("laborItems", []))
+        holds[item["itemKey"]] = bool(item.get("holdQuote") or missing or pending or pricing != "ai_estimate")
+    included = [item for item in drawings if item["included"]]
+    hold = bool(spec.get("holdQuote") or pricing != "ai_estimate" or not included
+                or any(holds[item["itemKey"]] for item in included))
+    formulas = []
 
-    d_start_r = 7
-    for idx, d in enumerate(drawings):
-        r = d_start_r + idx
-        rf = fill_warn if d.get("highlight") else (fill_white if idx % 2 == 0 else fill_zebra)
-        qty_ref = "$B$3" if is_set_mode else f"C{r}"
-        col3_val = d.get("summary", "") if is_set_mode else int(d.get("quantity", 1))
-        row_vals = [
-            d["partNo"],
-            d.get("name", ""),
-            col3_val,
-            f"=SUMIFS(单图明细BOM!$N$4:$N${last_bom_row}, 单图明细BOM!$A$4:$A${last_bom_row}, A{r})" if flat_bom else 0,
-            f"=D{r}*$D$3",
-            f"=SUMIFS(单图工艺明细!$H$4:$H${last_labor_row}, 单图工艺明细!$A$4:$A${last_labor_row}, A{r})" if flat_labor else 0,
-            f"=F{r}*$F$3",
-            f"=D{r}+E{r}+F{r}+G{r}",
-            f"=H{r}/(1-$H$3)",
-            f"=I{r}*$J$3",
-            f"=ROUND(I{r}+J{r}, 2)",
-            f"=ROUND(K{r}*{qty_ref}, 2)",
-            d.get("note", ""),
-        ]
-        for c_idx, val in enumerate(row_vals, 1):
-            c = ws1.cell(row=r, column=c_idx, value=val)
-            c.border = border_cell
-            c.fill = fill_uv if c_idx == 11 and not d.get("highlight") else rf
-            c.font = font_body_bold if c_idx in (1, 11, 12) else font_body
-            if c_idx == 1:
-                c.alignment = align_center
-            elif c_idx in (4, 5, 6, 7, 8, 9, 10, 11, 12) or (c_idx == 3 and not is_set_mode):
-                c.alignment = align_right
-            else:
-                c.alignment = align_left
+    def put(ws, row, values, numeric=()):
+        for col, value in enumerate(values, 1):
+            cell = ws.cell(row, col, value)
+            if isinstance(value, str) and value.startswith("="):
+                cell.data_type = "s"
+            if col in numeric:
+                cell.number_format = "#,##0.0000"
+        style_range(ws, 1, row, len(values), row, fill=fill_white if row % 2 else fill_zebra,
+                    font=font_body, alignment=align_left)
 
-            if c_idx == 3 and not is_set_mode:
-                c.number_format = "#,##0"
-            elif c_idx in (4, 5, 6, 7, 8, 9, 10):
-                c.number_format = "0.0000"
-            elif c_idx == 11:
-                c.number_format = "0.00"
-            elif c_idx == 12:
-                c.number_format = "#,##0.00"
-        ws1.row_dimensions[r].height = 24
+    def formula(ws, cell, value):
+        ws[cell] = value
+        formulas.append((ws.title, cell, value))
 
-    d_end_r = d_start_r + len(drawings) - 1
-    tot_r = d_end_r + 1
-    if is_set_mode:
-        ws1.merge_cells(start_row=tot_r, start_column=1, end_row=tot_r, end_column=3)
-        ws1.cell(row=tot_r, column=1, value=f"整套合计（1 套 = {len(drawings)} 条）")
-        style_range(ws1, 1, tot_r, 3, tot_r, font=font_total, fill=fill_highlight, alignment=align_right)
-        for c_idx in range(4, 13):
-            cl = get_column_letter(c_idx)
-            c = ws1.cell(row=tot_r, column=c_idx, value=f"=SUM({cl}{d_start_r}:{cl}{d_end_r})")
-            c.border = border_cell
-            c.fill = fill_highlight
-            c.font = font_total
-            c.alignment = align_right
-            c.number_format = "#,##0.00" if c_idx == 12 else ("0.00" if c_idx == 11 else "0.0000")
+    quote = batch_table(wb, "整套报价汇总", title,
+        "待核价：计入图纸存在缺价、待核工序、阻断项或未完成项。" if hold else
+        spec.get("subtitle", "采购单价在「整套汇总BOM」维护。"), [
+        "产品ID", "客户图号", "产品名称", "装机状态", "每套根数" if is_set else "订单根数",
+        "订单总根数", "单根材料费 M", "材料损耗", "单根加工费 P", "加工损耗", "单根成本 C",
+        "单根售价 S", "运费", "单根最终含税单价 U", "单套小计", "订单总价", "核价说明", "有效每套根数",
+    ], 6)
+    put(quote, 3, [spec.get("quantityLabel", "订单套数" if is_set else "订单总根数"),
+        params["quantity"] if is_set else None, "材料损耗率", params["materialLossRate"],
+        "加工损耗率", params["processingLossRate"], "目标毛利率", params["marginRate"],
+        "运费率", params["freightRate"], "附加一次费用", params["extraFee"]])
+    for col in "DFHJ":
+        quote[f"{col}3"].number_format = "0.0%"
+    bom = batch_table(wb, "整套汇总BOM", title, "K 列维护计入物料的含税采购单价。", [
+        "序号", "物料键", "物料类别", "规格型号 / 描述", "指定品牌", "颜色/线芯", "单位",
+        "单套净量合计", "单套下料合计", "订单总采购量", "含税采购单价(输入)", "材料费小计",
+        "适用图号", "数据来源渠道", "来源置信度", "行情区间与定价依据", "采购核对",
+    ])
+    detail = batch_table(wb, "单图明细BOM", title, "计入物料引用汇总 BOM 的采购价，参考行保留原单价。", [
+        "产品ID", "客户图号", "物料键", "装机状态", "项号", "物料类别", "规格型号 / 描述",
+        "品牌", "颜色/分配", "单位", "图纸原标注", "单根净量", "单根下料量", "含税单价", "单根材料费",
+        "有效每套根数", "有效订单根数", "单套净量", "单套下料量", "订单下料量", "备注",
+    ])
+    labor = batch_table(wb, "单图工艺明细", title, "点数与工价联动计算加工费。", [
+        "产品ID", "客户图号", "工序名称", "单位", "点数", "参考工价", "单根工费", "工价来源", "状态", "计算说明",
+    ])
+    questions = batch_table(wb, "待工程确认疑点清单", title, "工程与采购复核记录。", [
+        "编号", "涉及图号", "问题类别", "严重度", "审图发现", "处理状态", "待确认问题", "确认结论",
+    ])
+    q_end, d_end, l_end, b_end = 6 + len(drawings), 3 + len(bom_rows), 3 + len(labor_rows), 3 + len(groups)
+    for r, item in enumerate(drawings, 7):
+        last = "待核价" if holds[item["itemKey"]] else None
+        put(quote, r, [item["itemKey"], str(item["partNo"]), item.get("name", ""),
+            "计入" if item["included"] else "仅参考", item["qtyPerSet" if is_set else "quantity"],
+            *[None] * 8, last, last if item["included"] and is_set else None, last if item["included"] else None,
+            item.get("note", "")], range(7, 17))
+        formula(quote, f"R{r}", f'=IF(D{r}="计入",E{r},0)' if is_set else "=0")
+        formula(quote, f"F{r}", f"=R{r}*$B$3" if is_set else f'=IF(D{r}="计入",E{r},0)')
+        formula(quote, f"G{r}", f"=SUMIFS(单图明细BOM!$O$4:$O${d_end},单图明细BOM!$A$4:$A${d_end},A{r})" if bom_rows else "=0")
+        formula(quote, f"I{r}", f"=SUMIFS(单图工艺明细!$G$4:$G${l_end},单图工艺明细!$A$4:$A${l_end},A{r})" if labor_rows else "=0")
+        for col, expression in {"H": f"G{r}*$D$3", "J": f"I{r}*$F$3", "K": f"SUM(G{r}:J{r})",
+                                "L": f"K{r}/(1-$H$3)", "M": f"L{r}*$J$3"}.items():
+            formula(quote, f"{col}{r}", f"={expression}")
+        if not last:
+            formula(quote, f"N{r}", f"=ROUND(L{r}+M{r},2)")
+            if is_set:
+                formula(quote, f"O{r}", f"=ROUND(N{r}*R{r},2)")
+            formula(quote, f"P{r}", f"=ROUND(N{r}*F{r},2)")
+
+    total = q_end + 1
+    quote[f"A{total}"] = "整套合计" if is_set else "整单合计"
+    formula(quote, f"F{total}", f"=SUM(F7:F{q_end})" if drawings else "=0")
+    if not is_set:
+        formula(quote, "B3", f"=F{total}")
+    for col in "GI":
+        formula(quote, f"{col}{total}", f"=SUMPRODUCT({col}7:{col}{q_end},F7:F{q_end})" if drawings else "=0")
+    if hold:
+        for col in ("NOP" if is_set else "NP"):
+            quote[f"{col}{total}"] = "待核价"
     else:
-        ws1.merge_cells(start_row=tot_r, start_column=1, end_row=tot_r, end_column=2)
-        ws1.cell(row=tot_r, column=1, value="整单合计")
-        style_range(ws1, 1, tot_r, 2, tot_r, font=font_total, fill=fill_highlight, alignment=align_right)
-        ws1.cell(row=tot_r, column=3, value=f"=SUM(C{d_start_r}:C{d_end_r})").number_format = "#,##0"
-        ws1.cell(row=tot_r, column=3).font = font_total
-        ws1.cell(row=tot_r, column=3).fill = fill_highlight
-        ws1.cell(row=tot_r, column=3).alignment = align_right
-        ws1.cell(row=tot_r, column=3).border = border_cell
-        for c_idx in range(4, 11):
-            ws1.cell(row=tot_r, column=c_idx, value="—").alignment = align_center
-            ws1.cell(row=tot_r, column=c_idx).fill = fill_highlight
-            ws1.cell(row=tot_r, column=c_idx).font = font_body
-            ws1.cell(row=tot_r, column=c_idx).border = border_cell
-        ws1.cell(row=tot_r, column=12, value=f"=SUM(L{d_start_r}:L{d_end_r})").number_format = "#,##0.00"
-        ws1.cell(row=tot_r, column=12).font = font_total
-        ws1.cell(row=tot_r, column=12).fill = fill_highlight
-        ws1.cell(row=tot_r, column=12).alignment = align_right
-        ws1.cell(row=tot_r, column=12).border = border_cell
-        ws1.cell(row=tot_r, column=11, value=f"=ROUND(L{tot_r}/C{tot_r}, 2)").number_format = "0.00"
-        ws1.cell(row=tot_r, column=11).font = font_total
-        ws1.cell(row=tot_r, column=11).fill = fill_highlight
-        ws1.cell(row=tot_r, column=11).alignment = align_right
-        ws1.cell(row=tot_r, column=11).border = border_cell
-    ws1.cell(row=tot_r, column=13, value="🤖 AI完整含税含运费合计（含可选附加见下行）" if extra_fee else "🤖 AI完整含税含运费合计").border = border_cell
-    ws1.cell(row=tot_r, column=13).fill = fill_highlight
-    ws1.cell(row=tot_r, column=13).font = font_uv_bold
-    ws1.cell(row=tot_r, column=13).alignment = align_left
-    ws1.row_dimensions[tot_r].height = 26
+        if is_set:
+            formula(quote, f"O{total}", f"=SUM(O7:O{q_end})")
+            formula(quote, f"N{total}", f"=O{total}")
+        base = f"O{total}*$B$3" if is_set else f"SUM(P7:P{q_end})"
+        formula(quote, f"P{total}", f"=ROUND({base},2)+$L$3")
+    if drawings:
+        quote[f"A{total+1}"] = "已核参考小计"
+        formula(quote, f"P{total+1}", f"=SUM(P7:P{q_end})")
+    for r in range(7, total + 2):
+        for col in "NOP":
+            quote[f"{col}{r}"].number_format = "#,##0.00"
+    style_range(quote, 1, total, 18, total, font=font_total, fill=fill_highlight, alignment=align_right)
 
-    # Optional extra fee row
-    ext_r = tot_r + 1
-    ws1.merge_cells(start_row=ext_r, start_column=1, end_row=ext_r, end_column=11)
-    ws1.cell(row=ext_r, column=1, value="含可选附加调机 / 进口运费后整单总价（= 总价 + M3）")
-    style_range(ws1, 1, ext_r, 11, ext_r, font=font_body_bold, fill=fill_label, alignment=align_right)
-    ws1.cell(row=ext_r, column=12, value=f"=L{tot_r}+$M$3").number_format = "#,##0.00"
-    ws1.cell(row=ext_r, column=12).font = font_body_bold
-    ws1.cell(row=ext_r, column=12).fill = fill_label
-    ws1.cell(row=ext_r, column=12).alignment = align_right
-    ws1.cell(row=ext_r, column=12).border = border_cell
-    ws1.cell(row=ext_r, column=13, value="需加收调机/国际快递时在 M3 填入金额").font = font_note
-    ws1.cell(row=ext_r, column=13).fill = fill_label
-    ws1.cell(row=ext_r, column=13).alignment = align_left
-    ws1.cell(row=ext_r, column=13).border = border_cell
-    ws1.row_dimensions[ext_r].height = 22
-
-    # Comparisons
-    batch_cmps = spec.get("batchComparisons", [])
-    if batch_cmps:
-        c_sec_r = ext_r + 2
-        ws1.row_dimensions[ext_r + 1].height = 8
-        ws1.merge_cells(start_row=c_sec_r, start_column=1, end_row=c_sec_r, end_column=13)
-        ws1.cell(row=c_sec_r, column=1, value="二、AI 整单报价敏感性 / 方案参考区间（全公式联动）")
-        style_range(ws1, 1, c_sec_r, 13, c_sec_r, font=font_section, fill=fill_section, alignment=align_left)
-        ws1.row_dimensions[c_sec_r].height = 22
-
-        c_hdr_r = c_sec_r + 1
-        for c1, c2, h_txt in [(1, 3, "价格档位"), (4, 10, "测算口径与假设说明"), (11, 11, "参考含税单价(元)"), (12, 12, "订单参考总价(元)"), (13, 13, "备注")]:
-            if c2 > c1:
-                ws1.merge_cells(start_row=c_hdr_r, start_column=c1, end_row=c_hdr_r, end_column=c2)
-            ws1.cell(row=c_hdr_r, column=c1, value=h_txt)
-            style_range(ws1, c1, c_hdr_r, c2, c_hdr_r, font=font_header, fill=fill_header, alignment=align_center, border=border_header)
-        ws1.row_dimensions[c_hdr_r].height = 24
-
-        for idx_c, cmp in enumerate(batch_cmps):
-            r = c_hdr_r + 1 + idx_c
-            ws1.merge_cells(start_row=r, start_column=1, end_row=r, end_column=3)
-            ws1.merge_cells(start_row=r, start_column=4, end_row=r, end_column=10)
-            ws1.cell(row=r, column=1, value=cmp.get("tier", ""))
-            ws1.cell(row=r, column=4, value=cmp.get("assumption", ""))
-            if cmp.get("useMainTable"):
-                u_expr = f"=K{tot_r}"
-                t_expr = f"=L{tot_r}"
-            else:
-                ms = cmp.get("materialScale", 1)
-                ls = cmp.get("laborScale", 1)
-                if is_set_mode:
-                    u_expr = f"=ROUND((D{tot_r}*{ms}*(1+$D$3)+F{tot_r}*{ls}*(1+$F$3))/(1-$H$3)*(1+$J$3), 2)"
-                    t_expr = f"=ROUND(K{r}*$B$3+{cmp.get('extraFee', 0)}, 2)"
+    comparisons = spec.get("batchComparisons", [])
+    if comparisons:
+        row = total + 3
+        put(quote, row, ["档位", "测算口径", "参考含税套价" if is_set else "参考均价", "订单参考总价", "备注"])
+        style_range(quote, 1, row, 5, row, font=font_header, fill=fill_header, alignment=align_center)
+        for r, comparison in enumerate(comparisons, row + 1):
+            put(quote, r, [comparison.get("tier", ""), comparison.get("assumption", ""),
+                "待核价" if hold else None, "待核价" if hold else None, comparison.get("note", "")])
+            for col in "CD":
+                quote[f"{col}{r}"].number_format = "#,##0.00"
+            if hold:
+                continue
+            if comparison.get("useMainTable"):
+                if is_set:
+                    formula(quote, f"C{r}", f"=N{total}")
                 else:
-                    t_expr = f"=ROUND(L{tot_r}*{ms}+{cmp.get('extraFee', 0)}, 2)"
-                    u_expr = f"=ROUND(L{r}/C{tot_r}, 2)"
-            ws1.cell(row=r, column=11, value=u_expr)
-            ws1.cell(row=r, column=12, value=t_expr)
-            ws1.cell(row=r, column=13, value=cmp.get("note", ""))
-
-            is_mid = bool(cmp.get("useMainTable"))
-            rf = fill_uv if is_mid else (fill_white if idx_c % 2 == 0 else fill_zebra)
-            tf = font_uv_bold if is_mid else font_body_bold
-            style_range(ws1, 1, r, 3, r, font=tf, fill=rf, alignment=align_left)
-            style_range(ws1, 4, r, 10, r, font=font_body, fill=rf, alignment=align_left)
-            style_range(ws1, 11, r, 11, r, font=tf, fill=rf, alignment=align_right)
-            ws1.cell(row=r, column=11).number_format = "0.00"
-            style_range(ws1, 12, r, 12, r, font=tf, fill=rf, alignment=align_right)
-            ws1.cell(row=r, column=12).number_format = "#,##0.00"
-            style_range(ws1, 13, r, 13, r, font=font_body, fill=rf, alignment=align_left)
-            ws1.row_dimensions[r].height = 24
-
-    for idx, w in enumerate(ws1_widths, 1):
-        ws1.column_dimensions[get_column_letter(idx)].width = w
-    ws1.freeze_panes = "A4"
-    setup_print(ws1, landscape=True, fit_height=1)
-
-    # -----------------------------------------------------------------------
-    # Sheet 2: 整套汇总BOM (15 cols A..O with Source Channel / Confidence / Basis)
-    # -----------------------------------------------------------------------
-    ws2 = wb.create_sheet("整套汇总BOM")
-    ws2_widths = [6, 15, 44, 11, 18, 7, 13, 13, 15, 16, 20, 26, 19, 38, 16]
-    ws2.merge_cells("A1:O1")
-    ws2["A1"] = f"{spec.get('title', '整套物料汇总 BOM')} — 物料汇总 BOM（含价格来源与置信度）"
-    style_range(ws2, 1, 1, 15, 1, font=font_title, fill=fill_title, alignment=align_center)
-    ws2.row_dimensions[1].height = 30
-    excluded_pnos = sorted({d["partNo"] for d in drawings if d.get("excludeFromSummaryBom")})
-    excluded_set = set(excluded_pnos)
-    excl_criteria = "".join(f', 单图明细BOM!$A$4:$A${last_bom_row}, "<>{ep}"' for ep in excluded_pnos)
-
-    ws2.merge_cells("A2:O2")
-    excl_note = f"（已自动隔离旧版/参考图号 {'、'.join(excluded_pnos)} 防止重复统计）" if excluded_pnos else ""
-    ws2["A2"] = f"说明：净用量、建议下料量与材料费小计均通过 SUMIFS 自动汇总自「单图明细BOM」{excl_note}；L~N 列标明单价来源、置信度等级（A级浅绿/B级浅蓝/C级琥珀黄）及行情区间。"
-    style_range(ws2, 1, 2, 15, 2, font=font_label, fill=fill_label, alignment=align_left)
-    ws2.row_dimensions[2].height = 24
-
-    s_bom_hdrs = [
-        "序号", "物料类别", "规格型号 / 描述", "指定品牌", "颜色/线芯分配",
-        "单位", "净用量合计", "建议下料合计", "AI含税单价(元)", "材料费小计(元)",
-        "适用图号", "数据来源渠道", "来源置信度", "行情区间与定价依据", "工程/采购核对"
-    ]
-    for idx, text in enumerate(s_bom_hdrs, 1):
-        c = ws2.cell(row=3, column=idx, value=text)
-        c.font = font_header
-        c.fill = fill_header
-        c.alignment = align_center
-        c.border = border_header
-    ws2.row_dimensions[3].height = 26
-
-    # Preserve unique order of specs (excluding superseded/reference drawings)
-    unique_specs: list[dict[str, Any]] = []
-    seen_spec_map: dict[str, dict[str, Any]] = {}
-    for pno, _pname, _dims, b in flat_bom:
-        if pno in excluded_set:
-            continue
-        key = b["spec"]
-        if key not in seen_spec_map:
-            src_info = infer_material_source_fields(b, pricing_mode, default_query_date)
-            entry = {
-                "category": b.get("category", ""),
-                "spec": key,
-                "brand": b.get("brand", "未指定"),
-                "colorOrCode": b.get("colorOrCode", "—"),
-                "unit": b.get("unit", "PCS"),
-                "unitPrice": b.get("unitPrice"),
-                "style": b.get("style", "normal"),
-                "figs": [pno],
-                **src_info,
-            }
-            seen_spec_map[key] = entry
-            unique_specs.append(entry)
-        elif pno not in seen_spec_map[key]["figs"]:
-            seen_spec_map[key]["figs"].append(pno)
-
-    sb_start_r = 4
-    for idx, u in enumerate(unique_specs):
-        r = sb_start_r + idx
-        rf, tf = row_style_for_tag(u["style"], idx)
-        unit = u["unit"]
-        figs_str = "、".join(f[-3:] if len(f) > 6 else f for f in u["figs"])
-        vals = [
-            idx + 1, u["category"], u["spec"], u["brand"], u["colorOrCode"], unit,
-            f'=SUMIFS(单图明细BOM!$K$4:$K${last_bom_row}, 单图明细BOM!$F$4:$F${last_bom_row}, C{r}{excl_criteria})' if flat_bom else 0,
-            f'=SUMIFS(单图明细BOM!$L$4:$L${last_bom_row}, 单图明细BOM!$F$4:$F${last_bom_row}, C{r}{excl_criteria})' if flat_bom else 0,
-            u["unitPrice"] if pricing_mode == "ai_estimate" else None,
-            f'=SUMIFS(单图明细BOM!$N$4:$N${last_bom_row}, 单图明细BOM!$F$4:$F${last_bom_row}, C{r}{excl_criteria})' if flat_bom else 0,
-            figs_str, u["channel"], u["confidenceLabel"], u["priceRange"], "",
-        ]
-        for c_idx, val in enumerate(vals, 1):
-            c = ws2.cell(row=r, column=c_idx, value=val)
-            c.border = border_cell
-            if c_idx == 13:
-                cf, cfont = confidence_style(u["confidenceLabel"])
-                c.fill, c.font = cf, cfont
+                    formula(quote, f"C{r}", f"=IF(F{total}>0,D{r}/F{total},0)")
+                formula(quote, f"D{r}", f"=P{total}")
+                continue
+            material_scale = to_dec(comparison.get("materialScale", 1))
+            labor_scale = to_dec(comparison.get("laborScale", 1))
+            extra = to_dec(comparison.get("extraFee", 0))
+            parts = [
+                f"ROUND((G{i}*{material_scale}*(1+$D$3)+I{i}*{labor_scale}*(1+$F$3))"
+                f"/(1-$H$3)*(1+$J$3),2)*{'R' if is_set else 'F'}{i}"
+                for i in range(7, q_end + 1)
+            ]
+            amount = "+".join(parts)
+            if is_set:
+                formula(quote, f"C{r}", f"={amount}")
+                formula(quote, f"D{r}", f"=ROUND(C{r}*$B$3,2)+{extra}")
             else:
-                c.fill = fill_input if c_idx == 15 and u["style"] == "normal" else rf
-                c.font = font_body_bold if c_idx in (3, 10) and u["style"] == "normal" else tf
-            if c_idx in (1, 4, 6, 13):
-                c.alignment = align_center
-            elif c_idx in (7, 8, 9, 10):
-                c.alignment = align_right
-            else:
-                c.alignment = align_left
+                formula(quote, f"D{r}", f"=ROUND({amount},2)+{extra}")
+                formula(quote, f"C{r}", f"=IF(F{total}>0,ROUND(D{r}/F{total},2),0)")
 
-            if c_idx in (7, 8):
-                c.number_format = "0.000" if unit == "M" else "0"
-            elif c_idx == 9:
-                c.number_format = "0.00"
-            elif c_idx == 10:
-                c.number_format = "0.0000"
-        ws2.row_dimensions[r].height = estimate_height(
-            [(u["spec"], ws2_widths[2]), (u["channel"], ws2_widths[11]), (u["priceRange"], ws2_widths[13])],
-            min_height=26,
+    for r, (item, row) in enumerate(bom_rows, 4):
+        group = groups.get(batch_material_key(row)) if item["included"] else None
+        put(detail, r, [item["itemKey"], str(item["partNo"]), group["code"] if group else "", None,
+            row.get("itemNo", ""), row.get("category", ""), row.get("spec", ""), row.get("brand", ""),
+            row.get("colorOrCode", ""), row.get("unit", "PCS"), row.get("drawingQty", ""), row.get("netQty", 0),
+            row.get("cutQty", row.get("netQty", 0)), None if group else batch_price(row, pricing),
+            *[None] * 6, row.get("note", "")], range(12, 21))
+        match = f"MATCH(A{r},整套报价汇总!$A$7:$A${q_end},0)"
+        for col, source in [("D", "D"), ("P", "R"), ("Q", "F")]:
+            formula(detail, f"{col}{r}", f"=INDEX(整套报价汇总!${source}$7:${source}${q_end},{match})")
+        if group:
+            price = f"INDEX(整套汇总BOM!$K$4:$K${b_end},MATCH(C{r},整套汇总BOM!$B$4:$B${b_end},0))"
+            formula(detail, f"N{r}", f'=IF(ISBLANK({price}),"",{price})')
+        for col, expression in {"O": f"IF(ISNUMBER(N{r}),M{r}*N{r},0)", "R": f"L{r}*P{r}",
+                                "S": f"M{r}*P{r}", "T": f"M{r}*Q{r}"}.items():
+            formula(detail, f"{col}{r}", f"={expression}")
+
+    audit_materials = []
+    for r, group in enumerate(groups.values(), 4):
+        row = group["row"]
+        price = batch_price(row, pricing)
+        source = infer_material_source_fields(row, pricing, str(spec.get("queryDate", "")))
+        audit_materials.append({**row, **source, "unitPrice": price})
+        put(bom, r, [r - 3, group["code"], row.get("category", ""), row.get("spec", ""),
+            row.get("brand", ""), row.get("colorOrCode", ""), row.get("unit", "PCS"), None, None, None, price,
+            None, "、".join(map(str, group["parts"].values())), source["channel"],
+            source["confidenceLabel"], source["priceRange"], source["reviewAdvice"]], range(8, 13))
+        bom[f"K{r}"].fill = fill_input
+        bom[f"O{r}"].fill, bom[f"O{r}"].font = confidence_style(source["confidenceLabel"])
+        for col, source_col in [("H", "R"), ("I", "S"), ("J", "T")]:
+            formula(bom, f"{col}{r}", f'=SUMIFS(单图明细BOM!${source_col}$4:${source_col}${d_end},'
+                    f'单图明细BOM!$C$4:$C${d_end},B{r},单图明细BOM!$D$4:$D${d_end},"计入")')
+        formula(bom, f"L{r}", f"=IF(ISNUMBER(K{r}),K{r}*{'I' if is_set else 'J'}{r},0)")
+    bom[f"A{b_end + 1}"] = "材料成本合计"
+    formula(bom, f"L{b_end + 1}", f"=SUM(L4:L{b_end})" if groups else "=0")
+
+    for r, (item, row) in enumerate(labor_rows, 4):
+        put(labor, r, [item["itemKey"], str(item["partNo"]), row.get("name", ""), row.get("unit", "点"),
+            row.get("points", 0), row.get("rate"), None, row.get("source", ""), row.get("status", ""),
+            row.get("desc", "")], (6, 7))
+        formula(labor, f"G{r}", f"=E{r}*F{r}")
+    for r, row in enumerate(spec.get("questions", []), 4):
+        put(questions, r, [row.get("id", f"Q{r-3}"), row.get("partNo", ""), row.get("subject", ""),
+            row.get("severity", ""), row.get("finding", row.get("question", "")), row.get("defaultHandling", ""),
+            row.get("question", ""), row.get("answer", "")])
+    for r, row in enumerate(spec.get("auditFindings", []), questions.max_row + 1):
+        put(questions, r, [row.get("id", ""), row.get("partNo", ""), row.get("category", ""),
+            row.get("severity", ""), row.get("finding", row.get("issue", "")), row.get("status", ""),
+            row.get("recommendation", row.get("suggestion", "")), ""])
+    has_sources = bool(spec.get("includePriceSourcesSheet", True))
+    audit_meta = {}
+    if has_sources:
+        audit_meta = build_price_sources_sheet(
+            wb=wb, title=title, material_entries=audit_materials,
+            labor_entries=[row for item, row in labor_rows if item["included"]],
+            params=raw_params, cost_sheet_name=bom.title, mat_start_r=4, mat_end_r=b_end,
+            conf_col="O", cost_col="L", total_mat_cell=f"L{b_end + 1}", pricing_mode=pricing,
         )
-
-    sb_end_r = sb_start_r + len(unique_specs) - 1
-    sb_tot_r = sb_end_r + 1
-    ws2.merge_cells(start_row=sb_tot_r, start_column=1, end_row=sb_tot_r, end_column=9)
-    ws2.cell(row=sb_tot_r, column=1, value="单套/基准材料成本合计 (M)")
-    style_range(ws2, 1, sb_tot_r, 9, sb_tot_r, font=font_total, fill=fill_highlight, alignment=align_right)
-    ws2.cell(row=sb_tot_r, column=10, value=f"=SUM(J{sb_start_r}:J{sb_end_r})" if unique_specs else 0)
-    ws2.cell(row=sb_tot_r, column=10).font = font_total
-    ws2.cell(row=sb_tot_r, column=10).fill = fill_highlight
-    ws2.cell(row=sb_tot_r, column=10).alignment = align_right
-    ws2.cell(row=sb_tot_r, column=10).number_format = "0.0000"
-    ws2.cell(row=sb_tot_r, column=10).border = border_cell
-    ws2.merge_cells(start_row=sb_tot_r, start_column=11, end_row=sb_tot_r, end_column=15)
-    check_sum_expr = (
-        f"SUMIFS(单图明细BOM!$N$4:$N${last_bom_row}{excl_criteria})"
-        if excluded_pnos
-        else f"SUM(单图明细BOM!N4:N{last_bom_row})"
-    )
-    ws2.cell(row=sb_tot_r, column=11, value=f'=IF(ABS(J{sb_tot_r}-{check_sum_expr})<0.0001, "✅ 与「单图明细BOM」有效料号完全一致", "⚠️ 存在差异请核对")')
-    style_range(ws2, 11, sb_tot_r, 15, sb_tot_r, font=font_uv_bold, fill=fill_highlight, alignment=align_left)
-    ws2.row_dimensions[sb_tot_r].height = 26
-
-    for idx, w in enumerate(ws2_widths, 1):
-        ws2.column_dimensions[get_column_letter(idx)].width = w
-    ws2.freeze_panes = "A4"
-    setup_print(ws2, landscape=True, fit_height=1)
-
-    # -----------------------------------------------------------------------
-    # Sheet 3: 单图明细BOM (16 cols A..P)
-    # -----------------------------------------------------------------------
-    ws3 = wb.create_sheet("单图明细BOM")
-    ws3_widths = [15, 24, 22, 6, 10, 44, 10, 18, 7, 10, 11, 11, 13, 14, 15, 36]
-    ws3.merge_cells("A1:P1")
-    ws3["A1"] = f"{spec.get('title', '逐图明细 BOM')} — 单图明细 BOM（共 {len(flat_bom)} 行）"
-    style_range(ws3, 1, 1, 16, 1, font=font_title, fill=fill_title, alignment=align_center)
-    ws3.row_dimensions[1].height = 30
-    ws3.merge_cells("A2:P2")
-    ws3["A2"] = "说明：修改 L 列（建议下料量）或 M 列（含税单价）后，「整套汇总BOM」与「整套报价汇总」自动重算。"
-    style_range(ws3, 1, 2, 16, 2, font=font_label, fill=fill_label, alignment=align_left)
-    ws3.row_dimensions[2].height = 24
-
-    d_bom_hdrs = [
-        "图号/规格号", "产品名称", "图面关键尺寸", "项号", "物料类别",
-        "规格型号 / 描述", "指定品牌", "颜色/分配", "单位", "图纸原标注",
-        "推算净用量", "建议下料量", "AI含税单价(元)", "单项材料费(元)", "来源与状态", "工艺说明与备注"
-    ]
-    for idx, text in enumerate(d_bom_hdrs, 1):
-        c = ws3.cell(row=3, column=idx, value=text)
-        c.font = font_header
-        c.fill = fill_header
-        c.alignment = align_center
-        c.border = border_header
-    ws3.row_dimensions[3].height = 26
-
-    grp_map: dict[str, int] = {}
-    for idx, (pno, pname, dims, b) in enumerate(flat_bom):
-        r = 4 + idx
-        if pno not in grp_map:
-            grp_map[pno] = len(grp_map)
-        grp = grp_map[pno]
-        tag = b.get("style", "normal")
-        unit = b.get("unit", "PCS")
-        rf, tf = row_style_for_tag(tag, grp)
-        unit_p = b.get("unitPrice") if pricing_mode == "ai_estimate" else None
-        vals = [
-            pno, pname, dims, b.get("itemNo", ""), b.get("category", ""),
-            b.get("spec", ""), b.get("brand", "未指定"), b.get("colorOrCode", "—"),
-            unit, b.get("drawingQty", "按需"), b.get("netQty", 0), b.get("cutQty", b.get("netQty", 0)),
-            unit_p, f"=IF(ISNUMBER(M{r}), L{r}*M{r}, 0)", b.get("sourceTag", "图纸BOM"), b.get("note", ""),
-        ]
-        for c_idx, val in enumerate(vals, 1):
-            c = ws3.cell(row=r, column=c_idx, value=val)
-            c.border = border_cell
-            c.fill = fill_uv if c_idx == 13 and tag == "normal" and unit_p is not None else rf
-            c.font = font_uv_bold if c_idx == 13 and tag == "normal" and unit_p is not None else (font_body_bold if c_idx in (6, 14) and tag == "normal" else tf)
-            if c_idx in (1, 4, 5, 7, 9, 10, 15):
-                c.alignment = align_center
-            elif c_idx in (11, 12, 13, 14):
-                c.alignment = align_right
-            else:
-                c.alignment = align_left
-
-            if c_idx in (11, 12):
-                c.number_format = "0.000" if unit == "M" else "0"
-            elif c_idx == 13:
-                c.number_format = "0.00"
-            elif c_idx == 14:
-                c.number_format = "0.0000"
-        ws3.row_dimensions[r].height = estimate_height([(b.get("spec", ""), ws3_widths[5]), (b.get("note", ""), ws3_widths[15])], min_height=22)
-
-    for idx, w in enumerate(ws3_widths, 1):
-        ws3.column_dimensions[get_column_letter(idx)].width = w
-    ws3.freeze_panes = "A4"
-    if flat_bom:
-        ws3.auto_filter.ref = f"A3:P{last_bom_row}"
-    setup_print(ws3, landscape=True, fit_height=0)
-
-    # -----------------------------------------------------------------------
-    # Sheet 4: 单图工艺明细 (10 cols A..J)
-    # -----------------------------------------------------------------------
-    ws4 = wb.create_sheet("单图工艺明细")
-    ws4_widths = [15, 24, 8, 24, 7, 11, 13, 14, 34, 44]
-    ws4.merge_cells("A1:J1")
-    ws4["A1"] = f"{spec.get('title', '逐图工艺明细')} — 单图工艺明细（共 {len(flat_labor)} 行）"
-    style_range(ws4, 1, 1, 10, 1, font=font_title, fill=fill_title, alignment=align_center)
-    ws4.row_dimensions[1].height = 30
-    ws4.merge_cells("A2:J2")
-    ws4["A2"] = "说明：修改 F 列点数或 G 列单价将自动联动更新「整套报价汇总」加工费。"
-    style_range(ws4, 1, 2, 10, 2, font=font_label, fill=fill_label, alignment=align_left)
-    ws4.row_dimensions[2].height = 24
-
-    l_hdrs = ["图号/规格号", "产品名称", "工序号", "工序名称", "单位", "点数/数量", "参考工价(元)", "单项工费(元)", "工价来源", "本图点数计算说明"]
-    for idx, text in enumerate(l_hdrs, 1):
-        c = ws4.cell(row=3, column=idx, value=text)
-        c.font = font_header
-        c.fill = fill_header
-        c.alignment = align_center
-        c.border = border_header
-    ws4.row_dimensions[3].height = 26
-
-    l_grp_map: dict[str, int] = {}
-    for idx, (pno, pname, op) in enumerate(flat_labor):
-        r = 4 + idx
-        if pno not in l_grp_map:
-            l_grp_map[pno] = len(l_grp_map)
-        grp = l_grp_map[pno]
-        is_warn = op.get("status") == "待确认" or "⚠️" in op.get("desc", "")
-        rf = fill_warn if is_warn else (fill_white if grp % 2 == 0 else fill_zebra)
-        tf = font_warn if is_warn else font_body
-        vals = [
-            pno, pname, op.get("seq", idx + 1), op.get("name", ""), op.get("unit", "点"),
-            op.get("points", 0), op.get("rate", 0), f"=F{r}*G{r}", op.get("source", ""), op.get("desc", ""),
-        ]
-        for c_idx, val in enumerate(vals, 1):
-            c = ws4.cell(row=r, column=c_idx, value=val)
-            c.border = border_cell
-            c.fill = fill_input if c_idx in (6, 7) and not is_warn else rf
-            c.font = font_body_bold if c_idx in (4, 8) and not is_warn else tf
-            if c_idx in (1, 3, 5, 9):
-                c.alignment = align_center
-            elif c_idx in (6, 7, 8):
-                c.alignment = align_right
-            else:
-                c.alignment = align_left
-
-            if c_idx == 6:
-                c.number_format = "0"
-            elif c_idx == 7:
-                c.number_format = "0.00"
-            elif c_idx == 8:
-                c.number_format = "0.0000"
-        ws4.row_dimensions[r].height = estimate_height([(op.get("desc", ""), ws4_widths[9])], min_height=21)
-
-    for idx, w in enumerate(ws4_widths, 1):
-        ws4.column_dimensions[get_column_letter(idx)].width = w
-    ws4.freeze_panes = "A4"
-    if flat_labor:
-        ws4.auto_filter.ref = f"A3:J{last_labor_row}"
-    setup_print(ws4, landscape=True, fit_height=0)
-
-    # -----------------------------------------------------------------------
-    # Sheet 5: 待工程确认疑点清单
-    # -----------------------------------------------------------------------
-    ws5 = wb.create_sheet("待工程确认疑点清单")
-    ws5_widths = [8, 22, 18, 42, 32, 38, 28]
-    ws5.merge_cells("A1:G1")
-    ws5["A1"] = f"{spec.get('title', '审图疑点清单')} — 待工程/采购确认事项"
-    style_range(ws5, 1, 1, 7, 1, font=font_title, fill=fill_title, alignment=align_center)
-    ws5.row_dimensions[1].height = 30
-    ws5.merge_cells("A2:G2")
-    ws5["A2"] = "请工程与采购同事逐条核对下述审图疑点与核价口径，并在最后一列填写确认结论。"
-    style_range(ws5, 1, 2, 7, 2, font=font_label, fill=fill_label, alignment=align_left)
-    ws5.row_dimensions[2].height = 24
-
-    q_hdrs = ["编号", "涉及图号", "问题类别", "AI 审图发现与说明", "当前表内默认处理方式", "需要工程/采购确认的问题", "确认结论"]
-    for idx, text in enumerate(q_hdrs, 1):
-        c = ws5.cell(row=3, column=idx, value=text)
-        c.font = font_header
-        c.fill = fill_header
-        c.alignment = align_center
-        c.border = border_header
-    ws5.row_dimensions[3].height = 26
-
-    for idx, q in enumerate(spec.get("questions", [])):
-        r = 4 + idx
-        rf = fill_white if idx % 2 == 0 else fill_zebra
-        vals = [
-            q.get("id", f"Q{idx + 1}"),
-            q.get("partNo", ""),
-            q.get("subject", ""),
-            q.get("finding", q.get("question", "")),
-            q.get("defaultHandling", ""),
-            q.get("question", ""),
-            q.get("answer", ""),
-        ]
-        for c_idx, val in enumerate(vals, 1):
-            c = ws5.cell(row=r, column=c_idx, value=val)
-            c.border = border_cell
-            c.fill = fill_input if c_idx == 7 else (fill_warn if c_idx in (1, 3) and idx < 2 else rf)
-            c.font = font_body_bold if c_idx in (1, 3) else font_body
-            c.alignment = align_center if c_idx == 1 else align_left
-        ws5.row_dimensions[r].height = estimate_height(
-            [(vals[3], ws5_widths[3]), (vals[4], ws5_widths[4]), (vals[5], ws5_widths[5])], min_height=34
-        )
-
-    for idx, w in enumerate(ws5_widths, 1):
-        ws5.column_dimensions[get_column_letter(idx)].width = w
-    ws5.freeze_panes = "A4"
-    setup_print(ws5, landscape=True, fit_height=1)
-
-    # -----------------------------------------------------------------------
-    # Sheet 6: 价格数据来源说明
-    # -----------------------------------------------------------------------
-    has_price_sources_sheet = bool(spec.get("includePriceSourcesSheet", True))
-    src_audit_meta: dict[str, Any] = {}
-    if has_price_sources_sheet:
-        src_audit_meta = build_price_sources_sheet(
-            wb=wb,
-            title=spec.get("title", "整套线束BOM与报价"),
-            material_entries=unique_specs,
-            labor_entries=[op for pno, _pname, op in flat_labor if pno not in excluded_set],
-            params=params,
-            cost_sheet_name="整套汇总BOM",
-            mat_start_r=sb_start_r,
-            mat_end_r=sb_end_r,
-            conf_col="M",
-            cost_col="J",
-            total_mat_cell=f"J{sb_tot_r}",
-            pricing_mode=pricing_mode,
-        )
-
-    # -----------------------------------------------------------------------
-    # Sheet 7: 原始图纸汇总
-    # -----------------------------------------------------------------------
-    embedded_count = 0
-    if spec.get("embedImages", True) and spec.get("sources"):
-        embedded_count = build_images_sheet(
-            wb,
-            "原始图纸汇总",
-            f"原始工程图纸汇总 — {spec.get('title', '')}",
-            spec["sources"],
-            tmp_dir,
-        )
-
-    meta = {
-        "mode": "batch",
-        "expectedImages": embedded_count,
-        "hasPriceSourcesSheet": has_price_sources_sheet,
-        "priceSourceMeta": src_audit_meta,
-        "params": {
-            "quantity": to_dec(global_qty),
-            "materialLossRate": to_dec(m_loss),
-            "processingLossRate": to_dec(p_loss),
-            "marginRate": to_dec(margin),
-            "freightRate": to_dec(freight),
-            "extraFee": to_dec(extra_fee),
-        },
-        "isSetMode": is_set_mode,
-        "drawings": drawings,
-        "pricingMode": pricing_mode,
-        "batchComparisons": batch_cmps,
+    embed = bool(spec.get("embedImages", True))
+    sources = spec.get("sources", [])
+    if embed:
+        build_images_sheet(wb, "原始图纸汇总", f"原始工程图纸汇总 — {title}",
+                           sources, tmp_dir, compress=len(sources) > 8)
+    return wb, {
+        "mode": "batch", "expectedImages": len(sources) if embed else 0, "hasImagesSheet": embed,
+        "hasPriceSourcesSheet": has_sources, "priceSourceMeta": audit_meta,
+        "params": params, "isSetMode": is_set, "drawings": drawings, "pricingMode": pricing,
+        "holdQuote": hold, "holds": holds, "formulaCells": formulas, "groups": groups, "totalRow": total,
     }
-    return wb, meta
 
 
-def verify_workbook(out_path: str, meta: dict[str, Any], *, report: bool = True) -> dict[str, str] | None:
+def verify_batch_workbook(wb, meta, media, report):
+    expected = ["整套报价汇总", "整套汇总BOM", "单图明细BOM", "单图工艺明细", "待工程确认疑点清单"]
+    if meta["hasPriceSourcesSheet"]:
+        expected.append("价格数据来源说明")
+    if meta["hasImagesSheet"]:
+        expected.append("原始图纸汇总")
+    if wb.sheetnames != expected:
+        raise AssertionError(f"Sheet mismatch: {wb.sheetnames} != {expected}")
+    for name, cell, value in meta["formulaCells"]:
+        if wb[name][cell].value != value:
+            raise AssertionError(f"Formula mismatch at {name}!{cell}")
+    # Quantity follows quote input columns F/R; price follows BOM input K.
+    # These input columns never reference the aggregate cost columns.
+    bom = wb["整套汇总BOM"]
+    prices = {}
+    for r, (key, group) in enumerate(meta["groups"].items(), 4):
+        if (not str(bom[f"O{r}"].value).startswith(("A级", "B级", "C级"))
+                or bom[f"B{r}"].value != group["code"] or bom[f"K{r}"].data_type == "f"):
+            raise AssertionError(f"Invalid material data at {bom.title}!{r}")
+        prices[key] = bom[f"K{r}"].value
+    params, is_set, hold = meta["params"], meta["isSetMode"], meta["holdQuote"]
+    quote = wb["整套报价汇总"]
+    r = meta["totalRow"]
+    if hold and any(quote[f"{col}{r}"].value != "待核价" for col in ("NOP" if is_set else "NP")):
+        raise AssertionError("Pending quotation must not display totals")
+    material_total = labor_total = set_price = known_total = Decimal(0)
+    drawings = []
+    for item in meta["drawings"]:
+        included = item["included"]
+        per_set = item["qtyPerSet"] if is_set and included else 0
+        qty = per_set * params["quantity"] if is_set else item["quantity"] if included else 0
+        materials = Decimal(0)
+        for row in item.get("bomItems", []):
+            price = prices[batch_material_key(row)] if included else batch_price(row, meta["pricingMode"])
+            materials += to_dec(row.get("cutQty", row.get("netQty"))) * to_dec(price)
+        labor = sum((to_dec(row.get("points")) * to_dec(row.get("rate"))
+                     for row in item.get("laborItems", [])), Decimal(0))
+        cost = materials * (1 + params["materialLossRate"]) + labor * (1 + params["processingLossRate"])
+        price = round2(cost / (1 - params["marginRate"]) * (1 + params["freightRate"]))
+        item_hold = meta["holds"][item["itemKey"]]
+        amount = None if item_hold else round2(price * qty)
+        material_total += materials * qty
+        labor_total += labor * qty
+        if not item_hold:
+            set_price += round2(price * per_set)
+            known_total += amount
+        drawings.append({
+            "itemKey": item["itemKey"], "partNo": item["partNo"], "included": included,
+            "qtyPerSet": item["qtyPerSet"], "orderQuantity": int(qty),
+            "materialCost": materials, "laborCost": labor, "cost": cost, "holdQuote": item_hold,
+            "unitPrice": None if item_hold else price, "totalPrice": amount,
+        })
+    total = None if hold else round2(set_price * params["quantity"]) if is_set else known_total
+    result = {"unitPrice": set_price if is_set and not hold else None, "totalPrice": total,
+              "totalWithExtra": None if hold else total + params["extraFee"], "totalMaterialCost": material_total,
+              "totalLaborCost": labor_total, "hasHoldItems": hold, "knownSubtotal": known_total, "drawings": drawings}
+    if report:
+        print(f"VERIFY_BATCH_OK: sheets={wb.sheetnames}, drawings={len(drawings)}, total={result['totalWithExtra']}, media={len(media)}")
+    return result
+
+
+def verify_workbook(out_path: str, meta: dict[str, Any], *, report: bool = True) -> dict[str, Any] | None:
     """Read back the saved .xlsx, verify formulas, confidence tags, embedded media, and Decimal totals."""
     wb = openpyxl.load_workbook(out_path, data_only=False)
     p = meta["params"]
@@ -1988,6 +1706,8 @@ def verify_workbook(out_path: str, meta: dict[str, Any], *, report: bool = True)
             im = Image.open(io.BytesIO(zf.read(mname)))
             if im.width <= 0 or im.height <= 0:
                 raise AssertionError(f"Invalid embedded image dimensions in {mname}")
+            if meta['mode'] == 'batch' and len(media) > 8 and (im.format != 'JPEG' or max(im.size) > 2000):
+                raise AssertionError(f'Uncompressed project page: {mname}')
 
     def _assert_price_sources_sheet() -> None:
         if not has_src_sheet:
@@ -2049,68 +1769,8 @@ def verify_workbook(out_path: str, meta: dict[str, Any], *, report: bool = True)
         )
         return totals
 
-    # Batch verification
-    expected_sheets = ["整套报价汇总", "整套汇总BOM", "单图明细BOM", "单图工艺明细", "待工程确认疑点清单"]
-    if has_src_sheet:
-        expected_sheets.append("价格数据来源说明")
-    if meta["expectedImages"]:
-        expected_sheets.append("原始图纸汇总")
-    if wb.sheetnames != expected_sheets:
-        raise AssertionError(f"Sheet mismatch: {wb.sheetnames} != {expected_sheets}")
-
-    ws3 = wb["单图明细BOM"]
-    ws4 = wb["单图工艺明细"]
-    mat_by_pno: dict[str, Decimal] = defaultdict(Decimal)
-    for r in range(4, ws3.max_row + 1):
-        pno = ws3.cell(r, 1).value
-        cut_q = to_dec(ws3.cell(r, 12).value)
-        up = ws3.cell(r, 13).value
-        if up is not None:
-            mat_by_pno[pno] += cut_q * to_dec(up)
-
-    labor_by_pno: dict[str, Decimal] = defaultdict(Decimal)
-    for r in range(4, ws4.max_row + 1):
-        pno = ws4.cell(r, 1).value
-        pts = to_dec(ws4.cell(r, 6).value)
-        rate = to_dec(ws4.cell(r, 7).value)
-        labor_by_pno[pno] += pts * rate
-
-    total_m = Decimal("0")
-    total_p = Decimal("0")
-    total_u_set = Decimal("0")
-    total_amount = Decimal("0")
-    total_qty = Decimal("0")
-    for d in meta["drawings"]:
-        pno = d["partNo"]
-        m_v = mat_by_pno[pno]
-        p_v = labor_by_pno[pno]
-        c_v = m_v * (Decimal("1") + ml_rate) + p_v * (Decimal("1") + pl_rate)
-        s_v = c_v / (Decimal("1") - margin)
-        u_v = round2(s_v * (Decimal("1") + fr_rate))
-        q_v = p["quantity"] if meta["isSetMode"] else to_dec(d.get("quantity", 1))
-        amt_v = round2(u_v * q_v)
-        total_m += m_v
-        total_p += p_v
-        total_u_set += u_v
-        total_amount += amt_v
-        total_qty += q_v
-
-    ws2 = wb["整套汇总BOM"]
-    if ws2.max_row >= 4 and not str(ws2.cell(ws2.max_row, 11).value).startswith("=IF(ABS("):
-        raise AssertionError("Missing consistency check formula on 整套汇总BOM")
-    for r in range(4, ws2.max_row):
-        conf_v = str(ws2.cell(r, 13).value or "")
-        if not (conf_v.startswith("A级") or conf_v.startswith("B级") or conf_v.startswith("C级")):
-            raise AssertionError(f"Invalid confidence tag at 整套汇总BOM!M{r}: {conf_v}")
-
     _assert_price_sources_sheet()
-    conf_str = f"A={src_meta.get('aCount', 0)},B={src_meta.get('bCount', 0)},C={src_meta.get('cCount', 0)}"
-    print(
-        f"VERIFY_BATCH_OK: sheets={wb.sheetnames}, drawings={len(meta['drawings'])}, "
-        f"sumM={total_m:.4f}, sumP={total_p:.4f}, sumU={total_u_set:.2f}, "
-        f"GrandTotal={total_amount:.2f}, GrandTotalWithExtra={total_amount + p['extraFee']:.2f}, "
-        f"media={len(media)}, conf=({conf_str}), laborTypes={src_meta.get('uniqueLaborCount', 0)}"
-    )
+    return verify_batch_workbook(wb, meta, media, report)
 
 
 def main() -> int:

@@ -1,3 +1,5 @@
+import { ProjectBatchPanel } from '@/components/aiQuote/ProjectBatchPanel';
+import { ProjectReview } from '@/components/aiQuote/ProjectReview';
 import { useCallback, useEffect, useRef, useState, type RefObject, type SubmitEvent } from 'react';
 import {
   AlertTriangle,
@@ -55,6 +57,8 @@ import {
   type AiQuoteMaterialUnit,
   type AiQuoteRevisionPayload,
   type ExtendedLaborRateItem,
+  type ProjectRevision, type QuoteProject, type QuoteProjectHistory,
+  PROJECT_STATUS_LABELS, isActiveProject, listQuoteProjects, quoteProjectAction, deleteQuoteProject, downloadQuoteProject,
 } from '@/lib/aiQuote';
 
 const action = 'inline-flex items-center justify-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-medium text-white shadow-xs transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-slate-300';
@@ -304,7 +308,8 @@ function EvidenceBoard({ summary }: { summary: AiQuoteEvidenceSummary }) {
   </section>;
 }
 
-function Review({ job, result, currentTime, downloading, onDownload, userId, onRevised, sidebarCollapsed, onToggleSidebar, onSetSidebarCollapsed }: {
+function Review({ job, result, currentTime, downloading, onDownload, userId, onRevised, sidebarCollapsed, onToggleSidebar, onSetSidebarCollapsed, allowRevision = true, quantityLocked = false }: {
+  allowRevision?: boolean; quantityLocked?: boolean;
   job: AiQuoteJobSummary; result: AiQuoteResult; currentTime: number; downloading: boolean; onDownload: () => void;
   userId: string; onRevised: (next: AiQuoteJobDetail) => void;
   sidebarCollapsed: boolean; onToggleSidebar: () => void; onSetSidebarCollapsed: (collapsed: boolean) => void;
@@ -315,6 +320,7 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
   const findings = result.auditFindings ?? [];
   const unresolvedFindings = findings.filter(finding => !finding.resolved);
   const openRevision = (finding?: AiQuoteAuditFinding) => {
+    if (!allowRevision) return;
     sidebarBeforeRevisionRef.current = sidebarCollapsed;
     onSetSidebarCollapsed(true);
     setSuggestion(finding);
@@ -366,7 +372,7 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
 
   if (editing) {
     return <RevisionEditor userId={userId} jobId={job.id} result={result} suggestion={suggestion}
-      sidebarCollapsed={sidebarCollapsed} onToggleSidebar={onToggleSidebar}
+      sidebarCollapsed={sidebarCollapsed} onToggleSidebar={onToggleSidebar} quantityLocked={quantityLocked}
       onClose={closeRevision} onSaved={next => { onRevised(next); closeRevision(); }} />;
   }
 
@@ -397,7 +403,7 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
             {sidebarCollapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
             {sidebarCollapsed ? '展开资料栏' : '宽屏复核'}
           </button>
-          <button type="button" className={secondary} onClick={() => openRevision()}>
+          <button type="button" className={secondary} disabled={!allowRevision} onClick={() => openRevision()}>
             <Pencil size={15} />在线修订
           </button>
           <button type="button" className={action} disabled={downloading} onClick={onDownload}>
@@ -533,7 +539,7 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
               {finding.evidence && <p className="text-slate-600">依据 · {finding.evidence}</p>}
               {finding.suggestion && <p className="text-slate-600">建议 · {finding.suggestion}</p>}
               {canApply && <div className="flex flex-wrap items-center gap-2">
-                <button type="button" className={secondary} onClick={() => openRevision(finding)}>带入建议修订</button>
+                <button type="button" className={secondary} disabled={!allowRevision} onClick={() => openRevision(finding)}>带入建议修订</button>
                 {priceChanged && <span className="text-xs">建议单价 {formatCurrency(suggestedPrice)}</span>}
                 {qtyChanged && <span className="text-xs">建议用量 {suggestedQty}</span>}
               </div>}
@@ -842,7 +848,8 @@ function serializeRevisionState(draft: AiQuoteRevisionPayload, questionItems: Dr
   });
 }
 
-function RevisionEditor({ jobId, userId, result, suggestion, sidebarCollapsed, onToggleSidebar, onClose, onSaved }: {
+function RevisionEditor({ jobId, userId, result, suggestion, sidebarCollapsed, onToggleSidebar, onClose, onSaved, quantityLocked = false }: {
+  quantityLocked?: boolean;
   suggestion?: AiQuoteAuditFinding;
   jobId: string; userId: string; result: AiQuoteResult;
   sidebarCollapsed: boolean; onToggleSidebar: () => void;
@@ -1048,7 +1055,7 @@ function RevisionEditor({ jobId, userId, result, suggestion, sidebarCollapsed, o
       <fieldset disabled={saving} className="min-w-0 space-y-4">
         <div className="grid gap-3 rounded-xl border border-slate-200 bg-white p-4 shadow-xs sm:grid-cols-2 lg:grid-cols-12">
           <TextField label="产品名称" value={draft.title} required className="sm:col-span-2 lg:col-span-6" onChange={title => setDraft({ ...draft, title })} />
-          <NumberField label="修订订单数量" value={draft.quantity || null} min={1} required className="lg:col-span-3" onChange={quantity => setDraft({ ...draft, quantity: quantity ?? 0 })} />
+          <NumberField label="修订订单数量" value={draft.quantity || null} min={1} disabled={quantityLocked} required className="lg:col-span-3" onChange={quantity => setDraft({ ...draft, quantity: quantity ?? 0 })} />
           <NumberField label="成品长度（mm）" value={draft.lengthMm} min={1} className="lg:col-span-3" onChange={lengthMm => setDraft({ ...draft, lengthMm })} />
         </div>
 
@@ -1503,8 +1510,87 @@ function QuoteWorkspace({ userId }: { userId: string }) {
   const detailRequest = useRef<AbortController | null>(null);
   const actionRequest = useRef<AbortController | null>(null);
 
-  const currentDetail = selectedId ? details[selectedId] : null;
-  const summary = jobs?.find(job => job.id === selectedId);
+  const [batch, setBatch] = useState(false);
+  const [historyFilter, setHistoryFilter] = useState('all');
+  const [projects, setProjects] = useState<QuoteProjectHistory[]>([]);
+  const [projectId, setProjectId] = useState<string | null>(null);
+  const [project, setProject] = useState<QuoteProject | null>(null);
+  const [projectError, setProjectError] = useState('');
+  const [projectBusy, setProjectBusy] = useState(false);
+  const [projectDelete, setProjectDelete] = useState<string | null>(null);
+  const projectActionRequest = useRef<AbortController | null>(null);
+  const activeProject = project?.id === projectId ? project : null;
+
+  const applyProject = useCallback((value: QuoteProject) => {
+    setProject(value);
+    setProjects(rows => [value, ...rows.filter(row => row.id !== value.id)]
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
+  }, []);
+  const refreshProjects = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const list = await listQuoteProjects(userId, signal);
+      if (!signal?.aborted) setProjects(list);
+    } catch (problem) {
+      if (!signal?.aborted) setProjectError(message(problem));
+    }
+  }, [userId]);
+  const readProject = useCallback(async (id: string, signal?: AbortSignal) => {
+    try {
+      const value = await quoteProjectAction(userId, id, 'get-project', {}, signal);
+      if (!signal?.aborted) applyProject(value);
+    } catch (problem) {
+      if (!signal?.aborted) setProjectError(message(problem));
+    }
+  }, [applyProject, userId]);
+
+  const watchProject = !projectBusy && (!activeProject || isActiveProject(activeProject));
+  const watchHistory = projects.some(isActiveProject);
+  useEffect(() => {
+    const controller = new AbortController();
+    const initial = window.setTimeout(() => { void refreshProjects(controller.signal); }, 0);
+    const timer = watchHistory ? window.setInterval(() => void refreshProjects(controller.signal), 2500) : undefined;
+    return () => { controller.abort(); window.clearTimeout(initial); window.clearInterval(timer); };
+  }, [refreshProjects, watchHistory]);
+  useEffect(() => {
+    if (!projectId || !watchProject) return;
+    const controller = new AbortController();
+    const initial = window.setTimeout(() => { void readProject(projectId, controller.signal); }, 0);
+    const timer = window.setInterval(() => void readProject(projectId, controller.signal), 2000);
+    return () => { controller.abort(); window.clearTimeout(initial); window.clearInterval(timer); };
+  }, [projectId, readProject, watchProject]);
+  useEffect(() => () => projectActionRequest.current?.abort(), []);
+
+  function openProject(id: string) {
+    setProjectError('');
+    setSelectedId(null);
+    setProjectId(id);
+    if (id === projectId && !projectActionRequest.current) void readProject(id);
+  }
+
+  async function mutateProject(work: (signal: AbortSignal) => Promise<void>) {
+    if (projectActionRequest.current) return;
+    const controller = new AbortController();
+    projectActionRequest.current = controller;
+    setProjectBusy(true);
+    setProjectError('');
+    try { await work(controller.signal); }
+    catch (problem) { if (!controller.signal.aborted) setProjectError(message(problem)); }
+    finally {
+      projectActionRequest.current = null;
+      if (!controller.signal.aborted) setProjectBusy(false);
+    }
+  }
+
+  function performProject(action: Parameters<typeof quoteProjectAction>[2], params?: Partial<ProjectRevision> & { jobId?: string }) {
+    if (!activeProject) return;
+    void mutateProject(async signal => {
+      const result = await quoteProjectAction(userId, activeProject.id, action, params, signal);
+      if (!signal.aborted) applyProject(result);
+    });
+  }
+
+  const currentDetail = !projectId && selectedId ? details[selectedId] : null;
+  const summary = projectId ? undefined : jobs?.find(job => job.id === selectedId);
   const selected = currentDetail && (!summary || currentDetail.updatedAt > summary.updatedAt) ? currentDetail : summary;
   const summaryStatus = summary?.status;
   const watching = !!(jobs?.some(isActiveAiQuoteJob) || selected && isActiveAiQuoteJob(selected));
@@ -1657,6 +1743,7 @@ function QuoteWorkspace({ userId }: { userId: string }) {
       if (controller.signal.aborted) return;
       setCurrentTime(Date.now());
       updateJob(job);
+      setProjectId(null);
       setSelectedId(job.id);
       reloadHistory();
     } catch (problem) {
@@ -1676,7 +1763,7 @@ function QuoteWorkspace({ userId }: { userId: string }) {
 
   const canReduceReasoningEffort = [reasoningEffort, selected?.reasoningEffort]
     .some(effort => effort === 'high' || effort === 'xhigh' || effort === 'max');
-  const effectiveSidebarCollapsed = sidebarCollapsed && Boolean(selectedId);
+  const effectiveSidebarCollapsed = sidebarCollapsed && Boolean(selectedId || projectId);
   const missingRequirements = [
     !files.length ? '上传至少 1 份图纸' : null,
   ].filter(Boolean) as string[];
@@ -1690,7 +1777,14 @@ function QuoteWorkspace({ userId }: { userId: string }) {
       <div className={`min-w-0 border-b border-slate-200 bg-white lg:h-full lg:overflow-y-auto lg:border-r lg:border-b-0 ${
         effectiveSidebarCollapsed ? 'lg:hidden' : ''
       }`}>
-        <form ref={quoteForm} className="p-4 sm:p-5" onSubmit={event => {
+        <div className="flex gap-2 border-b p-4" aria-label="拆图方式">
+          <button type="button" className={secondary} aria-pressed={!batch} onClick={() => setBatch(false)}>单品拆图</button>
+          <button type="button" className={secondary} aria-pressed={batch} onClick={() => setBatch(true)}>项目批量</button>
+        </div>
+        <div hidden={!batch}><ProjectBatchPanel userId={userId} onStarted={next => {
+          openProject(next.id); applyProject(next);
+        }} /></div>
+        <form hidden={batch} ref={quoteForm} className="p-4 sm:p-5" onSubmit={event => {
           event.preventDefault();
           void submit(event.currentTarget, reasoningEffort);
         }}>
@@ -1813,11 +1907,41 @@ function QuoteWorkspace({ userId }: { userId: string }) {
               )}
             </div>
             <button type="button" aria-label="刷新历史记录" className="rounded-md p-1.5 text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-800"
-              onClick={() => { void refreshHistory(jobs === null); if (selectedId) void loadDetail(selectedId); }}>
+              onClick={() => { void refreshProjects(); void refreshHistory(jobs === null); if (selectedId) void loadDetail(selectedId); }}>
               <RefreshCw size={15} />
             </button>
           </div>
-          {historyError && (
+          <label className="mt-2 block text-xs">历史类型<select className={field} value={historyFilter}
+            onChange={event => setHistoryFilter(event.target.value)}>
+            <option value="all">全部</option><option value="projects">项目</option><option value="single">单品</option>
+          </select></label>
+          {historyFilter !== 'single' && projects.length > 0 && <ul className="mt-2 space-y-2">
+            {projects.map(row => <li key={row.id} className="rounded-lg border border-slate-200 bg-white p-2">
+              <div className="flex items-start gap-2">
+                <button type="button" className="min-w-0 flex-1 text-left text-sm" disabled={projectBusy}
+                  aria-pressed={projectId === row.id} onClick={() => openProject(row.id)}>
+                  <span className="block truncate font-medium">{row.name}</span>
+                  <span className="block text-xs text-slate-600">项目 · {row.itemCount} 图 · {row.completedCount}/{row.itemCount} 完成 · {PROJECT_STATUS_LABELS[row.status]}</span>
+                  <span className="block text-xs text-slate-500">{row.quantityMode === 'set' ? row.setQuantity + ' 套' : '独立数量'} · {row.modelLabel}
+                    {' · ' + (row.startedAt ? Math.max(0, Math.round((Date.parse(row.finishedAt ?? row.updatedAt) - Date.parse(row.startedAt)) / 1000)) + ' 秒' : '—')}
+                    {' · 修订 ' + row.revisionCount}</span>
+                </button>
+                {!isActiveProject(row) && projectDelete !== row.id && <button type="button" className={secondary} disabled={projectBusy}
+                  aria-label={'删除项目 ' + row.name} onClick={() => setProjectDelete(row.id)}>删除</button>}
+              </div>
+              {projectDelete === row.id && <div className="mt-2 flex gap-2 text-sm">
+                <button type="button" className={secondary} disabled={projectBusy} onClick={() => setProjectDelete(null)}>取消</button>
+                <button type="button" className={secondary} disabled={projectBusy} onClick={() => void mutateProject(async signal => {
+                  await deleteQuoteProject(userId, row.id, signal);
+                  if (signal.aborted) return;
+                  setProjectDelete(null);
+                  setProjects(list => list.filter(item => item.id !== row.id));
+                  setProjectId(id => id === row.id ? null : id);
+                })}>确认删除项目</button>
+              </div>}
+            </li>)}
+          </ul>}
+          {historyFilter !== 'projects' && historyError && (
             <div className="mt-2 flex items-start justify-between gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
               <p role="alert" className="min-w-0 flex-1 leading-5">{historyError}</p>
               <button type="button"
@@ -1825,10 +1949,10 @@ function QuoteWorkspace({ userId }: { userId: string }) {
                 onClick={() => { void refreshHistory(jobs === null); }}>重试</button>
             </div>
           )}
-          {!jobs && !historyError && <p role="status" className="mt-2 text-xs text-slate-500">正在读取历史记录…</p>}
-          {jobs?.length === 0 && <p className="mt-2 text-xs text-slate-500">暂无拆图记录</p>}
+          {historyFilter !== 'projects' && !jobs && !historyError && <p role="status" className="mt-2 text-xs text-slate-500">正在读取历史记录…</p>}
+          {historyFilter !== 'projects' && jobs?.length === 0 && projects.length === 0 && <p className="mt-2 text-xs text-slate-500">暂无拆图记录</p>}
           <ul className="mt-2.5 space-y-2">
-            {jobs?.map(job => {
+            {historyFilter !== 'projects' && jobs?.map(job => {
               const isSelected = job.id === selectedId;
               const confirmingDelete = confirmDeleteId === job.id;
               return <li key={job.id}
@@ -1839,7 +1963,7 @@ function QuoteWorkspace({ userId }: { userId: string }) {
                 }`}>
                 <div className="flex items-center">
                   <button type="button" aria-pressed={isSelected}
-                    onClick={() => { setSelectedId(job.id); setConfirmDeleteId(null); setCurrentTime(Date.now()); }}
+                    onClick={() => { setProjectId(null); setProjectError(''); setSelectedId(job.id); setConfirmDeleteId(null); setCurrentTime(Date.now()); }}
                     className="min-w-0 flex-1 rounded-xl p-3 text-left">
                     <span className="flex items-start justify-between gap-2">
                       <span className="truncate text-sm font-medium text-slate-900" title={job.title}>{job.title}</span>
@@ -1883,7 +2007,25 @@ function QuoteWorkspace({ userId }: { userId: string }) {
       </div>
 
       <section aria-label="拆图结果" className="flex min-w-0 flex-col bg-slate-50/70 lg:h-full lg:overflow-hidden">
-        {detailError && detailError.id === selectedId && (
+        {projectError && <div className="flex gap-2 border-b bg-red-50 p-3 text-sm text-red-700">
+          <p role="alert">{projectError}</p>
+          {projectId && <button type="button" className={secondary} onClick={() => openProject(projectId)}>刷新项目</button>}
+        </div>}
+        {activeProject && <ProjectReview key={activeProject.id} project={activeProject} busy={projectBusy}
+          wide={effectiveSidebarCollapsed} toggleWide={() => setSidebarCollapsed(value => !value)}
+          onCancel={() => performProject('cancel-project')} onStart={() => performProject('start-project')}
+          onRetry={jobId => performProject(jobId ? 'retry-project-item' : 'retry-project-failed', { jobId })}
+          onRebuild={() => performProject('rebuild-project-workbook')}
+          onRevise={payload => performProject('revise-project-prices', payload)}
+          onRemove={jobId => performProject('remove-project-item', { jobId })}
+          onDownload={() => void mutateProject(signal => downloadQuoteProject(userId, activeProject, signal))}
+          renderItem={item => item.result && <Review key={item.id} job={{ ...item, status: 'completed', stage: 'completed' }}
+            result={item.result} currentTime={currentTime} userId={userId} sidebarCollapsed={effectiveSidebarCollapsed}
+            onToggleSidebar={() => setSidebarCollapsed(value => !value)} onSetSidebarCollapsed={setSidebarCollapsed}
+            downloading={projectBusy} allowRevision={!isActiveProject(activeProject)} quantityLocked={activeProject.quantityMode === 'set'}
+            onDownload={() => void mutateProject(signal => downloadAiQuoteWorkbook(userId, { ...item, status: 'completed', stage: 'completed' }, signal))}
+            onRevised={() => { void readProject(activeProject.id); }} />} />}
+        {!projectId && detailError && detailError.id === selectedId && (
           <div className="flex flex-wrap items-center gap-3 border-b border-red-200 bg-red-50 px-5 py-3 text-sm">
             <p role="alert" className="text-red-700">{detailError.message}</p>
             {selectedId && detailError.source === 'read' && (
@@ -1947,7 +2089,7 @@ function QuoteWorkspace({ userId }: { userId: string }) {
             </p>
           </div>
         )}
-        {!selectedId && (
+        {!projectId && !selectedId && (
           <div className="flex min-h-72 flex-1 flex-col items-center justify-center p-6">
             <div className="w-full max-w-xl rounded-2xl border border-slate-200/90 bg-white p-6 text-center shadow-xs sm:p-8">
               <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl border border-blue-100 bg-blue-50/70 text-blue-600">

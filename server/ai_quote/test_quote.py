@@ -219,6 +219,180 @@ class QuoteTest(TestCase):
                           for index, row in enumerate(result['labor'])],
                 'questions': result['questions'], **changes}
 
+    def project_action(self, action, project_id=None, token='test', **data):
+        if project_id:
+            data['projectId'] = project_id
+        response = self.post_json({'action': action, **data}, token=token)
+        return response
+
+    def project_upload(self, project_id, index, token='test', **data):
+        return self.client.post('/api/ai-quote', headers={'Authorization': f'Bearer {token}'}, data={
+            'drawings': [image()], 'projectId': project_id, 'clientItemId': f'item-{index}',
+            'itemOrder': str(index), 'partNo': f'04{48+index}', **data,
+        })
+
+    def test_project_combined_demand_revisions_and_workbook(self):
+        self.result['bomItems'] = [
+            {**self.result['bomItems'][0], 'spec': spec, 'unit': 'PCS', 'netQty': qty, 'cutQty': qty, 'unitPrice': 1}
+            for spec, qty in [('XT30(2+2)-F.G.B', 2), ('503948051', 4)]
+        ]
+        project = self.project_action('create-project', name='七轴臂', modelKey='gpt')
+        self.assertEqual(project.status_code, 201, project.json)
+        self.assertEqual((project.json['quantityMode'], project.json['setQuantity'], project.json['reasoningEffort']),
+                         ('set', 100, 'high'))
+        project_id = project.json['id']
+        jobs = [self.project_upload(project_id, index) for index in range(1, 9)]
+        self.assertEqual([row.status_code for row in jobs], [201] * 8, [row.json for row in jobs])
+        ids = [row.json['id'] for row in jobs]
+        duplicate = self.project_upload(project_id, 1)
+        self.assertEqual((duplicate.status_code, duplicate.json['id']), (200, ids[0]))
+        self.assertEqual(self.project_action('get-project', project_id, token='other').status_code, 404)
+        self.assertEqual(self.project_upload(project_id, 9, token='other').status_code, 404)
+        self.assertEqual(self.post_json({'action': 'get', 'jobId': ids[0]}, token='other').status_code, 404)
+        self.assertEqual(self.post_json({'action': 'get-project', 'projectId': project_id}, query='x').status_code, 400)
+        with patch.object(web_search, 'search_materials', return_value=({}, web_search.search_meta('no_results'))) as search:
+            started = self.project_action('start-project', project_id)
+            self.assertEqual(started.status_code, 202, started.json)
+            self.assertTrue(self.store.wait_for_idle(25))
+        search.assert_called_once()
+        self.assertEqual([row['orderDemand'] for row in search.call_args.args[0]], [1600, 3200])
+        current = self.project_action('get-project', project_id).json
+        self.assertEqual(current['status'], 'completed', current['error'])
+        self.assertEqual(self.post_json({'action': 'list'}).json['jobs'], [])
+        self.assertEqual([float(row['orderQty']) for row in current['aggregatedBom']], [1600, 3200])
+
+        def revise(project, **data):
+            response = self.project_action('revise-project-prices', project_id,
+                                           expectedRevision=project['revisionCount'], **data)
+            self.assertEqual(response.status_code, 200, response.json)
+            return response.json
+
+        current = revise(current, itemSettings=[{'jobId': ids[5], 'included': False}])
+        self.assertEqual([float(row['orderQty']) for row in current['aggregatedBom']], [1400, 2800])
+        current = revise(current, itemSettings=[{'jobId': ids[5], 'included': True}, {'jobId': ids[0], 'qtyPerSet': 2}])
+        self.assertEqual([float(row['orderQty']) for row in current['aggregatedBom']], [1800, 3600])
+        current = revise(current, quantityMode='independent', itemSettings=[
+            {'jobId': job_id, 'included': index < 2, 'quantity': 20 if index == 0 else 30}
+            for index, job_id in enumerate(ids)])
+        self.assertIsNone(current['summary']['totals']['unitPrice'])
+        self.assertEqual([float(row['orderQty']) for row in current['aggregatedBom']], [100, 200])
+        key = current['aggregatedBom'][0]['materialKey']
+        before = float(current['summary']['totals']['totalMaterialCost'])
+        old = current
+        current = revise(current, updates=[{'materialKey': key, 'unitPrice': 2}])
+        self.assertEqual(float(current['summary']['totals']['totalMaterialCost']) - before, 100)
+        self.assertEqual(self.project_action('revise-project-prices', project_id,
+                                            expectedRevision=old['revisionCount']).status_code, 409)
+        child = current['items'][0]
+        response = self.post_json({'action': 'revise', 'jobId': child['id'], **self.draft(child, title='子图已修订')})
+        self.assertEqual(response.status_code, 200, response.json)
+        revised = self.project_action('get-project', project_id).json
+        self.assertGreater(revised['revisionCount'], current['revisionCount'])
+        self.assertEqual(revised['items'][0]['title'], '子图已修订')
+        download = self.project_action('download-project', project_id)
+        self.assertEqual(download.status_code, 200)
+        book = openpyxl.load_workbook(io.BytesIO(download.data))
+        self.assertEqual(len(book.sheetnames), 7)
+        quote, bom, detail = book.worksheets[:3]
+        self.assertIn('SUMIFS', bom['J4'].value)
+        self.assertEqual(bom['K4'].value, 2)
+        self.assertIn('INDEX(整套汇总BOM!$K$', detail['N4'].value)
+        self.assertIn('MATCH(C4', detail['N4'].value)
+        self.assertIn('INDEX(整套报价汇总!$F$', detail['Q4'].value)
+        self.assertIn('IF(D7=', quote['F7'].value)
+        self.assertEqual(self.project_action('download-project', project_id, token='other').status_code, 404)
+
+    def test_project_retry_cancel_quota_and_rollback(self):
+        project_id = self.project_action('create-project', name='恢复', modelKey='gpt', analysisDepth='fast').json['id']
+        first = self.project_upload(project_id, 1, notes='fail-once').json['id']
+        second = self.project_upload(project_id, 2).json['id']
+        extract = pipeline.extract_and_prepare
+
+        def fail_once(pages, notes, *args):
+            if 'fail-once' in notes:
+                raise pipeline.QuoteError('fixture failure')
+            return extract(pages, notes, *args)
+
+        with patch.object(pipeline, 'extract_and_prepare', side_effect=fail_once):
+            self.assertEqual(self.project_action('start-project', project_id).status_code, 202)
+            self.assertTrue(self.store.wait_for_idle(20))
+        partial = self.project_action('get-project', project_id).json
+        self.assertEqual((partial['status'], partial['completedCount']), ('partial_failed', 1), partial)
+        self.assertIsNone(partial['summary']['totals']['totalPrice'])
+        self.assertTrue((self.store.pages / first / 'page-1.png').is_file() or list((self.store.pages / first).glob('*.png')))
+        self.assertEqual(self.project_action('retry-project-item', project_id, jobId=first).status_code, 202)
+        self.assertTrue(self.store.wait_for_idle(20))
+        completed = self.project_action('get-project', project_id).json
+        self.assertEqual(completed['status'], 'completed', completed['error'])
+        self.assertEqual(completed['items'][1]['id'], second)
+        contents = self.project_action('download-project', project_id).data
+        with patch.object(pipeline, 'compile_project', side_effect=ValueError('fixture write failure')):
+            failed = self.project_action('revise-project-prices', project_id,
+                                         expectedRevision=completed['revisionCount'], setQuantity=321)
+        self.assertEqual(failed.status_code, 500)
+        self.assertEqual(self.project_action('get-project', project_id).json, completed)
+        self.assertEqual(self.project_action('download-project', project_id).data, contents)
+
+        active = self.project_action('create-project', name='取消', modelKey='gpt', analysisDepth='fast').json['id']
+        self.project_upload(active, 1)
+        entered, release = Event(), Event()
+
+        def block(*args):
+            entered.set()
+            release.wait(10)
+            pipeline.check_cancelled(args[-1])
+
+        self.store.user_limit = 1
+        with patch.object(pipeline, 'extract_and_prepare', side_effect=block):
+            try:
+                self.assertEqual(self.project_action('start-project', active).status_code, 202)
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(self.submit().status_code, 429)
+                self.assertEqual(self.project_action('delete-project', active).status_code, 409)
+                self.assertEqual(self.project_action('cancel-project', active).json['status'], 'cancelled')
+            finally:
+                release.set()
+            self.assertTrue(self.store.wait_for_idle(20))
+        self.assertEqual(self.project_action('get-project', active).json['items'][0]['status'], 'cancelled')
+
+    def test_project_limit_and_restart_retains_pages(self):
+        project_id = self.project_action('create-project', name='限制', modelKey='gpt').json['id']
+        for index in range(1, 31):
+            uploaded = self.project_upload(project_id, index)
+            self.assertEqual(uploaded.status_code, 201, uploaded.json)
+        self.assertEqual(self.project_upload(project_id, 31).status_code, 400)
+        with self.store.connection() as connection:
+            connection.execute("UPDATE ai_quote_projects SET status='running' WHERE id=?", (project_id,))
+            connection.execute("UPDATE ai_quote_jobs SET status='running' WHERE project_id=?", (project_id,))
+        reset_store(JobStore(self.directory))
+        recovered = self.project_action('get-project', project_id).json
+        self.assertEqual((recovered['status'], recovered['failedCount']), ('failed', 30))
+        self.assertEqual(sum(bool(list((self.directory / 'pages' / item['id']).glob('*.png')))
+                             for item in recovered['items']), 30)
+
+    def test_batch_decimal_independent_price_delta_and_jpeg(self):
+        from decimal import Decimal
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'page.png'
+            Image.new('RGB', (2200, 100), 'white').save(path)
+            materials = [{'spec': 'XT30*', 'unit': 'PCS', 'netQty': 2, 'cutQty': 2, 'unitPrice': 1}]
+            spec = {'mode': 'batch', 'batchSummaryIsSet': False,
+                    'params': dict(materialLossRate=0, processingLossRate=0, marginRate=0, freightRate=0),
+                    'drawings': [{'partNo': '0449*', 'quantity': 20, 'bomItems': materials},
+                                 {'partNo': '0450?', 'quantity': 30, 'bomItems': materials}],
+                    'sources': [{'path': str(path)}] * 9}
+            totals = []
+            for price in (1, 2):
+                materials[0]['unitPrice'] = price
+                book, meta = pipeline.excel.build_batch_workbook(spec, directory)
+                buffer = io.BytesIO()
+                book.save(buffer)
+                with patch('builtins.print') as report:
+                    totals.append(pipeline.excel.verify_workbook(buffer, meta, report=False))
+                report.assert_not_called()
+            self.assertIsNone(totals[1]['unitPrice'])
+            self.assertEqual(totals[1]['totalPrice'] - totals[0]['totalPrice'], Decimal('100.00'))
+
     def test_material_metadata_is_required_in_drawing_schema(self):
         schema = pipeline.Drawing.model_json_schema()['$defs']['Material']
         self.assertCountEqual(schema['required'], schema['properties'])
@@ -965,11 +1139,11 @@ class QuoteTest(TestCase):
                     self.model.assert_called_once()
                     label = f'{name} ({key}-test)'
                     self.assertEqual(result.json['result']['model'], label)
-                    self.assertEqual(result.json['reasoningEffort'], 'medium')
+                    self.assertEqual(result.json['reasoningEffort'], 'high')
                     book = openpyxl.load_workbook(io.BytesIO(self.download(result.json['id']).data))
                     sheet_values = [cell.value for row in book.worksheets[0] for cell in row]
                     self.assertIn(label, sheet_values)
-                    self.assertIn('medium', sheet_values)
+                    self.assertIn('high', sheet_values)
                     self.assertEqual(len(book['原始图纸']._images), 2)
                     self.assertEqual(result.json['result']['labor'][0]['rate'], 0.12)
                     self.assertEqual(result.json['result']['totals'], {'unitPrice': '2.58', 'totalPrice': '258.00'}
@@ -988,7 +1162,7 @@ class QuoteTest(TestCase):
                         self.assertIn('anthropic-version', headers)
                         self.assertIn('bomItems', body['system'])
                         self.assertEqual(body['thinking'], {'type': 'adaptive'})
-                        self.assertEqual(body['output_config'], {'effort': 'medium'})
+                        self.assertEqual(body['output_config'], {'effort': 'high'})
                         self.assertEqual(body['max_tokens'], 24000)
                         content = body['messages'][0]['content']
                         self.assertIn('核对两页', content[0]['text'])
@@ -998,7 +1172,7 @@ class QuoteTest(TestCase):
                             self.assertEqual(block['source']['media_type'], 'image/png')
                             self.assertTrue(base64.b64decode(block['source']['data']).startswith(b'\x89PNG'))
                     else:
-                        self.assertEqual(body['reasoning'], {'effort': 'medium'})
+                        self.assertEqual(body['reasoning'], {'effort': 'high'})
                         self.assertEqual(body['max_output_tokens'], 24000)
                         self.assertTrue(body['text']['format']['strict'])
                         self.assertEqual(len(body['input'][0]['content']), 3)
