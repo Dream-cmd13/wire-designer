@@ -61,8 +61,8 @@ import {
   PROJECT_STATUS_LABELS, isActiveProject, listQuoteProjects, quoteProjectAction, deleteQuoteProject, downloadQuoteProject,
 } from '@/lib/aiQuote';
 import {
-  AI_QUOTE_ACCEPT, MAX_DRAWING_BYTES, SUPPORTED_ARCHIVE_RE,
-  extractDroppedEntries, importAiQuoteSources, isAiQuoteDrawing, type DroppedEntries,
+  AI_QUOTE_ACCEPT, MAX_DRAWING_BYTES,
+  detectProjectImportIntent, extractDroppedEntries, importAiQuoteSources, isAiQuoteDrawing, type DroppedEntries,
 } from '@/lib/aiQuoteFiles';
 
 const action = 'inline-flex items-center justify-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-medium text-white shadow-xs transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-slate-300';
@@ -1735,11 +1735,8 @@ function QuoteWorkspace({ userId }: { userId: string }) {
       const selected = source instanceof Promise ? await source : source;
       if (!selected.files.length && !selected.hasDirectory && !manual) return;
       const next = [...files, ...selected.files];
-      const drawings = selected.files.filter(isAiQuoteDrawing);
-      const nextDrawings = [...files, ...drawings];
-      const total = nextDrawings.reduce((size, file) => size + file.size, 0);
-      if (manual || selected.hasDirectory || next.some(file => SUPPORTED_ARCHIVE_RE.test(file.name)) ||
-          nextDrawings.length > 5 || (nextDrawings.length > 1 && total > MAX_DRAWING_BYTES)) {
+      const projectReason = manual ? null : detectProjectImportIntent(selected.files, selected, files);
+      if (manual || projectReason) {
         const bundle = await importAiQuoteSources(next, selected);
         if (!projectBatch.current) return;
         projectBatch.current.add(bundle, manual ? '已转为项目批量模式。' : '已自动切换为项目批量模式。');
@@ -1747,6 +1744,8 @@ function QuoteWorkspace({ userId }: { userId: string }) {
         setBatch(true);
         return;
       }
+      const drawings = selected.files.filter(isAiQuoteDrawing);
+      const nextDrawings = [...files, ...drawings];
       if (!drawings.length) throw new Error('请选择非空的 PDF、JPG 或 PNG 图纸。');
       const empty = drawings.find(file => !file.size);
       if (empty) throw new Error('图纸「' + empty.name + '」是空文件，请重新选择。');

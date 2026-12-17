@@ -494,6 +494,102 @@ export async function importAiQuoteSources(rawFiles: File[], options: ImportOpti
   return result;
 }
 
+export type ProjectImportReason =
+  | 'archive'
+  | 'directory'
+  | 'file_count'
+  | 'total_size'
+  | 'distinct_part_numbers';
+
+const NON_PART_PREFIXES = new Set([
+  'IMG', 'DSC', 'PXL', 'DCIM', 'PHOTO', 'PIC', 'SCAN', 'PAGE', 'P', 'FIG',
+  'SCREENSHOT', 'WX', 'MMEXPORT', 'TEMP', 'TMP', 'FILE', 'DOC', 'DRAWING',
+  'IMAGE', 'SNAP', 'CAPTURE', 'WECHAT',
+]);
+
+const PAGE_ONLY_RE = /^(?:p(?:age)?[-_.\s]?\d{1,3}|第?\d{1,3}页?|\d{1,3}|(?:正面|背面|反面|细节|局部|附件|附页|大图|小图|全图)\d*)$/i;
+
+function extractDistinctPartCode(fileName: string): string | null {
+  const base = stem(fileName).trim();
+  if (!base) return null;
+
+  const plusIdx = base.indexOf('+');
+  if (plusIdx > 0) {
+    const partNo = base.slice(0, plusIdx).trim();
+    const rest = base.slice(plusIdx + 1).trim();
+    if (partNo.length >= 3 && rest.length >= 1 && !PAGE_ONLY_RE.test(partNo)) {
+      return partNo.toUpperCase();
+    }
+  }
+
+  const numericMatch = base.match(/^(\d{6,})(?:[-_.\s]+|(?=[\u4e00-\u9fff]))(.+)$/);
+  if (numericMatch) {
+    const code = numericMatch[1];
+    const rest = numericMatch[2].trim();
+    if (!/^20[12]\d(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])/.test(code) && rest.length >= 1 && !PAGE_ONLY_RE.test(rest)) {
+      return code;
+    }
+  }
+
+  const alphaCodeMatch = base.match(/^([A-Za-z]{1,6}(?:[-_][A-Za-z0-9]{2,}|\d{3,}))(?:[-_.\s]+|(?=[\u4e00-\u9fff]))(.+)$/);
+  if (alphaCodeMatch) {
+    const code = alphaCodeMatch[1];
+    const rest = alphaCodeMatch[2].trim();
+    const prefix = code.match(/^[A-Za-z]+/)?.[0].toUpperCase() ?? '';
+    if (!NON_PART_PREFIXES.has(prefix) && /\d/.test(code) && rest.length >= 1 && !PAGE_ONLY_RE.test(rest)) {
+      return code.toUpperCase();
+    }
+  }
+
+  return null;
+}
+
+export function detectProjectImportIntent(
+  rawFiles: File[],
+  options: Pick<ImportOptions, 'hasDirectory'> = {},
+  existingFiles: File[] = [],
+): ProjectImportReason | null {
+  if (options.hasDirectory || rawFiles.some(file => /[\\/]/.test(filePath(file)))) {
+    return 'directory';
+  }
+  const combined = [...existingFiles, ...rawFiles];
+  if (combined.some(file => SUPPORTED_ARCHIVE_RE.test(file.name))) {
+    return 'archive';
+  }
+  const drawings = combined.filter(isAiQuoteDrawing);
+  if (drawings.length > 5) {
+    return 'file_count';
+  }
+  const totalBytes = drawings.reduce((sum, file) => sum + file.size, 0);
+  if (drawings.length > 1 && totalBytes > MAX_DRAWING_BYTES) {
+    return 'total_size';
+  }
+  if (drawings.length >= 2) {
+    const partCodes = drawings
+      .map(file => extractDistinctPartCode(file.name))
+      .filter((code): code is string => Boolean(code));
+    if (partCodes.length >= 2 && new Set(partCodes).size >= 2) {
+      return 'distinct_part_numbers';
+    }
+  }
+  return null;
+}
+
+export function projectImportReasonText(reason: ProjectImportReason): string {
+  switch (reason) {
+    case 'archive':
+      return '检测到压缩包';
+    case 'directory':
+      return '检测到文件夹';
+    case 'file_count':
+      return '检测到超过 5 份图纸';
+    case 'total_size':
+      return '检测到多份图纸总大小超过 20 MB';
+    case 'distinct_part_numbers':
+      return '检测到多款不同图号子图';
+  }
+}
+
 export function drawingImportMessage(bundle: ImportedDrawingBundle) {
   const details = [
     bundle.suggestedProjectName && (bundle.archiveCount > 0 || bundle.skippedCount > 0) ? '来自「' + bundle.suggestedProjectName + '」' : '',

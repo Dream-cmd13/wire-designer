@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { strToU8, zipSync } from 'fflate';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import {
@@ -354,5 +355,123 @@ describe('AiBomPage 页面交互', () => {
         }),
       );
     });
+  });
+
+  it('在单图模式拖入压缩包（即使 ≤5 张）自动切换至整套项目并支持去重与清空列表', async () => {
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      const parsed = JSON.parse(String(init.body)) as { action: string };
+      if (parsed.action === 'bom-list-jobs') return Response.json({ jobs: [] });
+      if (parsed.action === 'bom-list-projects') return Response.json({ projects: [] });
+      throw new Error(`Unexpected action: ${parsed.action}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<AiBomPage userId="eng-1" />);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+    const archive = new File(
+      [zipSync({
+        '6252141200460+X1电池通讯线.pdf': strToU8('pdf-1'),
+        '6252141200461+3588电源线.pdf': strToU8('pdf-2'),
+      })],
+      '2D图纸-1.zip',
+    );
+    const singleDrop = screen.getByRole('group', { name: '单图纯 BOM 拖放区' });
+    fireEvent.drop(singleDrop, { dataTransfer: { files: [archive] } });
+
+    expect(await screen.findByText(/检测到压缩包，已自动切换至「整套项目」/)).toBeTruthy();
+    expect(screen.getByRole('tab', { name: /整套项目/, selected: true })).toBeTruthy();
+    expect((screen.getByLabelText('项目名称') as HTMLInputElement).value).toBe('2D图纸-1');
+    expect((screen.getByLabelText('子图 P01 图号') as HTMLInputElement).value).toBe('6252141200460');
+    expect((screen.getByLabelText('子图 P02 图号') as HTMLInputElement).value).toBe('6252141200461');
+
+    // 重复拖入同一压缩包应自动去重，不叠加重复行
+    const projectDrop = screen.getByRole('group', { name: '整套项目图纸拖放区' });
+    fireEvent.drop(projectDrop, { dataTransfer: { files: [archive] } });
+    expect(await screen.findByText(/均已在当前列表中，已跳过重复导入/)).toBeTruthy();
+    expect(screen.queryByLabelText('子图 P03 图号')).toBeNull();
+
+    // 追加附件页并支持单个移除
+    const plusPageInputs = document.querySelectorAll('input[type="file"][accept=".pdf,.jpg,.jpeg,.png"]');
+    fireEvent.change(plusPageInputs[0], {
+      target: { files: [new File(['extra'], '附页2.png', { type: 'image/png' })] },
+    });
+    expect(await screen.findByText('附页2.png')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '移除附件 附页2.png' }));
+    expect(screen.queryByText('附页2.png')).toBeNull();
+
+    // 一键清空列表
+    fireEvent.click(screen.getByRole('button', { name: '清空列表' }));
+    expect(screen.queryByLabelText('子图 P01 图号')).toBeNull();
+  });
+
+  it('在单图模式拖入不同图号多图自动切整套项目，普通多页图留在单图且可一键转入项目', async () => {
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      const parsed = JSON.parse(String(init.body)) as { action: string };
+      if (parsed.action === 'bom-list-jobs') return Response.json({ jobs: [] });
+      if (parsed.action === 'bom-list-projects') return Response.json({ projects: [] });
+      throw new Error(`Unexpected action: ${parsed.action}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<AiBomPage userId="eng-1" />);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+    // 普通多页图留在单图模式
+    const singleDrop = screen.getByRole('group', { name: '单图纯 BOM 拖放区' });
+    fireEvent.drop(singleDrop, {
+      dataTransfer: {
+        files: [
+          new File(['p1'], '主控线束-正面.png', { type: 'image/png' }),
+          new File(['p2'], '主控线束-背面.png', { type: 'image/png' }),
+        ],
+      },
+    });
+    expect(await screen.findByText('主控线束-正面.png')).toBeTruthy();
+    expect(screen.getByRole('tab', { name: /单图纯 BOM/, selected: true })).toBeTruthy();
+
+    // 可手动一键转为整套项目
+    fireEvent.click(screen.getByRole('button', { name: /转为整套项目（2 张）/ }));
+    expect(await screen.findByText(/已转为「整套项目」批量模式/)).toBeTruthy();
+    expect(screen.getByRole('tab', { name: /整套项目/, selected: true })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '清空列表' }));
+
+    // 切回单图模式，拖入不同图号的多张图纸 -> 自动切换整套项目
+    fireEvent.click(screen.getByRole('tab', { name: /单图纯 BOM/ }));
+    const dropAgain = screen.getByRole('group', { name: '单图纯 BOM 拖放区' });
+    fireEvent.drop(dropAgain, {
+      dataTransfer: {
+        files: [
+          new File(['a'], '6252141200460+X1电池通讯线.pdf', { type: 'application/pdf' }),
+          new File(['b'], '6252141200461+3588电源线.pdf', { type: 'application/pdf' }),
+        ],
+      },
+    });
+    expect(await screen.findByText(/检测到多款不同图号子图，已自动切换至「整套项目」/)).toBeTruthy();
+    expect(screen.getByRole('tab', { name: /整套项目/, selected: true })).toBeTruthy();
+  });
+
+  it('导入超过 30 张子图时严格拦截并给出错误提示', async () => {
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      const parsed = JSON.parse(String(init.body)) as { action: string };
+      if (parsed.action === 'bom-list-jobs') return Response.json({ jobs: [] });
+      if (parsed.action === 'bom-list-projects') return Response.json({ projects: [] });
+      throw new Error(`Unexpected action: ${parsed.action}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<AiBomPage userId="eng-1" />);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+    const entries = Object.fromEntries(
+      Array.from({ length: 31 }, (_, i) => [`P${String(i + 1).padStart(2, '0')}+线束${i + 1}.pdf`, strToU8(`pdf-${i}`)]),
+    );
+    const oversizedArchive = new File([zipSync(entries)], '超大项目.zip');
+    fireEvent.drop(screen.getByRole('group', { name: '单图纯 BOM 拖放区' }), {
+      dataTransfer: { files: [oversizedArchive] },
+    });
+
+    expect((await screen.findByRole('alert')).textContent).toContain('单项目最多支持 30 张');
+    expect(screen.getByRole('tab', { name: /单图纯 BOM/, selected: true })).toBeTruthy();
   });
 });

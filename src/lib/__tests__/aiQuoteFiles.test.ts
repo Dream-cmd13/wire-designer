@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import createSevenZip from '7z-wasm';
 import { strToU8, zipSync } from 'fflate';
 import { afterEach, expect, it, vi } from 'vitest';
-import { extractDroppedEntries, importAiQuoteSources, MAX_DRAWING_BYTES } from '@/lib/aiQuoteFiles';
+import { detectProjectImportIntent, extractDroppedEntries, importAiQuoteSources, MAX_DRAWING_BYTES, projectImportReasonText } from '@/lib/aiQuoteFiles';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -187,4 +187,56 @@ it('enforces folder depth and entry count, and falls back to the drag file list'
   const file = new File(['drawing'], 'plain.png');
   await expect(extractDroppedEntries({ items: [], files: [file] } as unknown as DataTransfer))
     .resolves.toMatchObject({ files: [file], hasDirectory: false });
+});
+
+it('detects archive, folder, count, size, and distinct part-number project characteristics without false positives', () => {
+  expect(detectProjectImportIntent([zipFile('2D图纸-1.zip', { 'a.pdf': strToU8('x') })])).toBe('archive');
+  expect(detectProjectImportIntent([new File(['x'], 'a.pdf')], { hasDirectory: true })).toBe('directory');
+
+  const folderChild = new File(['x'], 'a.pdf');
+  Object.defineProperty(folderChild, 'webkitRelativePath', { value: '2D图纸-1/a.pdf' });
+  expect(detectProjectImportIntent([folderChild])).toBe('directory');
+
+  const sixDrawings = Array.from({ length: 6 }, (_, i) => new File(['x'], `图纸${i + 1}.pdf`));
+  expect(detectProjectImportIntent(sixDrawings)).toBe('file_count');
+
+  const big1 = new File(['x'], '图1.pdf');
+  const big2 = new File(['x'], '图2.pdf');
+  Object.defineProperty(big1, 'size', { value: 11 * 1024 * 1024 });
+  Object.defineProperty(big2, 'size', { value: 11 * 1024 * 1024 });
+  expect(detectProjectImportIntent([big2], {}, [big1])).toBe('total_size');
+
+  // Distinct part numbers (+ convention and structured engineering prefixes)
+  expect(detectProjectImportIntent([
+    new File(['x'], '6252141200460+X1电池通讯线.pdf'),
+    new File(['x'], '6252141200461+3588电源线.pdf'),
+  ])).toBe('distinct_part_numbers');
+  expect(detectProjectImportIntent([
+    new File(['x'], 'WH-1001_电源线.pdf'),
+    new File(['x'], 'WH-1002_信号线.pdf'),
+  ])).toBe('distinct_part_numbers');
+  expect(projectImportReasonText('archive')).toContain('压缩包');
+  expect(projectImportReasonText('distinct_part_numbers')).toContain('多款不同图号');
+
+  // Non-project multi-page / camera photo drawings stay in single mode
+  expect(detectProjectImportIntent([
+    new File(['x'], '图纸1.pdf'),
+    new File(['x'], '图纸2.pdf'),
+  ])).toBeNull();
+  expect(detectProjectImportIntent([
+    new File(['x'], 'IMG_0001_正面.jpg'),
+    new File(['x'], 'IMG_0002_背面.jpg'),
+  ])).toBeNull();
+  expect(detectProjectImportIntent([
+    new File(['x'], '20261217_正面.jpg'),
+    new File(['x'], '20261218_背面.jpg'),
+  ])).toBeNull();
+  expect(detectProjectImportIntent([
+    new File(['x'], '6252141200460_P1.pdf'),
+    new File(['x'], '6252141200460_P2.pdf'),
+  ])).toBeNull();
+  expect(detectProjectImportIntent([
+    new File(['x'], '主控线束-正面.png'),
+    new File(['x'], '主控线束-背面.png'),
+  ])).toBeNull();
 });

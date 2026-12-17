@@ -4,11 +4,13 @@ import {
   ArrowDown,
   ArrowUp,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Copy,
   Download,
   FileSpreadsheet,
+  FileText,
   FolderOpen,
   Layers,
   LoaderCircle,
@@ -69,11 +71,13 @@ import {
   DRAWING_ACCEPT,
   MAX_DRAWING_BYTES,
   MAX_PROJECT_DRAWINGS,
-  SUPPORTED_ARCHIVE_RE,
   SUPPORTED_DRAWING_RE,
+  detectProjectImportIntent,
   drawingImportMessage,
   extractDroppedEntries,
   importAiQuoteSources,
+  isAiQuoteDrawing,
+  projectImportReasonText,
   type DroppedEntries,
   type ImportedDrawingBundle,
 } from '@/lib/aiQuoteFiles';
@@ -430,6 +434,8 @@ export default function AiBomPage({ userId }: { userId: string }) {
   const [draftGroups, setDraftGroups] = useState<DraftGroup[]>([]);
   const [draftProjectId, setDraftProjectId] = useState<string | null>(null);
   const [projectBusy, setProjectBusy] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [projectFormExpanded, setProjectFormExpanded] = useState(true);
   const [projectProgress, setProjectProgress] = useState('');
   const [projectError, setProjectError] = useState('');
   const [projectNotice, setProjectNotice] = useState('');
@@ -444,7 +450,10 @@ export default function AiBomPage({ userId }: { userId: string }) {
 
   const nextDraftId = useRef(0);
   const selectionSeqRef = useRef(0);
+  const importRequestRef = useRef(false);
+  const draftGroupsRef = useRef<DraftGroup[]>([]);
   const singleFileInputRef = useRef<HTMLInputElement | null>(null);
+  const singleFolderInputRef = useRef<HTMLInputElement | null>(null);
   const projectFileInputRef = useRef<HTMLInputElement | null>(null);
   const projectFolderInputRef = useRef<HTMLInputElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
@@ -559,22 +568,62 @@ export default function AiBomPage({ userId }: { userId: string }) {
     downloadCsvText(`${project.name || '整套项目'}_汇总BOM.csv`, buildProjectAggregatedBomCsv(project));
   }
 
+  function fileSignature(file: File) {
+    return `${file.name}::${file.size}`;
+  }
+
+  function updateDraftGroups(updater: DraftGroup[] | ((prev: DraftGroup[]) => DraftGroup[])) {
+    const next = typeof updater === 'function' ? updater(draftGroupsRef.current) : updater;
+    draftGroupsRef.current = next;
+    setDraftGroups(next);
+  }
+
+  function switchWorkspaceMode(mode: 'single' | 'project') {
+    setWorkspaceMode(mode);
+    setHistoryTab(mode);
+  }
+
   function addDraftBundle(bundle: ImportedDrawingBundle, prefixNotice = '') {
     if (projectBusy || draftProjectId !== null) {
       throw new Error('当前有未完成的草稿上传，请先继续上传或放弃草稿。');
     }
     if (!bundle.files.length) {
-      throw new Error('未找到可导入的 PDF、JPG 或 PNG 图纸。');
+      const skipped = bundle.skippedCount ? `（已跳过 ${bundle.skippedCount} 个非图纸文件）` : '';
+      throw new Error(`未找到可导入的 PDF、JPG 或 PNG 图纸${skipped}。`);
     }
-    const nextCount = draftGroups.length + bundle.files.length;
+    const currentGroups = draftGroupsRef.current;
+    const existingSignatures = new Set(currentGroups.flatMap(group => group.files.map(fileSignature)));
+    const uniqueFiles: File[] = [];
+    let duplicateCount = 0;
+    for (const file of bundle.files) {
+      if (existingSignatures.has(fileSignature(file))) {
+        duplicateCount++;
+      } else {
+        uniqueFiles.push(file);
+      }
+    }
+    if (!uniqueFiles.length) {
+      setProjectError('');
+      setProjectFormExpanded(true);
+      setProjectNotice(
+        [
+          prefixNotice,
+          `所选的 ${duplicateCount} 份图纸均已在当前列表中，已跳过重复导入。`,
+          ...bundle.warnings,
+        ].filter(Boolean).join(' '),
+      );
+      return;
+    }
+    const nextCount = currentGroups.length + uniqueFiles.length;
     if (nextCount > MAX_PROJECT_DRAWINGS) {
       throw new Error(`导入后共 ${nextCount} 张子图，单项目最多支持 ${MAX_PROJECT_DRAWINGS} 张。`);
     }
     setProjectError('');
+    setProjectFormExpanded(true);
     if (!projectOptions.name.trim() && bundle.suggestedProjectName) {
       setProjectOptions(prev => ({ ...prev, name: bundle.suggestedProjectName!.slice(0, 160) }));
     }
-    const added = bundle.files.map(file => {
+    const added = uniqueFiles.map(file => {
       const stem = file.name.replace(/\.[^.]+$/, '');
       const [partNo, ...rest] = stem.split('+');
       return {
@@ -588,44 +637,102 @@ export default function AiBomPage({ userId }: { userId: string }) {
         included: true,
       };
     });
-    setDraftGroups(prev => [...prev, ...added]);
-    setProjectNotice([prefixNotice, drawingImportMessage(bundle), ...bundle.warnings].filter(Boolean).join(' '));
+    updateDraftGroups(prev => [...prev, ...added]);
+    const importSummary = uniqueFiles.length === bundle.files.length
+      ? drawingImportMessage(bundle)
+      : `已新增导入 ${uniqueFiles.length} 份图纸${bundle.suggestedProjectName ? `（来自「${bundle.suggestedProjectName}」）` : ''}。`;
+    const duplicateNote = duplicateCount > 0 ? `已自动跳过 ${duplicateCount} 份列表中已存在的重复图纸。` : '';
+    setProjectNotice([prefixNotice, importSummary, duplicateNote, ...bundle.warnings].filter(Boolean).join(' '));
   }
 
   async function handleSingleImport(read: () => Pick<DroppedEntries, 'files' | 'hasDirectory'> | Promise<DroppedEntries>) {
+    if (importRequestRef.current || singleSubmitting) return;
+    importRequestRef.current = true;
+    setImporting(true);
     setSingleError('');
     setSingleNotice('');
     try {
       const source = await read();
       if (!source.files.length && !source.hasDirectory) return;
-      const isBatchSource = source.hasDirectory || source.files.some(file => SUPPORTED_ARCHIVE_RE.test(file.name));
-      const bundle = await importAiQuoteSources(source.files, source);
-      if (!bundle.files.length) {
+      const projectReason = detectProjectImportIntent(source.files, source, singleFiles);
+      if (projectReason) {
+        const bundle = await importAiQuoteSources([...singleFiles, ...source.files], source);
+        addDraftBundle(bundle, `${projectImportReasonText(projectReason)}，已自动切换至「整套项目」。`);
+        setSingleFiles([]);
+        setSingleError('');
+        setSingleNotice('');
+        switchWorkspaceMode('project');
+        return;
+      }
+      const drawings = source.files.filter(isAiQuoteDrawing);
+      if (!drawings.length) {
         setSingleError('未找到有效的 PDF、JPG 或 PNG 图纸文件。');
         return;
       }
-      if (isBatchSource && bundle.files.length > 5) {
-        addDraftBundle(bundle, '检测到超过 5 份图纸，已自动转入「整套项目」批量队列。');
-        setWorkspaceMode('project');
+      const empty = drawings.find(file => !file.size);
+      if (empty) {
+        setSingleError(`图纸「${empty.name}」是空文件，请重新选择。`);
         return;
       }
-      const next = [...singleFiles, ...bundle.files];
-      if (next.length > 5) {
-        setSingleError('单图任务最多上传 5 份文件；多张子图请切换到「整套项目」。');
+      const oversized = drawings.find(file => file.size > MAX_DRAWING_BYTES);
+      if (oversized) {
+        setSingleError(`图纸「${oversized.name}」超过单份 20 MB 上限。`);
         return;
       }
-      if (next.reduce((sum, file) => sum + file.size, 0) > MAX_DRAWING_BYTES) {
-        setSingleError('文件总大小不能超过 20 MB。');
+      const existingSignatures = new Set(singleFiles.map(fileSignature));
+      const uniqueDrawings: File[] = [];
+      let duplicateCount = 0;
+      for (const file of drawings) {
+        if (existingSignatures.has(fileSignature(file))) {
+          duplicateCount++;
+        } else {
+          existingSignatures.add(fileSignature(file));
+          uniqueDrawings.push(file);
+        }
+      }
+      if (!uniqueDrawings.length) {
+        setSingleNotice(`所选的 ${duplicateCount} 份图纸已在单图列表中，未重复添加。`);
         return;
       }
+      const next = [...singleFiles, ...uniqueDrawings];
+      const skipped = source.files.length - drawings.length;
+      const notes = [
+        `已导入 ${uniqueDrawings.length} 份图纸${skipped ? `（跳过 ${skipped} 个非图纸或隐藏文件）` : ''}。`,
+        duplicateCount > 0 ? `已跳过 ${duplicateCount} 份重复图纸。` : '',
+      ].filter(Boolean).join(' ');
       setSingleFiles(next);
-      setSingleNotice([drawingImportMessage(bundle), ...bundle.warnings].filter(Boolean).join(' '));
+      setSingleNotice(notes);
     } catch (error) {
       setSingleError(errorMessage(error));
+    } finally {
+      importRequestRef.current = false;
+      setImporting(false);
+    }
+  }
+
+  async function handleConvertSingleToProject() {
+    if (!singleFiles.length || importRequestRef.current || singleSubmitting) return;
+    importRequestRef.current = true;
+    setImporting(true);
+    setSingleError('');
+    try {
+      const bundle = await importAiQuoteSources(singleFiles, { hasDirectory: false });
+      addDraftBundle(bundle, '已转为「整套项目」批量模式。');
+      setSingleFiles([]);
+      setSingleNotice('');
+      switchWorkspaceMode('project');
+    } catch (error) {
+      setSingleError(errorMessage(error));
+    } finally {
+      importRequestRef.current = false;
+      setImporting(false);
     }
   }
 
   async function handleProjectImport(read: () => Pick<DroppedEntries, 'files' | 'hasDirectory'> | Promise<DroppedEntries>) {
+    if (projectBusy || draftProjectId !== null || importRequestRef.current) return;
+    importRequestRef.current = true;
+    setImporting(true);
     setProjectError('');
     setProjectNotice('');
     try {
@@ -635,12 +742,15 @@ export default function AiBomPage({ userId }: { userId: string }) {
       addDraftBundle(bundle);
     } catch (error) {
       setProjectError(errorMessage(error));
+    } finally {
+      importRequestRef.current = false;
+      setImporting(false);
     }
   }
 
   async function handleSingleSubmit(event: FormEvent) {
     event.preventDefault();
-    if (!singleFiles.length || singleSubmitting) return;
+    if (!singleFiles.length || singleSubmitting || importing) return;
     setSingleSubmitting(true);
     setSingleError('');
     setActionError('');
@@ -667,7 +777,7 @@ export default function AiBomPage({ userId }: { userId: string }) {
 
   async function handleProjectSubmit(event: FormEvent) {
     event.preventDefault();
-    if (!draftGroups.length || projectBusy) return;
+    if (!draftGroups.length || projectBusy || importing || draftGroups.length > MAX_PROJECT_DRAWINGS) return;
     const trimmedName = projectOptions.name.trim() || `纯BOM项目_${new Date().toISOString().slice(0, 10)}`;
     setProjectBusy(true);
     setProjectError('');
@@ -697,9 +807,10 @@ export default function AiBomPage({ userId }: { userId: string }) {
       setExpandedMaterialKeys(new Set());
       setExpandedChildIds(new Set());
       setDraftProjectId(null);
-      setDraftGroups([]);
+      updateDraftGroups([]);
       setProjectOptions(DEFAULT_PROJECT_OPTIONS);
       setProjectNotice('');
+      setProjectFormExpanded(false);
       setHistoryTab('project');
       void loadHistory();
     } catch (error) {
@@ -722,9 +833,16 @@ export default function AiBomPage({ userId }: { userId: string }) {
       }
     }
     setDraftProjectId(null);
-    setDraftGroups([]);
+    updateDraftGroups([]);
     setProjectNotice('');
     void loadHistory();
+  }
+
+  function handleClearDraftGroups() {
+    if (projectBusy || draftProjectId !== null) return;
+    updateDraftGroups([]);
+    setProjectError('');
+    setProjectNotice('');
   }
 
   async function handleSelectJob(jobId: string) {
@@ -734,7 +852,7 @@ export default function AiBomPage({ userId }: { userId: string }) {
       const detail = await getAiBomJob(userId, jobId);
       if (selectionSeqRef.current !== seq) return;
       setActiveJob(detail);
-      setWorkspaceMode('single');
+      switchWorkspaceMode('single');
     } catch (error) {
       if (selectionSeqRef.current !== seq) return;
       setActionError(errorMessage(error));
@@ -751,7 +869,8 @@ export default function AiBomPage({ userId }: { userId: string }) {
       setProjectViewTab('summary');
       setExpandedMaterialKeys(new Set());
       setExpandedChildIds(new Set());
-      setWorkspaceMode('project');
+      if (draftGroupsRef.current.length === 0) setProjectFormExpanded(false);
+      switchWorkspaceMode('project');
     } catch (error) {
       if (selectionSeqRef.current !== seq) return;
       setActionError(errorMessage(error));
@@ -801,20 +920,27 @@ export default function AiBomPage({ userId }: { userId: string }) {
     try {
       await deleteAiBomProject(userId, projectId);
       setProjects(prev => prev.filter(row => row.id !== projectId));
-      if (activeProject?.id === projectId) setActiveProject(null);
+      if (activeProject?.id === projectId) {
+        setActiveProject(null);
+        setProjectFormExpanded(true);
+      }
     } catch (error) {
       setActionError(errorMessage(error));
     }
   }
 
   function updateDraftGroup(id: string, patch: Partial<DraftGroup>) {
-    setDraftGroups(prev => prev.map(item => (item.id === id ? { ...item, ...patch } : item)));
+    updateDraftGroups(prev => prev.map(item => (item.id === id ? { ...item, ...patch } : item)));
+  }
+
+  function removeDraftGroup(id: string) {
+    updateDraftGroups(prev => prev.filter(row => row.id !== id));
   }
 
   function moveDraftGroup(index: number, delta: -1 | 1) {
     const target = index + delta;
-    if (target < 0 || target >= draftGroups.length) return;
-    setDraftGroups(prev => {
+    if (target < 0 || target >= draftGroupsRef.current.length) return;
+    updateDraftGroups(prev => {
       const next = [...prev];
       [next[index], next[target]] = [next[target], next[index]];
       return next;
@@ -834,6 +960,18 @@ export default function AiBomPage({ userId }: { userId: string }) {
     setProjectError('');
     updateDraftGroup(group.id, { files: next });
   }
+
+  function removeGroupExtraFile(group: DraftGroup, fileIndex: number) {
+    if (fileIndex <= 0 || fileIndex >= group.files.length) return;
+    updateDraftGroup(group.id, { files: group.files.filter((_, idx) => idx !== fileIndex) });
+  }
+
+  const projectLocked = projectBusy || draftProjectId !== null;
+  const isOverProjectLimit = draftGroups.length > MAX_PROJECT_DRAWINGS;
+  const includedDraftCount = draftGroups.filter(item => item.included).length;
+  const allDraftsIncluded = draftGroups.length > 0 && includedDraftCount === draftGroups.length;
+  const singleTotalBytes = singleFiles.reduce((sum, file) => sum + file.size, 0);
+  const showProjectForm = projectFormExpanded || !activeProject || draftGroups.length > 0;
 
   function toggleExpandedMaterial(key: string) {
     setExpandedMaterialKeys(prev => {
@@ -858,7 +996,7 @@ export default function AiBomPage({ userId }: { userId: string }) {
       {/* 左侧历史侧边栏 */}
       <aside
         className={`flex shrink-0 flex-col border-r border-slate-200 bg-white transition-[width] duration-200 ${
-          sidebarOpen ? 'w-72' : 'w-12'
+          sidebarOpen ? 'w-64' : 'w-12'
         }`}
       >
         <div className={`flex h-12 shrink-0 items-center border-b border-slate-200 px-2 ${sidebarOpen ? 'justify-between' : 'justify-center'}`}>
@@ -1009,14 +1147,46 @@ export default function AiBomPage({ userId }: { userId: string }) {
       </aside>
 
       {/* 主工作区 */}
-      <div className="min-w-0 flex-1 overflow-y-auto p-4 sm:p-6">
-        <div className="mx-auto max-w-6xl space-y-5">
+      <div
+        className="min-w-0 flex-1 overflow-y-auto p-4 sm:p-5"
+        onDragOver={event => {
+          const hasFiles = Array.from(event.dataTransfer?.types ?? []).includes('Files')
+            || (event.dataTransfer?.files?.length ?? 0) > 0
+            || Array.from(event.dataTransfer?.items ?? []).some(item => item.kind === 'file');
+          if (!hasFiles) return;
+          event.preventDefault();
+          if (workspaceMode === 'single' && !importing && !singleSubmitting) setSingleDragging(true);
+          if (workspaceMode === 'project' && !importing && !projectLocked) setProjectDragging(true);
+        }}
+        onDragLeave={event => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+            setSingleDragging(false);
+            setProjectDragging(false);
+          }
+        }}
+        onDrop={event => {
+          const hasFiles = Array.from(event.dataTransfer?.types ?? []).includes('Files')
+            || (event.dataTransfer?.files?.length ?? 0) > 0
+            || Array.from(event.dataTransfer?.items ?? []).some(item => item.kind === 'file');
+          if (!hasFiles) return;
+          event.preventDefault();
+          setSingleDragging(false);
+          setProjectDragging(false);
+          if (workspaceMode === 'single') {
+            void handleSingleImport(() => extractDroppedEntries(event.dataTransfer));
+          } else {
+            setProjectFormExpanded(true);
+            void handleProjectImport(() => extractDroppedEntries(event.dataTransfer));
+          }
+        }}
+      >
+        <div className="mx-auto max-w-6xl space-y-4">
           {/* 顶部模式切换 */}
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 shadow-2xs">
-            <div>
+            <div className="min-w-0">
               <h2 className="text-base font-semibold text-slate-900">AI 纯 BOM 拆解工作台</h2>
               <p className="text-xs text-slate-500">
-                仅抽取图纸 BOM 与工程复核疑点（无价格/工价噪音），输出结构与 CRM-AI 联动契约保持一致。
+                仅抽取图纸 BOM 与工程复核疑点（无价格/工价噪音），拖入压缩包或项目特征图纸将自动切换至整套项目。
               </p>
             </div>
             <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-sm" role="tablist">
@@ -1024,25 +1194,39 @@ export default function AiBomPage({ userId }: { userId: string }) {
                 type="button"
                 role="tab"
                 aria-selected={workspaceMode === 'single'}
-                onClick={() => setWorkspaceMode('single')}
-                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition-colors ${
+                disabled={importing}
+                onClick={() => switchWorkspaceMode('single')}
+                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition-colors disabled:opacity-60 ${
                   workspaceMode === 'single' ? 'bg-white text-blue-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 <FileSpreadsheet className="h-4 w-4" />
-                单图纯 BOM
+                <span>单图纯 BOM</span>
+                {singleFiles.length > 0 && (
+                  <span className="rounded-full bg-blue-100 px-1.5 py-0.2 text-[11px] font-semibold tabular-nums text-blue-700">
+                    {singleFiles.length}
+                  </span>
+                )}
               </button>
               <button
                 type="button"
                 role="tab"
                 aria-selected={workspaceMode === 'project'}
-                onClick={() => setWorkspaceMode('project')}
-                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition-colors ${
+                disabled={importing}
+                onClick={() => switchWorkspaceMode('project')}
+                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition-colors disabled:opacity-60 ${
                   workspaceMode === 'project' ? 'bg-white text-blue-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 <Layers className="h-4 w-4" />
-                整套项目（1~30 张子图）
+                <span>整套项目（1~{MAX_PROJECT_DRAWINGS} 张子图）</span>
+                {draftGroups.length > 0 && (
+                  <span className={`rounded-full px-1.5 py-0.2 text-[11px] font-semibold tabular-nums ${
+                    isOverProjectLimit ? 'bg-red-100 text-red-700' : 'bg-blue-100 text-blue-700'
+                  }`}>
+                    {draftGroups.length}
+                  </span>
+                )}
               </button>
             </div>
           </div>
@@ -1062,30 +1246,56 @@ export default function AiBomPage({ userId }: { userId: string }) {
               <form onSubmit={event => void handleSingleSubmit(event)} className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-2xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-sm font-semibold text-slate-900">上传单产品图纸</h3>
-                  <span className="text-xs text-slate-500">支持 PDF / JPG / PNG，1~5 份，合计 ≤ 20 MB、≤ 6 页</span>
+                  <span className="text-xs text-slate-500">支持 PDF / JPG / PNG（1~5 份，合计 ≤ 20 MB、≤ 6 页）</span>
                 </div>
 
                 <div
-                  onDragOver={event => { event.preventDefault(); setSingleDragging(true); }}
-                  onDragLeave={() => setSingleDragging(false)}
+                  role="group"
+                  aria-label="单图纯 BOM 拖放区"
+                  onDragEnter={event => { event.preventDefault(); if (!importing && !singleSubmitting) setSingleDragging(true); }}
+                  onDragOver={event => { event.preventDefault(); if (!importing && !singleSubmitting) setSingleDragging(true); }}
+                  onDragLeave={event => {
+                    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setSingleDragging(false);
+                  }}
                   onDrop={event => {
                     event.preventDefault();
+                    event.stopPropagation();
                     setSingleDragging(false);
                     void handleSingleImport(() => extractDroppedEntries(event.dataTransfer));
                   }}
                   className={`flex flex-col items-center justify-center rounded-xl border-2 border-dashed px-4 py-6 text-center transition-colors ${
-                    singleDragging ? 'border-blue-500 bg-blue-50/70' : 'border-slate-300 bg-slate-50/60 hover:border-slate-400'
+                    singleDragging
+                      ? 'border-blue-500 bg-blue-50/80 ring-2 ring-blue-100'
+                      : 'border-slate-300 bg-slate-50/60 hover:border-blue-300 hover:bg-blue-50/30'
                   }`}
                 >
-                  <UploadCloud className="h-7 w-7 text-blue-500" />
-                  <p className="mt-2 text-sm font-medium text-slate-700">拖拽图纸到此处，或点击选择文件</p>
-                  <button
-                    type="button"
-                    onClick={() => singleFileInputRef.current?.click()}
-                    className={`mt-3 ${secondaryBtn}`}
-                  >
-                    选择图纸文件
-                  </button>
+                  <UploadCloud className={`h-7 w-7 ${singleDragging ? 'text-blue-600' : 'text-blue-500'}`} />
+                  <p className="mt-2 text-sm font-medium text-slate-800">
+                    {singleDragging ? '松开鼠标即可导入（压缩包/项目图纸将自动切至整套项目）' : '拖拽图纸、文件夹或 ZIP / RAR / 7z 压缩包到此处'}
+                  </p>
+                  <p className="mt-1 text-xs text-slate-500">
+                    拖入压缩包、文件夹、超过 5 份或多图号项目图纸时，会自动切换至「整套项目」批量队列
+                  </p>
+                  <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+                    <button
+                      type="button"
+                      disabled={importing || singleSubmitting}
+                      onClick={() => singleFileInputRef.current?.click()}
+                      className={secondaryBtn}
+                    >
+                      <UploadCloud className="h-4 w-4" />
+                      选择图纸/压缩包
+                    </button>
+                    <button
+                      type="button"
+                      disabled={importing || singleSubmitting}
+                      onClick={() => singleFolderInputRef.current?.click()}
+                      className={secondaryBtn}
+                    >
+                      <FolderOpen className="h-4 w-4" />
+                      导入文件夹
+                    </button>
+                  </div>
                   <input
                     ref={singleFileInputRef}
                     type="file"
@@ -1098,24 +1308,97 @@ export default function AiBomPage({ userId }: { userId: string }) {
                       void handleSingleImport(() => ({ files, hasDirectory: false }));
                     }}
                   />
+                  <input
+                    ref={singleFolderInputRef}
+                    type="file"
+                    multiple
+                    {...directoryInputProps}
+                    aria-label="单图导入文件夹"
+                    className="hidden"
+                    onChange={event => {
+                      const files = Array.from(event.target.files ?? []);
+                      event.target.value = '';
+                      if (files.length) void handleSingleImport(() => ({ files, hasDirectory: true }));
+                    }}
+                  />
                 </div>
 
+                {importing && (
+                  <div role="status" className="flex items-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-3.5 py-2.5 text-xs font-medium text-blue-800">
+                    <LoaderCircle className="h-4 w-4 shrink-0 animate-spin" />
+                    <span>正在解析文件夹或解压压缩包，请稍候…</span>
+                  </div>
+                )}
+
+                {singleNotice && (
+                  <div role="status" className="flex items-center justify-between gap-2 rounded-lg border border-blue-200 bg-blue-50/80 px-3.5 py-2 text-xs text-blue-800">
+                    <div className="flex items-center gap-2">
+                      <CheckCircle2 className="h-4 w-4 shrink-0 text-blue-600" />
+                      <span>{singleNotice}</span>
+                    </div>
+                    <button type="button" onClick={() => setSingleNotice('')} aria-label="关闭提示" className="cursor-pointer p-0.5 text-blue-500 hover:text-blue-800">
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                {singleError && (
+                  <div role="alert" className="flex items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-xs text-red-700">
+                    <div className="flex items-center gap-2">
+                      <AlertTriangle className="h-4 w-4 shrink-0 text-red-600" />
+                      <span>{singleError}</span>
+                    </div>
+                    <button type="button" onClick={() => setSingleError('')} aria-label="关闭错误" className="cursor-pointer p-0.5 text-red-500 hover:text-red-800">
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
+
                 {singleFiles.length > 0 && (
-                  <div className="flex flex-wrap gap-2">
-                    {singleFiles.map((file, idx) => (
-                      <span key={`${file.name}-${idx}`} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs text-slate-700">
-                        <span className="max-w-52 truncate font-medium">{file.name}</span>
-                        <span className="text-slate-400">({formatFileSize(file.size)})</span>
+                  <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-medium text-slate-700 tabular-nums">
+                        已选 {singleFiles.length}/5 份 · 合计 {formatFileSize(singleTotalBytes)} / 20 MB
+                      </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {singleFiles.length >= 2 && (
+                          <button
+                            type="button"
+                            disabled={importing || singleSubmitting}
+                            onClick={() => void handleConvertSingleToProject()}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-blue-200 bg-white px-2.5 py-1 font-medium text-blue-700 transition-colors hover:bg-blue-50 disabled:opacity-50"
+                          >
+                            <Layers className="h-3.5 w-3.5" />
+                            转为整套项目（{singleFiles.length} 张）
+                          </button>
+                        )}
                         <button
                           type="button"
-                          onClick={() => setSingleFiles(prev => prev.filter((_, i) => i !== idx))}
-                          aria-label={`移除 ${file.name}`}
-                          className="cursor-pointer text-slate-400 hover:text-red-600"
+                          disabled={importing || singleSubmitting}
+                          onClick={() => { setSingleFiles([]); setSingleNotice(''); setSingleError(''); }}
+                          className="cursor-pointer rounded-md border border-slate-200 bg-white px-2 py-1 text-slate-600 transition-colors hover:bg-red-50 hover:text-red-600 disabled:opacity-50"
                         >
-                          <X className="h-3.5 w-3.5" />
+                          清空
                         </button>
-                      </span>
-                    ))}
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {singleFiles.map((file, idx) => (
+                        <span key={`${file.name}-${idx}`} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-700 shadow-2xs">
+                          <FileText className="h-3.5 w-3.5 shrink-0 text-blue-500" />
+                          <span className="max-w-52 truncate font-medium" title={file.name}>{file.name}</span>
+                          <span className="tabular-nums text-slate-400">({formatFileSize(file.size)})</span>
+                          <button
+                            type="button"
+                            onClick={() => setSingleFiles(prev => prev.filter((_, i) => i !== idx))}
+                            aria-label={`移除 ${file.name}`}
+                            className="cursor-pointer text-slate-400 hover:text-red-600"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
                   </div>
                 )}
 
@@ -1133,51 +1416,51 @@ export default function AiBomPage({ userId }: { userId: string }) {
                   </label>
                 </div>
 
-                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                  <label className="block text-xs font-medium text-slate-700">
-                    主解析模型
-                    <select value={singleModel} onChange={event => setSingleModel(event.target.value as AiBomModelKey)} className={fieldCls}>
-                      {(Object.keys(MODEL_LABELS) as AiBomModelKey[]).map(key => (
-                        <option key={key} value={key}>{MODEL_LABELS[key]}</option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="block text-xs font-medium text-slate-700">
-                    解析深度
-                    <select value={singleDepth} onChange={event => setSingleDepth(event.target.value as AiQuoteDepth)} className={fieldCls}>
-                      {(Object.keys(AI_QUOTE_DEPTH_LABELS) as AiQuoteDepth[]).map(key => (
-                        <option key={key} value={key}>{AI_QUOTE_DEPTH_LABELS[key]}</option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="block text-xs font-medium text-slate-700">
-                    反方复核模型
-                    <select
-                      value={singleCritic}
-                      disabled={singleDepth === 'fast'}
-                      onChange={event => setSingleCritic(event.target.value as AiBomCriticModelKey)}
-                      className={fieldCls}
-                    >
-                      {(Object.keys(CRITIC_LABELS) as AiBomCriticModelKey[]).map(key => (
-                        <option key={key} value={key}>{CRITIC_LABELS[key]}</option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="block text-xs font-medium text-slate-700">
-                    推理强度
-                    <select value={singleEffort} onChange={event => setSingleEffort(event.target.value as AiQuoteReasoningEffort)} className={fieldCls}>
-                      {(Object.keys(AI_QUOTE_REASONING_EFFORT_LABELS) as AiQuoteReasoningEffort[]).map(key => (
-                        <option key={key} value={key}>{AI_QUOTE_REASONING_EFFORT_LABELS[key]}</option>
-                      ))}
-                    </select>
-                  </label>
+                <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3.5">
+                  <div className="mb-2 text-[11px] font-semibold tracking-wide text-slate-500">解析与复核策略</div>
+                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                    <label className="block text-xs font-medium text-slate-700">
+                      主解析模型
+                      <select value={singleModel} onChange={event => setSingleModel(event.target.value as AiBomModelKey)} className={fieldCls}>
+                        {(Object.keys(MODEL_LABELS) as AiBomModelKey[]).map(key => (
+                          <option key={key} value={key}>{MODEL_LABELS[key]}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="block text-xs font-medium text-slate-700">
+                      解析深度
+                      <select value={singleDepth} onChange={event => setSingleDepth(event.target.value as AiQuoteDepth)} className={fieldCls}>
+                        {(Object.keys(AI_QUOTE_DEPTH_LABELS) as AiQuoteDepth[]).map(key => (
+                          <option key={key} value={key}>{AI_QUOTE_DEPTH_LABELS[key]}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="block text-xs font-medium text-slate-700">
+                      反方复核模型
+                      <select
+                        value={singleCritic}
+                        disabled={singleDepth === 'fast'}
+                        onChange={event => setSingleCritic(event.target.value as AiBomCriticModelKey)}
+                        className={fieldCls}
+                      >
+                        {(Object.keys(CRITIC_LABELS) as AiBomCriticModelKey[]).map(key => (
+                          <option key={key} value={key}>{CRITIC_LABELS[key]}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="block text-xs font-medium text-slate-700">
+                      推理强度
+                      <select value={singleEffort} onChange={event => setSingleEffort(event.target.value as AiQuoteReasoningEffort)} className={fieldCls}>
+                        {(Object.keys(AI_QUOTE_REASONING_EFFORT_LABELS) as AiQuoteReasoningEffort[]).map(key => (
+                          <option key={key} value={key}>{AI_QUOTE_REASONING_EFFORT_LABELS[key]}</option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
                 </div>
 
-                {singleNotice && <p className="text-xs text-blue-700">{singleNotice}</p>}
-                {singleError && <p role="alert" className="text-xs text-red-600">{singleError}</p>}
-
                 <div className="flex items-center justify-end gap-2">
-                  <button type="submit" disabled={!singleFiles.length || singleSubmitting} className={primaryBtn}>
+                  <button type="submit" disabled={!singleFiles.length || singleSubmitting || importing} className={primaryBtn}>
                     {singleSubmitting && <LoaderCircle className="h-4 w-4 animate-spin" />}
                     开始纯 BOM 拆解
                   </button>
@@ -1279,31 +1562,110 @@ export default function AiBomPage({ userId }: { userId: string }) {
           {/* 模式二：整套项目纯 BOM（1~30 张子图） */}
           {workspaceMode === 'project' && (
             <>
-              <form onSubmit={event => void handleProjectSubmit(event)} className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-2xs">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h3 className="text-sm font-semibold text-slate-900">新建整套项目纯 BOM（支持 1~30 张子图批量汇总）</h3>
-                    <p className="text-xs text-slate-500">支持直接拖入多张图纸、文件夹或 ZIP/RAR/7z 压缩包，按规格+单位+客供精确汇总整套 BOM。</p>
+              {!showProjectForm ? (
+                <div
+                  role="group"
+                  aria-label="整套项目图纸拖放区"
+                  onDragEnter={event => { event.preventDefault(); if (!projectLocked && !importing) setProjectDragging(true); }}
+                  onDragOver={event => { event.preventDefault(); if (!projectLocked && !importing) setProjectDragging(true); }}
+                  onDragLeave={event => {
+                    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setProjectDragging(false);
+                  }}
+                  onDrop={event => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    setProjectDragging(false);
+                    setProjectFormExpanded(true);
+                    void handleProjectImport(() => extractDroppedEntries(event.dataTransfer));
+                  }}
+                  className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 shadow-2xs transition-colors ${
+                    projectDragging
+                      ? 'border-blue-500 bg-blue-50 ring-2 ring-blue-100'
+                      : 'border-slate-200 bg-white hover:border-blue-300'
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5 text-xs">
+                    <UploadCloud className="h-4 w-4 shrink-0 text-blue-600" />
+                    <span className="font-semibold text-slate-900">新建整套项目纯 BOM</span>
+                    <span className="text-slate-500">直接拖入图纸、文件夹或 ZIP/RAR/7z 压缩包，或展开配置新建</span>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={projectBusy || draftProjectId !== null}
-                      onClick={() => projectFileInputRef.current?.click()}
-                      className={secondaryBtn}
-                    >
-                      <UploadCloud className="h-4 w-4" />
-                      添加图纸/压缩包
-                    </button>
-                    <button
-                      type="button"
-                      disabled={projectBusy || draftProjectId !== null}
-                      onClick={() => projectFolderInputRef.current?.click()}
-                      className={secondaryBtn}
-                    >
-                      <FolderOpen className="h-4 w-4" />
-                      导入文件夹
-                    </button>
+                  <button
+                    type="button"
+                    onClick={() => setProjectFormExpanded(true)}
+                    className={secondaryBtn}
+                  >
+                    展开新建项目
+                  </button>
+                </div>
+              ) : (
+                <form onSubmit={event => void handleProjectSubmit(event)} className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-2xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-semibold text-slate-900">新建整套项目纯 BOM（支持 1~{MAX_PROJECT_DRAWINGS} 张子图批量汇总）</h3>
+                      <p className="text-xs text-slate-500">支持直接拖入多张图纸、文件夹或 ZIP / RAR / 7z 压缩包，按规格+单位+客供精确汇总整套 BOM。</p>
+                    </div>
+                    {activeProject && draftGroups.length === 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setProjectFormExpanded(false)}
+                        className="cursor-pointer rounded-md px-2.5 py-1 text-xs font-medium text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-800"
+                      >
+                        收起表单
+                      </button>
+                    )}
+                  </div>
+
+                  <div
+                    role="group"
+                    aria-label="整套项目图纸拖放区"
+                    onDragEnter={event => { event.preventDefault(); if (!projectLocked && !importing) setProjectDragging(true); }}
+                    onDragOver={event => { event.preventDefault(); if (!projectLocked && !importing) setProjectDragging(true); }}
+                    onDragLeave={event => {
+                      if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setProjectDragging(false);
+                    }}
+                    onDrop={event => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setProjectDragging(false);
+                      void handleProjectImport(() => extractDroppedEntries(event.dataTransfer));
+                    }}
+                    className={`flex flex-col items-center justify-center rounded-xl border-2 border-dashed px-4 py-5 text-center transition-colors ${
+                      projectDragging
+                        ? 'border-blue-500 bg-blue-50/80 ring-2 ring-blue-100'
+                        : 'border-slate-300 bg-slate-50/60 hover:border-blue-300 hover:bg-blue-50/30'
+                    }`}
+                  >
+                    <UploadCloud className={`h-6 w-6 ${projectDragging ? 'text-blue-600' : 'text-blue-500'}`} />
+                    <p className="mt-1.5 text-sm font-medium text-slate-800">
+                      {projectDragging ? '松开鼠标即可导入子图队列' : '拖拽子图 PDF / 图片、文件夹或 ZIP / RAR / 7z 压缩包到此区域'}
+                    </p>
+                    <div className="mt-2.5 flex flex-wrap items-center justify-center gap-2">
+                      <button
+                        type="button"
+                        disabled={projectLocked || importing}
+                        onClick={() => projectFileInputRef.current?.click()}
+                        className={secondaryBtn}
+                      >
+                        <UploadCloud className="h-4 w-4" />
+                        添加图纸/压缩包
+                      </button>
+                      <button
+                        type="button"
+                        disabled={projectLocked || importing}
+                        onClick={() => projectFolderInputRef.current?.click()}
+                        className={secondaryBtn}
+                      >
+                        <FolderOpen className="h-4 w-4" />
+                        导入文件夹
+                      </button>
+                    </div>
+                    <p className="mt-2 text-xs text-slate-500 tabular-nums">
+                      当前已导入{' '}
+                      <strong className={isOverProjectLimit ? 'text-red-600' : 'text-slate-700'}>
+                        {draftGroups.length}/{MAX_PROJECT_DRAWINGS}
+                      </strong>{' '}
+                      张子图 · 自动去重同文件名及大小的重复图纸 · 单张子图最多 5 份、≤ 20 MB
+                    </p>
                     <input
                       ref={projectFileInputRef}
                       type="file"
@@ -1325,290 +1687,417 @@ export default function AiBomPage({ userId }: { userId: string }) {
                       onChange={event => {
                         const files = Array.from(event.target.files ?? []);
                         event.target.value = '';
-                        void handleProjectImport(() => ({ files, hasDirectory: true }));
+                        if (files.length) void handleProjectImport(() => ({ files, hasDirectory: true }));
                       }}
                     />
                   </div>
-                </div>
 
-                <div
-                  onDragOver={event => { event.preventDefault(); setProjectDragging(true); }}
-                  onDragLeave={() => setProjectDragging(false)}
-                  onDrop={event => {
-                    event.preventDefault();
-                    setProjectDragging(false);
-                    void handleProjectImport(() => extractDroppedEntries(event.dataTransfer));
-                  }}
-                  className={`rounded-xl border-2 border-dashed p-4 text-center text-xs transition-colors ${
-                    projectDragging ? 'border-blue-500 bg-blue-50/70 text-blue-700' : 'border-slate-300 bg-slate-50/60 text-slate-500'
-                  }`}
-                >
-                  拖拽子图 PDF/图片/文件夹或压缩包到此区域（当前已导入 {draftGroups.length}/{MAX_PROJECT_DRAWINGS} 张子图）
-                </div>
-
-                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                  <label className="block text-xs font-medium text-slate-700 sm:col-span-2">
-                    项目名称
-                    <input
-                      type="text"
-                      maxLength={160}
-                      disabled={projectBusy || draftProjectId !== null}
-                      value={projectOptions.name}
-                      onChange={event => setProjectOptions(prev => ({ ...prev, name: event.target.value }))}
-                      placeholder="例如：控制柜整套线束"
-                      className={fieldCls}
-                    />
-                  </label>
-                  <label className="block text-xs font-medium text-slate-700">
-                    数量模式
-                    <select
-                      disabled={projectBusy || draftProjectId !== null}
-                      value={projectOptions.quantityMode}
-                      onChange={event => setProjectOptions(prev => ({ ...prev, quantityMode: event.target.value as 'set' | 'independent' }))}
-                      className={fieldCls}
-                    >
-                      <option value="set">按套汇总（整套 BOM）</option>
-                      <option value="independent">各子图独立数量</option>
-                    </select>
-                  </label>
-                  <label className="block text-xs font-medium text-slate-700">
-                    {projectOptions.quantityMode === 'set' ? '订单套数' : '默认套数'}
-                    <input
-                      type="number"
-                      min={1}
-                      max={1000000}
-                      disabled={projectBusy || draftProjectId !== null || projectOptions.quantityMode !== 'set'}
-                      value={projectOptions.setQuantity}
-                      onChange={event => setProjectOptions(prev => ({ ...prev, setQuantity: Math.max(1, Number(event.target.value) || 1) }))}
-                      className={fieldCls}
-                    />
-                  </label>
-                </div>
-
-                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                  <label className="block text-xs font-medium text-slate-700">
-                    主解析模型
-                    <select
-                      disabled={projectBusy || draftProjectId !== null}
-                      value={projectOptions.modelKey}
-                      onChange={event => setProjectOptions(prev => ({ ...prev, modelKey: event.target.value as AiBomModelKey }))}
-                      className={fieldCls}
-                    >
-                      {(Object.keys(MODEL_LABELS) as AiBomModelKey[]).map(key => (
-                        <option key={key} value={key}>{MODEL_LABELS[key]}</option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="block text-xs font-medium text-slate-700">
-                    解析深度
-                    <select
-                      disabled={projectBusy || draftProjectId !== null}
-                      value={projectOptions.analysisDepth}
-                      onChange={event => setProjectOptions(prev => ({ ...prev, analysisDepth: event.target.value as AiQuoteDepth }))}
-                      className={fieldCls}
-                    >
-                      {(Object.keys(AI_QUOTE_DEPTH_LABELS) as AiQuoteDepth[]).map(key => (
-                        <option key={key} value={key}>{AI_QUOTE_DEPTH_LABELS[key]}</option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="block text-xs font-medium text-slate-700">
-                    反方复核模型
-                    <select
-                      disabled={projectBusy || draftProjectId !== null || projectOptions.analysisDepth === 'fast'}
-                      value={projectOptions.criticModelKey}
-                      onChange={event => setProjectOptions(prev => ({ ...prev, criticModelKey: event.target.value as AiBomCriticModelKey }))}
-                      className={fieldCls}
-                    >
-                      {(Object.keys(CRITIC_LABELS) as AiBomCriticModelKey[]).map(key => (
-                        <option key={key} value={key}>{CRITIC_LABELS[key]}</option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="block text-xs font-medium text-slate-700">
-                    推理强度
-                    <select
-                      disabled={projectBusy || draftProjectId !== null}
-                      value={projectOptions.reasoningEffort}
-                      onChange={event => setProjectOptions(prev => ({ ...prev, reasoningEffort: event.target.value as AiQuoteReasoningEffort }))}
-                      className={fieldCls}
-                    >
-                      {(Object.keys(AI_QUOTE_REASONING_EFFORT_LABELS) as AiQuoteReasoningEffort[]).map(key => (
-                        <option key={key} value={key}>{AI_QUOTE_REASONING_EFFORT_LABELS[key]}</option>
-                      ))}
-                    </select>
-                  </label>
-                </div>
-
-                <label className="block text-xs font-medium text-slate-700">
-                  整套公共说明（可选，会随每张子图下发）
-                  <textarea
-                    rows={2}
-                    maxLength={2000}
-                    disabled={projectBusy || draftProjectId !== null}
-                    value={projectOptions.notes}
-                    onChange={event => setProjectOptions(prev => ({ ...prev, notes: event.target.value }))}
-                    placeholder="例如：所有连接器统一按原厂品牌提取，不替换国产…"
-                    className={fieldCls}
-                  />
-                </label>
-
-                {draftGroups.length > 0 && (
-                  <div className="overflow-x-auto rounded-lg border border-slate-200">
-                    <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
-                      <thead className="bg-slate-50 text-slate-600">
-                        <tr>
-                          <th className="px-2.5 py-2 font-semibold">#</th>
-                          <th className="px-2.5 py-2 font-semibold">图号</th>
-                          <th className="px-2.5 py-2 font-semibold">名称</th>
-                          <th className="px-2.5 py-2 font-semibold">文件（可追加）</th>
-                          <th className="px-2.5 py-2 font-semibold">
-                            {projectOptions.quantityMode === 'set' ? '每套条数' : '独立数量'}
-                          </th>
-                          <th className="px-2.5 py-2 font-semibold">计入汇总</th>
-                          <th className="px-2.5 py-2 font-semibold">子图备注</th>
-                          <th className="px-2.5 py-2 font-semibold">操作</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100 bg-white">
-                        {draftGroups.map((group, idx) => (
-                          <tr key={group.id}>
-                            <td className="px-2.5 py-2 font-mono text-slate-500">P{String(idx + 1).padStart(2, '0')}</td>
-                            <td className="px-2.5 py-2">
-                              <input
-                                type="text"
-                                disabled={projectBusy || draftProjectId !== null}
-                                value={group.partNo}
-                                onChange={event => updateDraftGroup(group.id, { partNo: event.target.value })}
-                                className="w-28 rounded border border-slate-300 px-2 py-1 text-xs"
-                              />
-                            </td>
-                            <td className="px-2.5 py-2">
-                              <input
-                                type="text"
-                                disabled={projectBusy || draftProjectId !== null}
-                                value={group.title}
-                                onChange={event => updateDraftGroup(group.id, { title: event.target.value })}
-                                className="w-36 rounded border border-slate-300 px-2 py-1 text-xs"
-                              />
-                            </td>
-                            <td className="px-2.5 py-2">
-                              <div className="flex flex-wrap items-center gap-1">
-                                <span className="max-w-44 truncate text-slate-700" title={group.files.map(f => f.name).join('、')}>
-                                  {group.files.length} 份（{group.files[0]?.name}）
-                                </span>
-                                {!(projectBusy || draftProjectId !== null) && (
-                                  <label className="cursor-pointer rounded border border-slate-200 px-1.5 py-0.5 text-[11px] text-blue-600 hover:bg-blue-50">
-                                    +页
-                                    <input
-                                      type="file"
-                                      multiple
-                                      accept={DRAWING_ACCEPT}
-                                      className="hidden"
-                                      onChange={event => {
-                                        const files = Array.from(event.target.files ?? []);
-                                        event.target.value = '';
-                                        if (files.length) appendGroupFiles(group, files);
-                                      }}
-                                    />
-                                  </label>
-                                )}
-                              </div>
-                            </td>
-                            <td className="px-2.5 py-2">
-                              <input
-                                type="number"
-                                min={1}
-                                max={1000000}
-                                disabled={projectBusy || draftProjectId !== null}
-                                value={projectOptions.quantityMode === 'set' ? group.qtyPerSet : group.quantity}
-                                onChange={event => {
-                                  const num = Math.max(1, Number(event.target.value) || 1);
-                                  updateDraftGroup(
-                                    group.id,
-                                    projectOptions.quantityMode === 'set' ? { qtyPerSet: num } : { quantity: num },
-                                  );
-                                }}
-                                className="w-20 rounded border border-slate-300 px-2 py-1 text-xs"
-                              />
-                            </td>
-                            <td className="px-2.5 py-2 text-center">
-                              <input
-                                type="checkbox"
-                                disabled={projectBusy || draftProjectId !== null}
-                                checked={group.included}
-                                onChange={event => updateDraftGroup(group.id, { included: event.target.checked })}
-                              />
-                            </td>
-                            <td className="px-2.5 py-2">
-                              <input
-                                type="text"
-                                disabled={projectBusy || draftProjectId !== null}
-                                value={group.notes}
-                                onChange={event => updateDraftGroup(group.id, { notes: event.target.value })}
-                                placeholder="可选"
-                                className="w-32 rounded border border-slate-300 px-2 py-1 text-xs"
-                              />
-                            </td>
-                            <td className="whitespace-nowrap px-2.5 py-2">
-                              <div className="inline-flex items-center gap-0.5">
-                                <button
-                                  type="button"
-                                  disabled={projectBusy || draftProjectId !== null || idx === 0}
-                                  onClick={() => moveDraftGroup(idx, -1)}
-                                  className="cursor-pointer rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-30"
-                                  aria-label={`上移子图 ${group.partNo}`}
-                                >
-                                  <ArrowUp className="h-3.5 w-3.5" />
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={projectBusy || draftProjectId !== null || idx === draftGroups.length - 1}
-                                  onClick={() => moveDraftGroup(idx, 1)}
-                                  className="cursor-pointer rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-30"
-                                  aria-label={`下移子图 ${group.partNo}`}
-                                >
-                                  <ArrowDown className="h-3.5 w-3.5" />
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={projectBusy || draftProjectId !== null}
-                                  onClick={() => setDraftGroups(prev => prev.filter(row => row.id !== group.id))}
-                                  className="cursor-pointer rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-40"
-                                  aria-label={`移除子图 ${group.partNo}`}
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                </button>
-                              </div>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-
-                {projectNotice && <p className="text-xs text-blue-700">{projectNotice}</p>}
-                {projectProgress && (
-                  <p className="flex items-center gap-1.5 text-xs font-medium text-blue-700">
-                    <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
-                    {projectProgress}
-                  </p>
-                )}
-                {projectError && <p role="alert" className="text-xs text-red-600">{projectError}</p>}
-
-                <div className="flex flex-wrap items-center justify-end gap-2">
-                  {draftProjectId && (
-                    <button type="button" disabled={projectBusy} onClick={() => void handleDiscardDraft()} className={secondaryBtn}>
-                      放弃草稿
-                    </button>
+                  {importing && (
+                    <div role="status" className="flex items-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-3.5 py-2.5 text-xs font-medium text-blue-800">
+                      <LoaderCircle className="h-4 w-4 shrink-0 animate-spin" />
+                      <span>正在解析文件夹或解压压缩包，请稍候…</span>
+                    </div>
                   )}
-                  <button type="submit" disabled={!draftGroups.length || projectBusy} className={primaryBtn}>
-                    {projectBusy && <LoaderCircle className="h-4 w-4 animate-spin" />}
-                    {draftProjectId ? '继续上传并启动' : `提交整套拆解（${draftGroups.length} 张子图）`}
-                  </button>
-                </div>
-              </form>
+
+                  {projectNotice && (
+                    <div role="status" className="flex items-center justify-between gap-2 rounded-lg border border-blue-200 bg-blue-50/80 px-3.5 py-2 text-xs text-blue-800">
+                      <div className="flex items-center gap-2">
+                        <CheckCircle2 className="h-4 w-4 shrink-0 text-blue-600" />
+                        <span>{projectNotice}</span>
+                      </div>
+                      <button type="button" onClick={() => setProjectNotice('')} aria-label="关闭导入提示" className="cursor-pointer p-0.5 text-blue-500 hover:text-blue-800">
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
+
+                  {isOverProjectLimit && (
+                    <div role="alert" className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-xs font-medium text-red-700">
+                      <AlertTriangle className="h-4 w-4 shrink-0 text-red-600" />
+                      <span>当前子图数（{draftGroups.length} 张）已超过单项目上限（{MAX_PROJECT_DRAWINGS} 张），请移除多余子图后再提交。</span>
+                    </div>
+                  )}
+
+                  {projectError && (
+                    <div role="alert" className="flex items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-xs text-red-700">
+                      <div className="flex items-center gap-2">
+                        <AlertTriangle className="h-4 w-4 shrink-0 text-red-600" />
+                        <span>{projectError}</span>
+                      </div>
+                      <button type="button" onClick={() => setProjectError('')} aria-label="关闭项目错误" className="cursor-pointer p-0.5 text-red-500 hover:text-red-800">
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                    <label className="block text-xs font-medium text-slate-700 sm:col-span-2">
+                      项目名称
+                      <input
+                        type="text"
+                        maxLength={160}
+                        disabled={projectLocked}
+                        value={projectOptions.name}
+                        onChange={event => setProjectOptions(prev => ({ ...prev, name: event.target.value }))}
+                        placeholder="例如：控制柜整套线束"
+                        className={fieldCls}
+                      />
+                    </label>
+                    <label className="block text-xs font-medium text-slate-700">
+                      数量模式
+                      <select
+                        disabled={projectLocked}
+                        value={projectOptions.quantityMode}
+                        onChange={event => setProjectOptions(prev => ({ ...prev, quantityMode: event.target.value as 'set' | 'independent' }))}
+                        className={fieldCls}
+                      >
+                        <option value="set">按套汇总（整套 BOM）</option>
+                        <option value="independent">各子图独立数量</option>
+                      </select>
+                    </label>
+                    <label className="block text-xs font-medium text-slate-700">
+                      {projectOptions.quantityMode === 'set' ? '订单套数' : '默认套数'}
+                      <input
+                        type="number"
+                        min={1}
+                        max={1000000}
+                        disabled={projectLocked || projectOptions.quantityMode !== 'set'}
+                        value={projectOptions.setQuantity}
+                        onChange={event => setProjectOptions(prev => ({ ...prev, setQuantity: Math.max(1, Number(event.target.value) || 1) }))}
+                        className={fieldCls}
+                      />
+                    </label>
+                  </div>
+
+                  <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3.5">
+                    <div className="mb-2 text-[11px] font-semibold tracking-wide text-slate-500">解析与复核策略</div>
+                    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                      <label className="block text-xs font-medium text-slate-700">
+                        主解析模型
+                        <select
+                          disabled={projectLocked}
+                          value={projectOptions.modelKey}
+                          onChange={event => setProjectOptions(prev => ({ ...prev, modelKey: event.target.value as AiBomModelKey }))}
+                          className={fieldCls}
+                        >
+                          {(Object.keys(MODEL_LABELS) as AiBomModelKey[]).map(key => (
+                            <option key={key} value={key}>{MODEL_LABELS[key]}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="block text-xs font-medium text-slate-700">
+                        解析深度
+                        <select
+                          disabled={projectLocked}
+                          value={projectOptions.analysisDepth}
+                          onChange={event => setProjectOptions(prev => ({ ...prev, analysisDepth: event.target.value as AiQuoteDepth }))}
+                          className={fieldCls}
+                        >
+                          {(Object.keys(AI_QUOTE_DEPTH_LABELS) as AiQuoteDepth[]).map(key => (
+                            <option key={key} value={key}>{AI_QUOTE_DEPTH_LABELS[key]}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="block text-xs font-medium text-slate-700">
+                        反方复核模型
+                        <select
+                          disabled={projectLocked || projectOptions.analysisDepth === 'fast'}
+                          value={projectOptions.criticModelKey}
+                          onChange={event => setProjectOptions(prev => ({ ...prev, criticModelKey: event.target.value as AiBomCriticModelKey }))}
+                          className={fieldCls}
+                        >
+                          {(Object.keys(CRITIC_LABELS) as AiBomCriticModelKey[]).map(key => (
+                            <option key={key} value={key}>{CRITIC_LABELS[key]}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="block text-xs font-medium text-slate-700">
+                        推理强度
+                        <select
+                          disabled={projectLocked}
+                          value={projectOptions.reasoningEffort}
+                          onChange={event => setProjectOptions(prev => ({ ...prev, reasoningEffort: event.target.value as AiQuoteReasoningEffort }))}
+                          className={fieldCls}
+                        >
+                          {(Object.keys(AI_QUOTE_REASONING_EFFORT_LABELS) as AiQuoteReasoningEffort[]).map(key => (
+                            <option key={key} value={key}>{AI_QUOTE_REASONING_EFFORT_LABELS[key]}</option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
+                  </div>
+
+                  <label className="block text-xs font-medium text-slate-700">
+                    整套公共说明（可选，会随每张子图下发）
+                    <textarea
+                      rows={2}
+                      maxLength={2000}
+                      disabled={projectLocked}
+                      value={projectOptions.notes}
+                      onChange={event => setProjectOptions(prev => ({ ...prev, notes: event.target.value }))}
+                      placeholder="例如：所有连接器统一按原厂品牌提取，不替换国产…"
+                      className={fieldCls}
+                    />
+                  </label>
+
+                  {draftGroups.length > 0 && (
+                    <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50/90 px-3 py-2">
+                        <div className="flex flex-wrap items-center gap-2.5 text-xs">
+                          <span className={`inline-flex items-center rounded-full px-2.5 py-0.5 font-semibold tabular-nums ${
+                            isOverProjectLimit
+                              ? 'bg-red-100 text-red-700'
+                              : draftGroups.length >= MAX_PROJECT_DRAWINGS
+                                ? 'bg-amber-100 text-amber-800'
+                                : 'bg-blue-100 text-blue-700'
+                          }`}>
+                            已导入 {draftGroups.length}/{MAX_PROJECT_DRAWINGS} 张子图
+                          </span>
+                          <span className="tabular-nums text-slate-600">
+                            计入汇总 <strong className="font-semibold text-slate-900">{includedDraftCount}</strong> 张
+                          </span>
+                          <div className="hidden h-1.5 w-24 overflow-hidden rounded-full bg-slate-200 sm:block" aria-hidden="true">
+                            <div
+                              className={`h-full rounded-full transition-all ${
+                                isOverProjectLimit ? 'bg-red-500' : draftGroups.length >= MAX_PROJECT_DRAWINGS ? 'bg-amber-500' : 'bg-blue-600'
+                              }`}
+                              style={{ width: `${Math.min(100, (draftGroups.length / MAX_PROJECT_DRAWINGS) * 100)}%` }}
+                            />
+                          </div>
+                        </div>
+                        {!projectLocked && (
+                          <div className="flex items-center gap-2 text-xs">
+                            <button
+                              type="button"
+                              onClick={() => updateDraftGroups(prev => prev.map(item => ({ ...item, included: !allDraftsIncluded })))}
+                              className="cursor-pointer rounded-md border border-slate-200 bg-white px-2.5 py-1 font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900"
+                            >
+                              {allDraftsIncluded ? '全部取消计入' : '全部计入汇总'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleClearDraftGroups}
+                              className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-red-200 bg-white px-2.5 py-1 font-medium text-red-600 transition-colors hover:bg-red-50"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              清空列表
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="max-h-[420px] overflow-auto">
+                        <table className="w-full divide-y divide-slate-200 text-left text-xs">
+                          <thead className="sticky top-0 z-10 bg-slate-50 text-slate-600 shadow-[inset_0_-1px_0_0_rgb(226_232_240)]">
+                            <tr>
+                              <th className="w-10 whitespace-nowrap px-2 py-2 font-semibold">#</th>
+                              <th className="w-28 whitespace-nowrap px-1.5 py-2 font-semibold">图号</th>
+                              <th className="min-w-32 whitespace-nowrap px-1.5 py-2 font-semibold">名称</th>
+                              <th className="w-40 whitespace-nowrap px-1.5 py-2 font-semibold">文件</th>
+                              <th className="w-16 whitespace-nowrap px-1.5 py-2 text-center font-semibold">
+                                {projectOptions.quantityMode === 'set' ? '每套' : '数量'}
+                              </th>
+                              <th className="w-16 whitespace-nowrap px-1.5 py-2 text-center font-semibold">计入汇总</th>
+                              <th className="w-24 whitespace-nowrap px-1.5 py-2 font-semibold">子图备注</th>
+                              <th className="w-20 whitespace-nowrap px-2 py-2 text-right font-semibold">操作</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 bg-white">
+                            {draftGroups.map((group, idx) => (
+                              <tr key={group.id} className={group.included ? 'hover:bg-slate-50/70' : 'bg-slate-50/50 text-slate-400'}>
+                                <td className="whitespace-nowrap px-2 py-2 font-mono text-[11px] text-slate-500">
+                                  P{String(idx + 1).padStart(2, '0')}
+                                </td>
+                                <td className="px-1.5 py-1.5">
+                                  <input
+                                    type="text"
+                                    aria-label={`子图 P${String(idx + 1).padStart(2, '0')} 图号`}
+                                    disabled={projectLocked}
+                                    value={group.partNo}
+                                    onChange={event => updateDraftGroup(group.id, { partNo: event.target.value })}
+                                    className="w-full min-w-[100px] rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-100 disabled:bg-slate-50"
+                                  />
+                                </td>
+                                <td className="px-1.5 py-1.5">
+                                  <input
+                                    type="text"
+                                    aria-label={`子图 P${String(idx + 1).padStart(2, '0')} 名称`}
+                                    disabled={projectLocked}
+                                    value={group.title}
+                                    onChange={event => updateDraftGroup(group.id, { title: event.target.value })}
+                                    className="w-full min-w-[116px] rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-100 disabled:bg-slate-50"
+                                  />
+                                </td>
+                                <td className="px-1.5 py-1.5">
+                                  <div className="space-y-1">
+                                    <div className="flex items-center gap-1">
+                                      <span
+                                        className="max-w-[116px] truncate text-slate-700"
+                                        title={group.files.map(f => f.name).join('、')}
+                                      >
+                                        {group.files[0]?.name}
+                                      </span>
+                                      {group.files.length > 1 && (
+                                        <span className="shrink-0 rounded bg-blue-50 px-1 py-0.2 text-[10px] font-semibold tabular-nums text-blue-700">
+                                          {group.files.length}份
+                                        </span>
+                                      )}
+                                      {!projectLocked && group.files.length < 5 && (
+                                        <label
+                                          title="追加同子图附页（最多 5 份）"
+                                          className="shrink-0 cursor-pointer rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px] font-medium text-blue-600 transition-colors hover:border-blue-300 hover:bg-blue-50"
+                                        >
+                                          +页
+                                          <input
+                                            type="file"
+                                            multiple
+                                            accept={DRAWING_ACCEPT}
+                                            className="hidden"
+                                            onChange={event => {
+                                              const files = Array.from(event.target.files ?? []);
+                                              event.target.value = '';
+                                              if (files.length) appendGroupFiles(group, files);
+                                            }}
+                                          />
+                                        </label>
+                                      )}
+                                    </div>
+                                    {group.files.length > 1 && (
+                                      <div className="flex flex-wrap gap-1">
+                                        {group.files.slice(1).map((extraFile, extraIdx) => (
+                                          <span
+                                            key={`${extraFile.name}-${extraIdx}`}
+                                            className="inline-flex max-w-[148px] items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600"
+                                          >
+                                            <span className="truncate" title={extraFile.name}>{extraFile.name}</span>
+                                            {!projectLocked && (
+                                              <button
+                                                type="button"
+                                                onClick={() => removeGroupExtraFile(group, extraIdx + 1)}
+                                                aria-label={`移除附件 ${extraFile.name}`}
+                                                className="shrink-0 cursor-pointer text-slate-400 hover:text-red-600"
+                                              >
+                                                <X className="h-3 w-3" />
+                                              </button>
+                                            )}
+                                          </span>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </div>
+                                </td>
+                                <td className="px-1.5 py-1.5 text-center">
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    max={1000000}
+                                    aria-label={`子图 P${String(idx + 1).padStart(2, '0')} 数量`}
+                                    disabled={projectLocked}
+                                    value={projectOptions.quantityMode === 'set' ? group.qtyPerSet : group.quantity}
+                                    onChange={event => {
+                                      const num = Math.max(1, Number(event.target.value) || 1);
+                                      updateDraftGroup(
+                                        group.id,
+                                        projectOptions.quantityMode === 'set' ? { qtyPerSet: num } : { quantity: num },
+                                      );
+                                    }}
+                                    className="w-14 rounded border border-slate-300 bg-white px-1.5 py-1 text-center text-xs tabular-nums text-slate-900 outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-100 disabled:bg-slate-50"
+                                  />
+                                </td>
+                                <td className="px-1.5 py-1.5 text-center">
+                                  <input
+                                    type="checkbox"
+                                    aria-label={`子图 P${String(idx + 1).padStart(2, '0')} 计入汇总`}
+                                    disabled={projectLocked}
+                                    checked={group.included}
+                                    onChange={event => updateDraftGroup(group.id, { included: event.target.checked })}
+                                    className="h-4 w-4 cursor-pointer rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                                  />
+                                </td>
+                                <td className="px-1.5 py-1.5">
+                                  <input
+                                    type="text"
+                                    aria-label={`子图 P${String(idx + 1).padStart(2, '0')} 备注`}
+                                    disabled={projectLocked}
+                                    value={group.notes}
+                                    onChange={event => updateDraftGroup(group.id, { notes: event.target.value })}
+                                    placeholder="可选"
+                                    className="w-full min-w-[76px] rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-100 disabled:bg-slate-50"
+                                  />
+                                </td>
+                                <td className="whitespace-nowrap px-2 py-1.5 text-right">
+                                  <div className="inline-flex items-center gap-0.5">
+                                    <button
+                                      type="button"
+                                      disabled={projectLocked || idx === 0}
+                                      onClick={() => moveDraftGroup(idx, -1)}
+                                      title="上移"
+                                      className="cursor-pointer rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-30"
+                                      aria-label={`上移子图 ${group.partNo}`}
+                                    >
+                                      <ArrowUp className="h-3.5 w-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={projectLocked || idx === draftGroups.length - 1}
+                                      onClick={() => moveDraftGroup(idx, 1)}
+                                      title="下移"
+                                      className="cursor-pointer rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-30"
+                                      aria-label={`下移子图 ${group.partNo}`}
+                                    >
+                                      <ArrowDown className="h-3.5 w-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={projectLocked}
+                                      onClick={() => removeDraftGroup(group.id)}
+                                      title="移除子图"
+                                      className="cursor-pointer rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-40"
+                                      aria-label={`移除子图 ${group.partNo}`}
+                                    >
+                                      <Trash2 className="h-3.5 w-3.5" />
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+
+                  {projectProgress && (
+                    <div role="status" className="flex items-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-medium text-blue-800">
+                      <LoaderCircle className="h-4 w-4 shrink-0 animate-spin" />
+                      <span>{projectProgress}</span>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3">
+                    <div className="text-xs text-slate-500">
+                      {draftGroups.length > 0
+                        ? `将按「${projectOptions.quantityMode === 'set' ? `按套汇总 × ${projectOptions.setQuantity} 套` : '独立数量'}」并发拆解 ${draftGroups.length} 张子图（${includedDraftCount} 张计入汇总）`
+                        : '请先拖入或选择至少 1 张子图'}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {draftProjectId && (
+                        <button type="button" disabled={projectBusy} onClick={() => void handleDiscardDraft()} className={secondaryBtn}>
+                          放弃草稿
+                        </button>
+                      )}
+                      <button
+                        type="submit"
+                        disabled={!draftGroups.length || projectBusy || importing || isOverProjectLimit}
+                        className={primaryBtn}
+                      >
+                        {projectBusy && <LoaderCircle className="h-4 w-4 animate-spin" />}
+                        {draftProjectId ? '继续上传并启动' : `提交整套拆解（${draftGroups.length} 张子图）`}
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              )}
 
               {/* 整套项目结果展示 */}
               {activeProject && (
