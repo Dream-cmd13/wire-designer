@@ -629,9 +629,21 @@ function AggregatedBomTable({
                         <div className="text-[10px] text-slate-400">净 {row.orderNetQty}</div>
                       </td>
                       <td className="whitespace-nowrap px-2.5 py-2.5">
-                        <span className={`inline-flex rounded px-1.5 py-0.5 text-[11px] font-medium ${SOURCE_TAG_BADGE[row.sourceTag]}`}>
-                          {row.sourceTag}
-                        </span>
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span className={`inline-flex rounded px-1.5 py-0.5 text-[11px] font-medium ${SOURCE_TAG_BADGE[row.sourceTag]}`}>
+                            {row.sourceTag}
+                          </span>
+                          {(row.auditStatus === 'needs_review' || row.style === 'warn') && (
+                            <span
+                              title={(row.riskNotes ?? []).join('；') || '存在复核风险，请展开子图核对'}
+                              className={`inline-flex rounded px-1.5 py-0.5 text-[11px] font-medium ${
+                                row.auditSeverity === 'blocker' ? 'bg-red-100 text-red-700' : 'bg-amber-100 text-amber-800'
+                              }`}
+                            >
+                              需复核
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="whitespace-nowrap px-2.5 py-2.5">
                         <button
@@ -649,11 +661,21 @@ function AggregatedBomTable({
                       <tr className="bg-slate-50/80">
                         <td colSpan={colSpan} className="px-6 py-3">
                           <div className="text-[11px] font-semibold text-slate-600">子图用量构成（{row.breakdown.length} 条）</div>
+                          {row.riskNotes && row.riskNotes.length > 0 && (
+                            <div className="mt-1.5 rounded-md border border-amber-200 bg-amber-50/80 px-2.5 py-1.5 text-[11px] text-amber-900">
+                              风险提示：{row.riskNotes.join('；')}
+                            </div>
+                          )}
                           <div className="mt-1.5 grid gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
                             {row.breakdown.map((part, idx) => (
-                              <div key={`${part.jobId}-${idx}`} className="flex items-center justify-between rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs">
-                                <span className="truncate font-medium text-slate-800">{part.itemKey} · {part.partNo}</span>
-                                <span className="ml-2 shrink-0 font-mono tabular-nums text-slate-600">
+                              <div key={`${part.jobId}-${idx}`} className="flex items-center justify-between gap-2 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs">
+                                <div className="min-w-0">
+                                  <div className="truncate font-medium text-slate-800">{part.itemKey} · {part.partNo}</div>
+                                  {isMeaningfulMeta(part.colorOrCode) && (
+                                    <div className="truncate text-[11px] text-slate-500">{part.colorOrCode}</div>
+                                  )}
+                                </div>
+                                <span className="shrink-0 font-mono tabular-nums text-slate-600">
                                   净 {part.netQty} / 含余量 {part.cutQty} × {setMode ? `${part.qtyPerSet}/套` : `${part.quantity}件`}
                                 </span>
                               </div>

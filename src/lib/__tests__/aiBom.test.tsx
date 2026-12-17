@@ -173,11 +173,14 @@ const sampleProject: AiBomProject = {
       setCutQty: 2.46,
       orderNetQty: 24,
       orderCutQty: 24.6,
+      auditStatus: 'needs_review',
+      auditSeverity: 'warning',
+      riskNotes: ['H01：24AWG 需核对绝缘外径'],
       itemCount: 1,
       jobIds: ['child-1'],
       partNos: ['H01'],
       breakdown: [
-        { jobId: 'child-1', itemKey: 'P01', partNo: 'H01', qtyPerSet: 2, quantity: 20, netQty: 1.2, cutQty: 1.23 },
+        { jobId: 'child-1', itemKey: 'P01', partNo: 'H01', qtyPerSet: 2, quantity: 20, netQty: 1.2, cutQty: 1.23, colorOrCode: 'RD', auditStatus: 'needs_review' },
       ],
     },
   ],
@@ -215,8 +218,8 @@ describe('aiBom 导出与契约工具', () => {
     expect(singleCsv).not.toContain('单价');
 
     const projectCsv = buildProjectAggregatedBomCsv(sampleProject);
-    expect(projectCsv.startsWith('\uFEFF物料编码,类别,规格型号,品牌,颜色/料号,单位,单套净用量,单套含余量用量,订单净用量,订单含余量用量')).toBe(true);
-    expect(projectCsv).toContain('M01,线材,UL1007 24AWG 红,未指定,RD,M,2.4,2.46,24,24.6,否,图纸BOM,1,H01');
+    expect(projectCsv.startsWith('\uFEFF物料编码,类别,规格型号,品牌,颜色/料号,单位,单套净用量,单套含余量用量,订单净用量,订单含余量用量,客供,来源标签,涉及子图数,涉及图号,复核状态,风险提示')).toBe(true);
+    expect(projectCsv).toContain('M01,线材,UL1007 24AWG 红,未指定,RD,M,2.4,2.46,24,24.6,否,图纸BOM,1,H01,需复核,H01：24AWG 需核对绝缘外径');
   });
 
   it('JSON 导出契约仅包含纯 BOM 字段，不含报价或工价', () => {
@@ -308,9 +311,11 @@ describe('AiBomPage 页面交互', () => {
 
     expect(await screen.findByText('M01')).toBeTruthy();
     expect(screen.getByText('UL1007 24AWG 红')).toBeTruthy();
+    expect(screen.getByText('需复核')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: '展开 UL1007 24AWG 红 子图来源' }));
     expect(await screen.findByText('P01 · H01')).toBeTruthy();
+    expect(screen.getByText('风险提示：H01：24AWG 需核对绝缘外径')).toBeTruthy();
     expect(screen.getByText(/净 1.2 \/ 含余量 1.23/)).toBeTruthy();
   });
 

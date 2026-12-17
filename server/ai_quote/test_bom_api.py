@@ -497,6 +497,96 @@ class LoginBomApiTest(BomApiTest):
         )
         self.assertEqual(summary['aggregatedBom'][0]['style'], 'warn')
 
+    def test_bom_spec_cleaning_dedup_color_merge_and_risk_aggregation(self):
+        d1 = bom_extract.BomDrawing.model_validate({
+            'title': '子图1', 'lengthMm': 100, 'manualReview': False, 'questions': [], 'techRequirements': [],
+            'bomItems': [
+                {'category': '胶壳', 'spec': 'HOUSING PAP-02V-S', 'brand': 'JST', 'colorOrCode': 'CN1', 'unit': 'PCS',
+                 'netQty': 1, 'cutQty': 1, 'customerSupplied': False, 'note': 'P1', 'drawingQty': '1PCS',
+                 'sourceTag': '图纸BOM', 'style': 'normal'},
+                {'category': '电线', 'spec': 'UL1332 28AWG', 'brand': '未指定', 'colorOrCode': '白', 'unit': 'M',
+                 'netQty': 0.25, 'cutQty': 0.31, 'customerSupplied': False, 'note': 'P1', 'drawingQty': '按需',
+                 'sourceTag': '图纸BOM', 'style': 'normal'},
+                {'category': '电线', 'spec': 'UL1332 28AWG', 'brand': '未指定', 'colorOrCode': '蓝', 'unit': 'M',
+                 'netQty': 0.25, 'cutQty': 0.31, 'customerSupplied': False, 'note': 'P1', 'drawingQty': '按需',
+                 'sourceTag': '图纸BOM', 'style': 'normal'},
+                {'category': '套管', 'spec': 'JACKET 黑色热缩套管', 'brand': '未指定', 'colorOrCode': '黑色', 'unit': 'PCS',
+                 'netQty': 2, 'cutQty': 2, 'customerSupplied': False, 'note': 'P1', 'drawingQty': '2PCS',
+                 'sourceTag': '图纸BOM', 'style': 'normal'},
+                {'category': '号码管', 'spec': '热缩号码管, 字体按图纸(白底黑字)', 'brand': '未指定',
+                 'colorOrCode': '白底黑字(电源J2)', 'unit': 'PCS', 'netQty': 2, 'cutQty': 2, 'customerSupplied': False,
+                 'note': 'P1', 'drawingQty': '2PCS', 'sourceTag': '图纸BOM', 'style': 'normal'},
+                {'category': '辅料', 'spec': '无铅焊锡丝（RoHS合规）', 'brand': '未指定', 'colorOrCode': '无铅', 'unit': 'G',
+                 'netQty': 1.0, 'cutQty': 1.5, 'customerSupplied': False, 'note': '焊接补列', 'drawingQty': '图纸未列',
+                 'sourceTag': '隐含辅料', 'style': 'uv'},
+                {'category': '辅料', 'spec': 'UV胶（绝缘固化用）', 'brand': '未指定', 'colorOrCode': '未指定', 'unit': 'G',
+                 'netQty': 0.5, 'cutQty': 0.8, 'customerSupplied': False, 'note': 'UV点胶', 'drawingQty': '图纸未列',
+                 'sourceTag': '隐含辅料', 'style': 'uv'},
+            ],
+        })
+        d2 = bom_extract.BomDrawing.model_validate({
+            'title': '子图2', 'lengthMm': 120, 'manualReview': False, 'questions': [], 'techRequirements': [],
+            'bomItems': [
+                {'category': '电线', 'spec': 'UL1332 28AWG', 'brand': '拓自达', 'colorOrCode': '红、黑', 'unit': 'M',
+                 'netQty': 0.2, 'cutQty': 0.26, 'customerSupplied': False, 'note': 'P1', 'drawingQty': '按需',
+                 'sourceTag': '图纸BOM', 'style': 'normal'},
+                {'category': '套管', 'spec': '黑色热缩管', 'brand': '未指定', 'colorOrCode': '黑', 'unit': 'PCS',
+                 'netQty': 2, 'cutQty': 2, 'customerSupplied': False, 'note': 'P1', 'drawingQty': '2PCS',
+                 'sourceTag': '图纸BOM', 'style': 'normal'},
+                {'category': '号码管', 'spec': 'JACKET 热缩号码管，字体按图纸(白底黑字)', 'brand': '未指定',
+                 'colorOrCode': '白底黑字(电池)', 'unit': 'PCS', 'netQty': 1, 'cutQty': 1, 'customerSupplied': False,
+                 'note': 'P1', 'drawingQty': '1PCS', 'sourceTag': '图纸BOM', 'style': 'normal'},
+                {'category': '辅料', 'spec': '无铅焊锡丝（符合RoHS/REACH要求）', 'brand': '未指定', 'colorOrCode': '未指定',
+                 'unit': 'G', 'netQty': 0.8, 'cutQty': 1.2, 'customerSupplied': False, 'note': '焊接补列',
+                 'drawingQty': '图纸未列', 'sourceTag': '隐含辅料', 'style': 'uv'},
+                {'category': '辅料', 'spec': 'UV胶', 'brand': '未指定', 'colorOrCode': '未指定', 'unit': 'G',
+                 'netQty': 1.5, 'cutQty': 2.0, 'customerSupplied': False, 'note': '原图BOM', 'drawingQty': '按需',
+                 'sourceTag': '图纸BOM', 'style': 'normal'},
+            ],
+        })
+        review1 = bom_extract.BomAuditReview.model_validate({
+            'overallVerdict': 'pass', 'summary': '正常', 'findings': [],
+        })
+        review2 = bom_extract.BomAuditReview.model_validate({
+            'overallVerdict': 'needs_review', 'summary': '线径需核实',
+            'findings': [{
+                'severity': 'warning', 'targetType': 'material', 'targetIndex': 0, 'category': '线径',
+                'issue': '接线表标注1C*12请核实是否12根并线', 'evidence': 'P1 接线表', 'suggestion': '确认根数',
+                'suggestedQty': None,
+            }],
+        })
+        res1 = bom_extract.build_bom_result(d1, '', 'Gemini', 'high', 'deep', 'GPT', review1)
+        res2 = bom_extract.build_bom_result(d2, '', 'Gemini', 'high', 'deep', 'GPT', review2)
+        self.assertEqual(res1['bomItems'][0]['spec'], 'PAP-02V-S')
+        self.assertEqual(res1['bomItems'][5]['spec'], '无铅焊锡丝')
+        self.assertIn('RoHS合规', res1['bomItems'][5]['note'])
+        self.assertEqual(res1['bomItems'][6]['spec'], 'UV胶')
+
+        summary = bom_extract.compile_bom_project(
+            {'quantity_mode': 'set', 'set_quantity': 1},
+            [
+                {'id': 'j1', 'part_no': 'P460', 'item_order': 1, 'qty_per_set': 1, 'quantity': 1, 'included': 1, 'status': 'completed'},
+                {'id': 'j2', 'part_no': 'P469', 'item_order': 2, 'qty_per_set': 1, 'quantity': 1, 'included': 1, 'status': 'completed'},
+            ],
+            {'j1': res1, 'j2': res2},
+        )
+        by_spec = {row['spec']: row for row in summary['aggregatedBom']}
+        self.assertEqual(len(summary['aggregatedBom']), 6)
+        wire = by_spec['UL1332 28AWG']
+        self.assertEqual(wire['colorOrCode'], '白；蓝；红、黑')
+        self.assertEqual(wire['brand'], '拓自达')
+        self.assertEqual(wire['setNetQty'], 0.7)
+        self.assertEqual(wire['auditStatus'], 'needs_review')
+        self.assertEqual(wire['auditSeverity'], 'warning')
+        self.assertEqual(wire['riskNotes'], ['P469：接线表标注1C*12请核实是否12根并线'])
+        self.assertEqual([b['colorOrCode'] for b in wire['breakdown']], ['白', '蓝', '红、黑'])
+        self.assertEqual(by_spec['黑色热缩套管']['setNetQty'], 4)
+        self.assertEqual(by_spec['热缩号码管, 字体按图纸(白底黑字)']['setNetQty'], 3)
+        self.assertEqual(by_spec['热缩号码管, 字体按图纸(白底黑字)']['colorOrCode'], '白底黑字(电源J2)；白底黑字(电池)')
+        self.assertEqual(by_spec['无铅焊锡丝']['setNetQty'], 1.8)
+        self.assertEqual(by_spec['UV胶']['setNetQty'], 2)
+        self.assertEqual(by_spec['UV胶']['sourceTag'], '图纸BOM')
+
 
 class ReadActorRetryTest(TestCase):
     def test_read_actor_retries_transient_transport_error(self):

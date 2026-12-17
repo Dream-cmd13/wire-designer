@@ -1362,10 +1362,31 @@ def build_single_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.
     return wb, meta
 
 
+_SPEC_PREFIX_RE = re.compile(
+    r"^(?:housing|terminal|wire|cable|jacket|plug)\s+(?=\S)",
+    re.IGNORECASE,
+)
+_AUX_SPEC_PATTERNS = (
+    (re.compile(r"^无铅焊锡丝(?:\s*\([^)]*\))?$"), "无铅焊锡丝"),
+    (re.compile(r"^uv胶(?:\s*\([^)]*\))?$", re.IGNORECASE), "uv胶"),
+    (re.compile(r"^黑色热缩管$"), "黑色热缩套管"),
+)
+
+
+def normalize_material_spec_key(spec: Any) -> str:
+    text = unicodedata.normalize("NFKC", str(spec or "")).strip()
+    text = _SPEC_PREFIX_RE.sub("", text).strip()
+    text = " ".join(text.casefold().split())
+    text = re.sub(r"\s*([,()])\s*", r"\1", text)
+    for pattern, canonical in _AUX_SPEC_PATTERNS:
+        if pattern.fullmatch(text):
+            return canonical
+    return text
+
+
 def batch_material_key(item):
-    spec = unicodedata.normalize("NFKC", str(item.get("spec", "")))
     unit = unicodedata.normalize("NFKC", str(item.get("unit", "PCS")))
-    return (" ".join(spec.casefold().split()), unit.strip().casefold(), bool(item.get("customerSupplied")))
+    return (normalize_material_spec_key(item.get("spec", "")), unit.strip().casefold(), bool(item.get("customerSupplied")))
 
 
 def batch_price(item, pricing):

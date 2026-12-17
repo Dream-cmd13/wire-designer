@@ -115,11 +115,18 @@ export interface AiBomAggregatedMaterial extends Pick<AiBomMaterialItem,
   setCutQty: number | null;
   orderNetQty: number;
   orderCutQty: number;
+  auditStatus?: AiBomMaterialItem['auditStatus'];
+  auditSeverity?: Severity | null;
+  riskNotes?: string[];
   itemCount: number;
   jobIds: string[];
   partNos: string[];
   breakdown: (Pick<AiBomProjectItem, 'itemKey' | 'partNo' | 'qtyPerSet' | 'quantity'> &
-    Pick<AiBomMaterialItem, 'netQty' | 'cutQty'> & { jobId: string })[];
+    Pick<AiBomMaterialItem, 'netQty' | 'cutQty'> & {
+      jobId: string;
+      colorOrCode?: string;
+      auditStatus?: AiBomMaterialItem['auditStatus'];
+    })[];
 }
 
 type ProjectFinding = AiBomAuditFinding & Pick<AiBomProjectItem, 'partNo' | 'itemKey'> & { jobId: string };
@@ -291,10 +298,14 @@ export function buildSingleBomCsv(result: AiBomResult) {
 export function buildProjectAggregatedBomCsv(project: AiBomProject) {
   return csv([
     ['物料编码', '类别', '规格型号', '品牌', '颜色/料号', '单位', '单套净用量', '单套含余量用量',
-      '订单净用量', '订单含余量用量', '客供', '来源标签', '涉及子图数', '涉及图号'],
-    ...project.aggregatedBom.map(row => [row.materialCode, row.category, row.spec, row.brand, row.colorOrCode,
-      row.unit, row.setNetQty, row.setCutQty, row.orderNetQty, row.orderCutQty, row.customerSupplied ? '是' : '否',
-      row.sourceTag, row.itemCount, row.partNos.join('、')]),
+      '订单净用量', '订单含余量用量', '客供', '来源标签', '涉及子图数', '涉及图号', '复核状态', '风险提示'],
+    ...project.aggregatedBom.map(row => {
+      const status = row.auditStatus ?? (row.style === 'warn' ? 'needs_review' : 'not_reviewed');
+      return [row.materialCode, row.category, row.spec, row.brand, row.colorOrCode,
+        row.unit, row.setNetQty, row.setCutQty, row.orderNetQty, row.orderCutQty, row.customerSupplied ? '是' : '否',
+        row.sourceTag, row.itemCount, row.partNos.join('、'), BOM_AUDIT_STATUS_LABELS[status],
+        (row.riskNotes ?? []).join('；')];
+    }),
   ]);
 }
 
