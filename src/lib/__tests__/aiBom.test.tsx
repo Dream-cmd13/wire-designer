@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { strToU8, zipSync } from 'fflate';
+import { flushSync } from 'react-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import {
   buildProjectAggregatedBomCsv,
   buildProjectBomJsonPayload,
@@ -199,6 +200,29 @@ const sampleProject: AiBomProject = {
 };
 sampleProject.summary!.aggregatedBom = sampleProject.aggregatedBom;
 
+function stubProjectHistory(...projects: AiBomProject[]) {
+  const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+    const parsed = JSON.parse(String(init.body)) as { action: string; projectId?: string };
+    if (parsed.action === 'bom-list-jobs') return Response.json({ jobs: [] });
+    if (parsed.action === 'bom-list-projects') return Response.json({ projects });
+    const project = projects.find(item => item.id === parsed.projectId);
+    if (parsed.action === 'bom-get-project' && project) return Response.json(project);
+    throw new Error(`Unexpected action: ${parsed.action}`);
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  return fetchMock;
+}
+
+function deferredResponse() {
+  let resolve!: (response: Response) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<Response>((finish, fail) => {
+    resolve = finish;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
 describe('aiBom 导出与契约工具', () => {
   it('escapeCsvCell 防止公式注入且保留纯数字与 RFC 4180 转义', () => {
     expect(escapeCsvCell('=SUM(A1)')).toBe("'=SUM(A1)");
@@ -317,6 +341,173 @@ describe('AiBomPage 页面交互', () => {
     expect(await screen.findByText('P01 · H01')).toBeTruthy();
     expect(screen.getByText('风险提示：H01：24AWG 需核对绝缘外径')).toBeTruthy();
     expect(screen.getByText(/净 1.2 \/ 含余量 1.23/)).toBeTruthy();
+  });
+
+  it('汇总来源可独立展开，筛选内批量操作保留其他物料的展开状态', async () => {
+    const wire = sampleProject.aggregatedBom[0];
+    const terminal = {
+      ...wire, materialKey: 'terminal', materialCode: 'M02', category: '端子', spec: 'VE0508',
+      auditStatus: 'pass' as const, auditSeverity: null, riskNotes: [],
+      partNos: ['LONG-625214120046123456'],
+      breakdown: wire.breakdown.map(part => ({ ...part, itemKey: 'P02', partNo: 'LONG-625214120046123456', colorOrCode: '红 / 白 / 绿 / 黑' })),
+    };
+    const project = { ...sampleProject, aggregatedBom: [wire, terminal] };
+    const fetchMock = stubProjectHistory(project);
+
+    render(<AiBomPage userId="eng-1" />);
+    fireEvent.click(await screen.findByRole('button', { name: '整套项目（1）' }));
+    fireEvent.click(await screen.findByText(project.name));
+    await screen.findByText('M02');
+    const requestsBeforeClicks = fetchMock.mock.calls.length;
+
+    const terminalRow = screen.getByRole('row', { name: /M02.*VE0508/ });
+    const terminalSource = within(terminalRow).getByRole('button', { name: /子图来源.*1 张/ });
+    fireEvent.click(terminalSource);
+    expect(terminalSource.getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getByText('P02 · LONG-625214120046123456')).toBeTruthy();
+    expect(screen.getByText('红 / 白 / 绿 / 黑')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '展开 UL1007 24AWG 红 子图来源' }));
+    expect(screen.getByText('P01 · H01')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /逐图明细 BOM/ }));
+    fireEvent.click(screen.getByRole('button', { name: /整套汇总 BOM/ }));
+    expect(screen.getByText('P02 · LONG-625214120046123456')).toBeTruthy();
+    expect(screen.getByText('P01 · H01')).toBeTruthy();
+
+    const category = screen.getByRole('combobox', { name: '物料类别' });
+    const wireCategory = within(category).getByRole<HTMLOptionElement>('option', { name: '线材（1）' });
+    fireEvent.change(category, { target: { value: wireCategory.value } });
+    fireEvent.click(screen.getByRole('button', { name: '收起全部来源' }));
+    await screen.findByRole('button', { name: '展开全部来源' });
+    expect(screen.queryByText('P01 · H01')).toBeNull();
+
+    await act(async () => {
+      const expand = screen.getByRole<HTMLButtonElement>('button', { name: '展开全部来源' });
+      flushSync(() => { expand.click(); });
+      expect(expand.getAttribute('aria-busy')).toBe('true');
+      expect(expand.disabled).toBe(true);
+      expect(screen.queryByText('P01 · H01')).toBeNull();
+      flushSync(() => { fireEvent.change(category, { target: { value: '端子' } }); });
+      expect(screen.getByText('P02 · LONG-625214120046123456')).toBeTruthy();
+      flushSync(() => { fireEvent.click(screen.getByRole('button', { name: '收起 VE0508 子图来源（1 张）' })); });
+      expect(screen.queryByText('P02 · LONG-625214120046123456')).toBeNull();
+    });
+    fireEvent.change(category, { target: { value: wireCategory.value } });
+    expect(await screen.findByText('P01 · H01')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '收起全部来源' }));
+    await screen.findByRole('button', { name: '展开全部来源' });
+    fireEvent.click(screen.getByRole('button', { name: '清空筛选' }));
+    expect(screen.queryByText('P02 · LONG-625214120046123456')).toBeNull();
+    expect(screen.queryByText('P01 · H01')).toBeNull();
+
+    fireEvent.click(screen.getByRole('checkbox', { name: '只看需复核' }));
+    expect(screen.queryByText('M02')).toBeNull();
+    fireEvent.change(category, { target: { value: wireCategory.value } });
+    const search = screen.getByRole<HTMLInputElement>('textbox', { name: '筛选汇总物料' });
+    fireEvent.change(search, { target: { value: 'missing' } });
+    fireEvent.click(screen.getByRole('button', { name: '清除搜索' }));
+    expect(search.value).toBe('');
+    expect((category as HTMLSelectElement).value).toBe(wireCategory.value);
+    expect(screen.getByRole<HTMLInputElement>('checkbox', { name: '只看需复核' }).checked).toBe(true);
+    expect(screen.getByText('M01')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '清空筛选' }));
+    fireEvent.change(screen.getByRole('textbox', { name: '筛选汇总物料' }), { target: { value: 'long-625214' } });
+    expect(screen.queryByText('M01')).toBeNull();
+    const source = screen.getByRole('button', { name: '展开 VE0508 子图来源（1 张）' });
+    expect(source.getAttribute('aria-expanded')).toBe('false');
+    expect(fetchMock.mock.calls.length).toBe(requestsBeforeClicks);
+  });
+
+  it('切换项目会重置筛选和展开，独立用量来源保留客供和件数', async () => {
+    const wire = sampleProject.aggregatedBom[0];
+    const independent: AiBomProject = {
+      ...sampleProject,
+      id: 'bom-independent',
+      name: '独立子图订单',
+      quantityMode: 'independent',
+      aggregatedBom: [{ ...wire, sourceTag: '客供', customerSupplied: true, setNetQty: null, setCutQty: null }],
+    };
+    stubProjectHistory(sampleProject, independent);
+
+    render(<AiBomPage userId="eng-1" />);
+    fireEvent.click(await screen.findByRole('button', { name: '整套项目（2）' }));
+    fireEvent.click(await screen.findByText(sampleProject.name));
+    const toggle = await screen.findByRole('button', { name: '展开 UL1007 24AWG 红 子图来源' });
+    fireEvent.click(toggle);
+    fireEvent.click(screen.getByRole('checkbox', { name: '只看需复核' }));
+    fireEvent.change(screen.getByRole('textbox', { name: '筛选汇总物料' }), { target: { value: '不存在的型号' } });
+    expect(screen.getByText('没有匹配的物料')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '清空筛选' }));
+    expect(screen.getByRole('button', { name: '收起 UL1007 24AWG 红 子图来源' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('checkbox', { name: '只看需复核' }));
+    fireEvent.change(screen.getByRole('textbox', { name: '筛选汇总物料' }), { target: { value: '不存在的型号' } });
+
+    fireEvent.click(screen.getByText(independent.name));
+    const independentToggle = await screen.findByRole('button', { name: '展开 UL1007 24AWG 红 子图来源' });
+    expect(independentToggle.getAttribute('aria-expanded')).toBe('false');
+    expect((screen.getByRole('textbox', { name: '筛选汇总物料' }) as HTMLInputElement).value).toBe('');
+    expect((screen.getByRole('checkbox', { name: '只看需复核' }) as HTMLInputElement).checked).toBe(false);
+    expect(screen.queryByRole('columnheader', { name: '单套用量' })).toBeNull();
+    expect(screen.getByRole('columnheader', { name: '订单用量' })).toBeTruthy();
+    expect(screen.getByText('客供')).toBeTruthy();
+    fireEvent.click(independentToggle);
+    expect(screen.getByText(/含余量 1.23 × 20 件/)).toBeTruthy();
+  });
+
+  it('历史详情仅标记最后一次选择，失败后可重试', async () => {
+    const another = { ...sampleProject, id: 'bom-proj-2', name: '备用项目' };
+    const fetchMock = stubProjectHistory(sampleProject, another);
+    const slow = deferredResponse();
+    const pending = deferredResponse();
+    render(<AiBomPage userId="eng-1" />);
+    fireEvent.click(await screen.findByRole('button', { name: '整套项目（2）' }));
+    const first = await screen.findByRole('button', { name: /^控制柜整套线束/ });
+    const second = screen.getByRole('button', { name: /^备用项目/ });
+
+    fetchMock.mockImplementationOnce(() => slow.promise).mockImplementationOnce(() => pending.promise);
+    fireEvent.click(first);
+    expect(first.getAttribute('aria-busy')).toBe('true');
+    fireEvent.click(second);
+    expect(first.getAttribute('aria-busy')).toBe('false');
+    expect(second.getAttribute('aria-busy')).toBe('true');
+    await waitFor(() => expect(fetchMock.mock.calls).toHaveLength(4));
+    await act(async () => { slow.resolve(Response.json(sampleProject)); });
+    expect(second.getAttribute('aria-busy')).toBe('true');
+    expect(screen.queryByRole('heading', { name: sampleProject.name })).toBeNull();
+    pending.reject(new Error('历史请求失败'));
+    expect((await screen.findByRole('alert')).textContent).toContain('连接 BOM 服务失败');
+    expect(second.getAttribute('aria-busy')).toBe('false');
+    expect(screen.queryByRole('heading', { name: sampleProject.name })).toBeNull();
+
+    fireEvent.click(second);
+    expect(await screen.findByRole('heading', { name: another.name })).toBeTruthy();
+    expect(second.getAttribute('aria-current')).toBe('true');
+  });
+
+  it('窄屏历史栏可重新展开，选中记录后自动收起', async () => {
+    const query = Object.assign(new EventTarget(), { matches: false });
+    vi.stubGlobal('matchMedia', vi.fn(() => query));
+    const fetchMock = stubProjectHistory(sampleProject);
+    render(<AiBomPage userId="eng-1" />);
+
+    const history = () => screen.queryByRole('complementary', { name: '纯 BOM 历史记录' });
+    const openHistory = () => fireEvent.click(screen.getByRole('button', { name: '展开历史栏' }));
+    expect(history()).toBeNull();
+    openHistory();
+    expect(history()).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '收起历史栏' }));
+    expect(history()).toBeNull();
+    openHistory();
+    fireEvent.click(await screen.findByRole('button', { name: '整套项目（1）' }));
+    fetchMock.mockRejectedValueOnce(new Error('历史请求失败'));
+    fireEvent.click(await screen.findByRole('button', { name: /^控制柜整套线束/ }));
+    expect((await within(history()!).findByRole('alert')).textContent).toContain('可再次点击记录重试');
+    fireEvent.click(await screen.findByRole('button', { name: /^控制柜整套线束/ }));
+    expect(await screen.findByRole('heading', { name: sampleProject.name })).toBeTruthy();
+    expect(history()).toBeNull();
+
+    openHistory();
+    expect(screen.getByRole('button', { name: /^控制柜整套线束/, current: true })).toBeTruthy();
   });
 
   it('历史草稿项目支持直接点击启动拆解', async () => {
@@ -554,12 +745,15 @@ describe('AiBomPage 页面交互', () => {
     expect(screen.getByText('33%（1/3）')).toBeTruthy();
     expect(screen.getByText('2 项物料')).toBeTruthy();
 
-    // 展开已完成子图：反方复核（1 警告 + 4 问题 = 5 项）默认折叠，BOM 表直接可见
-    fireEvent.click(screen.getByRole('button', { name: /6252141200461/ }));
+    // 批量展开已完成子图后，长篇复核仍默认折叠，BOM 表直接可见
+    fireEvent.click(screen.getByRole('button', { name: '展开已完成（1）' }));
     expect(await screen.findByText('VE0508')).toBeTruthy();
     expect(screen.queryByText('问题 4：核对号码管字样')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: /展开复核详情（5 项）/ }));
     expect(screen.getByText('问题 4：核对号码管字样')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '收起全部子图' }));
+    await screen.findByRole('button', { name: '展开已完成（1）' });
+    expect(screen.queryByText('VE0508')).toBeNull();
 
     // 按状态筛选“排队中”仅保留 P03
     fireEvent.click(screen.getByRole('button', { name: /排队中\s*1/ }));

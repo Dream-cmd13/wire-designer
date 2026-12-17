@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, useTransition, type FormEvent } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -187,31 +187,39 @@ function materialRowClass(item: AiBomMaterialItem) {
   return 'bg-white';
 }
 
-function AuditAndQuestions({
+const AuditAndQuestions = memo(function AuditAndQuestions({
   summary,
   questions,
   findings,
   manualReview = false,
   defaultExpanded,
+  compact = false,
 }: {
   summary: string | null;
   questions: string[];
   findings: (AiBomAuditFinding & { itemKey?: string; partNo?: string })[];
   manualReview?: boolean;
   defaultExpanded?: boolean;
+  compact?: boolean;
 }) {
-  const ordered = [...findings].sort((a, b) => FINDING_ORDER[a.severity] - FINDING_ORDER[b.severity]);
+  const { ordered, blockerFindings, warningCount, infoCount } = useMemo(() => {
+    const ordered = [...findings].sort((a, b) => FINDING_ORDER[a.severity] - FINDING_ORDER[b.severity]);
+    return {
+      ordered,
+      blockerFindings: ordered.filter(item => item.severity === 'blocker'),
+      warningCount: ordered.filter(item => item.severity === 'warning').length,
+      infoCount: ordered.filter(item => item.severity === 'info').length,
+    };
+  }, [findings]);
   const totalDetails = ordered.length + questions.length;
-  const blockerFindings = ordered.filter(item => item.severity === 'blocker');
-  const warningCount = ordered.filter(item => item.severity === 'warning').length;
-  const infoCount = ordered.filter(item => item.severity === 'info').length;
-  const [expanded, setExpanded] = useState(() => defaultExpanded ?? totalDetails <= 3);
+  const detailsId = useId();
+  const [expanded, setExpanded] = useState(() => defaultExpanded ?? (!compact && totalDetails <= 3));
 
   if (!summary && !questions.length && !findings.length && !manualReview) return null;
 
   return (
-    <div className="rounded-xl border border-amber-200/90 bg-amber-50/50">
-      <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
+    <div className="rounded-lg border border-amber-200 bg-amber-50/50">
+      <div className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 sm:px-3">
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <span className="inline-flex items-center gap-1.5 font-semibold text-amber-950">
             <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
@@ -243,7 +251,8 @@ function AuditAndQuestions({
             type="button"
             onClick={() => setExpanded(prev => !prev)}
             aria-expanded={expanded}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-amber-300/80 bg-white px-2.5 py-1 text-xs font-medium text-amber-950 transition-colors hover:bg-amber-100/70"
+            aria-controls={expanded ? detailsId : undefined}
+            className="inline-flex min-h-7 cursor-pointer items-center gap-1 rounded-md border border-amber-300/80 bg-white px-2.5 text-xs font-medium text-amber-950 transition-colors hover:bg-amber-100/70 focus-visible:outline-2 focus-visible:outline-amber-600"
           >
             {expanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
             {expanded ? '收起复核详情' : `展开复核详情（${totalDetails} 项）`}
@@ -264,10 +273,10 @@ function AuditAndQuestions({
       )}
 
       {!expanded && blockerFindings.length > 0 && (
-        <div className="space-y-1.5 border-t border-red-200/70 bg-red-50/40 px-3.5 py-2.5">
-          {blockerFindings.map((finding, index) => (
-            <div key={`blocker-${finding.category}-${index}`} className="rounded-lg border border-red-200 bg-white px-3 py-2 text-xs">
-              <div className="flex flex-wrap items-center gap-1.5">
+        <ul className="divide-y divide-red-100 border-t border-red-200/70 bg-red-50/50 px-3">
+          {(compact ? blockerFindings.slice(0, 2) : blockerFindings).map((finding, index) => (
+            <li key={`blocker-${finding.category}-${index}`} className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 py-1.5 text-xs/5">
+              <div className="flex flex-wrap items-baseline gap-x-1.5">
                 <span className={`rounded px-1.5 py-0.5 font-semibold ${FINDING_BADGE.blocker}`}>阻断</span>
                 <span className="font-semibold text-slate-900">{finding.category}</span>
                 {finding.partNo && (
@@ -276,18 +285,24 @@ function AuditAndQuestions({
                   </span>
                 )}
               </div>
-              <p className="mt-1 text-slate-800">{finding.issue}</p>
-            </div>
+              <p className={`min-w-0 flex-[1_1_16rem] wrap-anywhere text-slate-700 ${compact ? 'line-clamp-1' : ''}`}>{finding.issue}</p>
+            </li>
           ))}
-        </div>
+        </ul>
       )}
 
       {expanded && totalDetails > 0 && (
-        <div className="space-y-3 border-t border-amber-200/70 px-3.5 py-3">
+        <div
+          id={detailsId}
+          role={compact ? 'region' : undefined}
+          aria-label={compact ? '复核详情' : undefined}
+          tabIndex={compact ? 0 : undefined}
+          className={`space-y-2 border-t border-amber-200/70 px-3.5 py-2 ${compact ? 'max-h-[min(32vh,16rem)] overflow-y-auto overscroll-y-contain focus-visible:outline-2 focus-visible:outline-amber-600' : ''}`}
+        >
           {ordered.length > 0 && (
-            <div className="space-y-2">
+            <div className="divide-y divide-amber-200/70">
               {ordered.map((finding, index) => (
-                <div key={`${finding.category}-${finding.targetIndex ?? 'd'}-${index}`} className="rounded-lg border border-amber-200/80 bg-white px-3 py-2 text-xs">
+                <div key={`${finding.category}-${finding.targetIndex ?? 'd'}-${index}`} className="py-2 text-xs wrap-anywhere">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className={`rounded px-1.5 py-0.5 font-semibold ${FINDING_BADGE[finding.severity]}`}>
                       {FINDING_LABEL[finding.severity]}
@@ -310,7 +325,7 @@ function AuditAndQuestions({
             </div>
           )}
           {questions.length > 0 && (
-            <div className="rounded-lg border border-amber-200/70 bg-white/90 px-3 py-2.5">
+            <div className="border-t border-amber-200/70 py-2">
               <div className="mb-1.5 text-[11px] font-semibold text-amber-950">待工程确认问题（{questions.length} 项）</div>
               <ul className="list-disc space-y-1.5 pl-4 text-xs leading-5 text-slate-700">
                 {questions.map((question, index) => (
@@ -323,14 +338,14 @@ function AuditAndQuestions({
       )}
     </div>
   );
-}
+});
 
 function isMeaningfulMeta(value?: string | null) {
   const trimmed = value?.trim();
   return Boolean(trimmed && trimmed !== '未指定' && trimmed !== '-' && trimmed !== '—' && trimmed !== 'N/A');
 }
 
-function BomItemsTable({ items }: { items: AiBomMaterialItem[] }) {
+const BomItemsTable = memo(function BomItemsTable({ items }: { items: AiBomMaterialItem[] }) {
   const [expandedNotes, setExpandedNotes] = useState<Set<number>>(() => new Set());
 
   function toggleNote(index: number) {
@@ -437,274 +452,343 @@ function BomItemsTable({ items }: { items: AiBomMaterialItem[] }) {
       </table>
     </div>
   );
+});
+
+const aggregateControl = 'inline-flex min-h-8 cursor-pointer items-center justify-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-blue-50 hover:text-blue-800 focus-visible:outline-2 focus-visible:outline-blue-500 disabled:cursor-default disabled:opacity-50';
+
+function needsMaterialReview(row: AiBomAggregatedMaterial) {
+  return row.auditStatus === 'needs_review' || row.style === 'warn' || row.auditSeverity === 'blocker';
 }
 
-function AggregatedBomTable({
-  rows,
-  setMode,
-  expandedKeys,
-  onToggleKey,
-  onExpandAll,
-  onCollapseAll,
-  running = false,
-  completedCount = 0,
-  itemCount = 0,
-  onSwitchToItems,
+function updateExpandedKeys(previous: Set<string>, keys: string[], expand: boolean) {
+  const next = new Set(previous);
+  for (const key of keys) {
+    if (expand) next.add(key);
+    else next.delete(key);
+  }
+  return next;
+}
+
+const AggregatedBomRow = memo(function AggregatedBomRow({
+  row, setMode, expanded, onToggle,
+}: {
+  row: AiBomAggregatedMaterial;
+  setMode: boolean;
+  expanded: boolean;
+  onToggle: (key: string, expand: boolean) => void;
+}) {
+  const detailId = useId();
+  const hasBrand = isMeaningfulMeta(row.brand);
+  const hasColor = isMeaningfulMeta(row.colorOrCode);
+  const label = `${expanded ? '收起' : '展开'} ${row.spec} 子图来源`;
+  const partNos = row.partNos.join('、');
+  const toggle = () => onToggle(row.materialKey, !expanded);
+
+  return (
+    <>
+      <tr className={expanded ? 'bg-blue-50' : row.customerSupplied ? 'bg-slate-50/70 hover:bg-slate-100' : 'bg-white hover:bg-slate-50'}>
+        <td className={`border-l-2 pl-1 ${expanded ? 'border-blue-500' : 'border-transparent'}`}>
+          <button
+            type="button"
+            onClick={toggle}
+            aria-expanded={expanded}
+            aria-controls={expanded ? detailId : undefined}
+            aria-label={label}
+            className={`flex size-7 cursor-pointer items-center justify-center rounded-md hover:bg-blue-100 hover:text-blue-800 focus-visible:outline-2 focus-visible:outline-blue-500 ${expanded ? 'text-blue-700' : 'text-slate-500'}`}
+          >
+            {expanded ? <ChevronDown className="size-4" /> : <ChevronRight className="size-4" />}
+          </button>
+        </td>
+        <td className="px-2 py-2 font-mono font-semibold text-slate-600">{row.materialCode}</td>
+        <td className="px-2 py-2 wrap-anywhere text-slate-700">{row.category}</td>
+        <td className="px-2 py-2">
+          <div className="text-sm/5 font-semibold wrap-anywhere text-slate-900">{row.spec}</div>
+          {(hasBrand || hasColor) && (
+            <div className="flex flex-wrap items-baseline gap-x-2 text-xs/4 text-slate-600">
+              {hasBrand && <span className="font-medium wrap-anywhere">{row.brand}</span>}
+              {hasColor && <span className="wrap-anywhere">{row.colorOrCode}</span>}
+            </div>
+          )}
+        </td>
+        <td className="px-1 py-2 text-center font-mono wrap-anywhere text-slate-600">{row.unit}</td>
+        {setMode && (
+          <td className="px-2 py-2 text-right font-mono tabular-nums wrap-anywhere">
+            <div className="text-sm/5 font-semibold text-slate-900">{row.setCutQty ?? '—'}</div>
+            <div className="text-[11px] text-slate-600">净 {row.setNetQty ?? '—'}</div>
+          </td>
+        )}
+        <td className="px-2 py-2 text-right font-mono tabular-nums wrap-anywhere">
+          <div className="text-sm/5 font-semibold text-blue-800">{row.orderCutQty}</div>
+          <div className="text-[11px] text-slate-600">净 {row.orderNetQty}</div>
+        </td>
+        <td className="px-2 py-2">
+          <div className="flex flex-wrap items-center gap-1">
+            <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${SOURCE_TAG_BADGE[row.sourceTag]}`}>{row.sourceTag}</span>
+            {needsMaterialReview(row) && (
+              <span
+                title={(row.riskNotes ?? []).join('；') || '存在复核风险，请展开子图核对'}
+                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium ${row.auditSeverity === 'blocker' ? FINDING_BADGE.blocker : FINDING_BADGE.warning}`}
+              >
+                <AlertTriangle className="size-3" />需复核
+              </span>
+            )}
+          </div>
+        </td>
+        <td className="py-2 pr-2">
+          <button
+            type="button"
+            onClick={toggle}
+            aria-expanded={expanded}
+            aria-controls={expanded ? detailId : undefined}
+            aria-label={`${label}（${row.itemCount} 张）`}
+            title={partNos}
+            className={`flex min-h-7 max-w-full cursor-pointer items-center gap-1.5 rounded-md px-1.5 text-left leading-4 text-blue-800 hover:bg-blue-100 focus-visible:outline-2 focus-visible:outline-blue-500 ${expanded ? 'bg-blue-100' : 'bg-blue-50/80'}`}
+          >
+            <span className="shrink-0 font-medium tabular-nums">{row.itemCount} 张</span>
+            {row.partNos[0] && <span className="min-w-0 truncate font-mono text-slate-600">{row.partNos[0]}</span>}
+          </button>
+        </td>
+      </tr>
+      {expanded && (
+        <tr id={detailId} className="bg-blue-50/50">
+          <td colSpan={setMode ? 9 : 8} className="border-l-2 border-blue-500 px-4 py-2.5">
+            <div className="text-xs font-semibold text-slate-700">子图用量构成（{row.breakdown.length} 条）</div>
+            {!!row.riskNotes?.length && (
+              <p className="mt-1 border-l-2 border-amber-400 pl-2 text-xs/5 wrap-anywhere text-amber-900">
+                风险提示：{row.riskNotes.join('；')}
+              </p>
+            )}
+            <ul className="mt-1 grid grid-cols-[repeat(auto-fit,minmax(14rem,1fr))] gap-x-4">
+              {row.breakdown.map((part, index) => (
+                <li key={`${part.jobId}-${index}`} className="min-w-0 border-t border-blue-100 py-1.5 text-xs/5">
+                  <div className="font-semibold wrap-anywhere text-slate-800">{part.itemKey} · {part.partNo}</div>
+                  {isMeaningfulMeta(part.colorOrCode) && <div className="wrap-anywhere text-slate-600">{part.colorOrCode}</div>}
+                  <div className="font-mono tabular-nums wrap-anywhere text-slate-700">
+                    净 {part.netQty} / 含余量 {part.cutQty} × {setMode ? `${part.qtyPerSet}/套` : `${part.quantity} 件`}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </td>
+        </tr>
+      )}
+    </>
+  );
+});
+
+const AggregatedBomTable = memo(function AggregatedBomTable({
+  rows, setMode, running, completedCount, itemCount, onSwitchToItems,
 }: {
   rows: AiBomAggregatedMaterial[];
   setMode: boolean;
-  expandedKeys: Set<string>;
-  onToggleKey: (key: string) => void;
-  onExpandAll: (keys: string[]) => void;
-  onCollapseAll: () => void;
-  running?: boolean;
-  completedCount?: number;
-  itemCount?: number;
-  onSwitchToItems?: () => void;
+  running: boolean;
+  completedCount: number;
+  itemCount: number;
+  onSwitchToItems: () => void;
 }) {
   const [keyword, setKeyword] = useState('');
-  const [categoryFilter, setCategoryFilter] = useState('全部');
+  const [categoryFilter, setCategoryFilter] = useState('');
+  const [reviewOnly, setReviewOnly] = useState(false);
+  const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set());
+  const [sourcesPending, startSourcesTransition] = useTransition();
+  const searchRef = useRef<HTMLInputElement>(null);
+
+  const { categoryCounts, categoryOptions, materials } = useMemo(() => {
+    const categoryCounts = new Map<string, number>();
+    const materials = rows.map(row => {
+      if (row.category) categoryCounts.set(row.category, (categoryCounts.get(row.category) ?? 0) + 1);
+      return {
+        row,
+        needsReview: needsMaterialReview(row),
+        searchFields: [row.materialCode, row.category, row.spec, row.brand, row.colorOrCode, ...row.partNos]
+          .map(value => value.toLowerCase()),
+      };
+    });
+    const categoryOptions = Array.from(categoryCounts, ([category, count]) => (
+      <option key={category} value={category}>{category}（{count}）</option>
+    ));
+    return { categoryCounts, categoryOptions, materials };
+  }, [rows]);
+
+  const activeCategory = categoryCounts.has(categoryFilter) ? categoryFilter : '';
+  const normalizedKeyword = keyword.trim().toLowerCase();
+  const filteredRows = useMemo(() => materials.filter(({ row, needsReview, searchFields }) => (
+    (!activeCategory || row.category === activeCategory)
+    && (!reviewOnly || needsReview)
+    && (!normalizedKeyword || searchFields.some(field => field.includes(normalizedKeyword)))
+  )).map(({ row }) => row), [materials, activeCategory, reviewOnly, normalizedKeyword]);
+
+  const toggleKey = useCallback((key: string, expand: boolean) => {
+    setExpandedKeys(prev => updateExpandedKeys(prev, [key], expand));
+  }, []);
+
+  const allFilteredExpanded = filteredRows.length > 0 && filteredRows.every(row => expandedKeys.has(row.materialKey));
+  function toggleFilteredSources() {
+    const keys = filteredRows.map(row => row.materialKey);
+    const expand = !allFilteredExpanded;
+    startSourcesTransition(() => {
+      setExpandedKeys(prev => updateExpandedKeys(prev, keys, expand));
+    });
+  }
+
+  function clearFilters() {
+    setKeyword('');
+    setCategoryFilter('');
+    setReviewOnly(false);
+  }
 
   if (!rows.length) {
-    if (running) {
-      return (
-        <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-blue-200 bg-blue-50/40 p-8 text-center">
-          <LoaderCircle className="h-6 w-6 animate-spin text-blue-600" />
-          <div className="space-y-1">
-            <p className="text-sm font-medium text-slate-800">
-              整套拆解进行中（已完成 {completedCount}/{itemCount} 张子图）
-            </p>
-            <p className="text-xs text-slate-500">
-              全部子图完成后将自动按「规格 + 单位 + 客供」生成整套汇总 BOM；现在可先查看已完成子图的逐图明细。
-            </p>
-          </div>
-          {onSwitchToItems && (
-            <button type="button" onClick={onSwitchToItems} className={secondaryBtn}>
-              查看逐图明细 BOM
-            </button>
-          )}
-        </div>
-      );
-    }
-    return (
-      <div className="rounded-xl border border-dashed border-slate-300 bg-white p-8 text-center text-sm text-slate-500">
-        暂无可汇总的物料明细。
+    return running ? (
+      <div className="flex flex-col items-center gap-2 rounded-lg border border-dashed border-blue-200 bg-blue-50/40 p-6 text-center">
+        <LoaderCircle className="size-5 animate-spin text-blue-600" />
+        <p className="text-sm font-medium text-slate-800">整套拆解进行中（已完成 {completedCount}/{itemCount} 张子图）</p>
+        <p className="text-xs text-slate-600">全部子图完成后将自动按规格、单位和客供汇总。</p>
+        <button type="button" onClick={onSwitchToItems} className={aggregateControl}>查看逐图明细 BOM</button>
       </div>
+    ) : (
+      <p className="rounded-lg border border-dashed border-slate-300 p-6 text-center text-sm text-slate-600">暂无可汇总的物料明细。</p>
     );
   }
 
-  const categories = ['全部', ...Array.from(new Set(rows.map(row => row.category).filter(Boolean)))];
-  const activeCategory = categories.includes(categoryFilter) ? categoryFilter : '全部';
-  const normalizedKeyword = keyword.trim().toLowerCase();
-  const filteredRows = rows.filter(row => {
-    if (activeCategory !== '全部' && row.category !== activeCategory) return false;
-    if (!normalizedKeyword) return true;
-    return [row.materialCode, row.category, row.spec, row.brand, row.colorOrCode, ...row.partNos]
-      .some(field => field.toLowerCase().includes(normalizedKeyword));
-  });
-
-  const colSpan = setMode ? 9 : 8;
-  const allFilteredExpanded = filteredRows.length > 0 && filteredRows.every(row => expandedKeys.has(row.materialKey));
-
   return (
-    <div className="space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {categories.map(cat => {
-            const active = activeCategory === cat;
-            const count = cat === '全部' ? rows.length : rows.filter(r => r.category === cat).length;
-            return (
-              <button
-                key={cat}
-                type="button"
-                onClick={() => setCategoryFilter(cat)}
-                className={`cursor-pointer rounded-md px-2 py-1 text-xs font-medium transition-colors ${
-                  active ? 'bg-slate-900 text-white shadow-2xs' : 'bg-white text-slate-600 ring-1 ring-inset ring-slate-200 hover:bg-slate-100'
-                }`}
-              >
-                {cat} <span className={`ml-0.5 tabular-nums ${active ? 'text-white/75' : 'text-slate-400'}`}>{count}</span>
-              </button>
-            );
-          })}
+    <div className="@container">
+      <div className="sticky top-0 z-20 flex flex-wrap items-center gap-x-2 gap-y-1.5 border border-slate-200 bg-slate-50 p-2 @min-[810px]:h-12 @min-[810px]:flex-nowrap @min-[810px]:py-0">
+        <div className="relative min-w-36 flex-[1_1_12rem] sm:max-w-64">
+          <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-slate-500" />
+          <input
+            ref={searchRef}
+            type="text"
+            value={keyword}
+            onChange={event => setKeyword(event.target.value)}
+            placeholder="搜索规格、品牌或图号"
+            aria-label="筛选汇总物料"
+            className="h-8 w-full rounded-md border border-slate-300 bg-white pr-8 pl-8 text-xs text-slate-900 focus-visible:outline-2 focus-visible:outline-blue-500"
+          />
+          {keyword && (
+            <button
+              type="button"
+              aria-label="清除搜索"
+              onClick={() => {
+                setKeyword('');
+                searchRef.current?.focus();
+              }}
+              className="absolute top-0.5 right-0.5 flex size-7 cursor-pointer items-center justify-center rounded text-slate-500 hover:bg-blue-50 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-blue-500"
+            >
+              <X className="size-3.5" />
+            </button>
+          )}
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative">
-            <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-            <input
-              type="text"
-              value={keyword}
-              onChange={event => setKeyword(event.target.value)}
-              placeholder="搜索规格 / 品牌 / 图号…"
-              aria-label="筛选汇总物料"
-              className="w-44 rounded-md border border-slate-300 bg-white py-1 pr-7 pl-8 text-xs text-slate-900 outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-100"
-            />
-            {keyword && (
-              <button
-                type="button"
-                onClick={() => setKeyword('')}
-                aria-label="清除搜索"
-                className="absolute top-1/2 right-1.5 -translate-y-1/2 cursor-pointer text-slate-400 hover:text-slate-700"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            )}
-          </div>
-          <button
-            type="button"
-            onClick={() => (allFilteredExpanded ? onCollapseAll() : onExpandAll(filteredRows.map(r => r.materialKey)))}
-            className={compactBtn}
-          >
-            {allFilteredExpanded ? '收起全部来源' : '展开全部来源'}
-          </button>
-        </div>
+        <select
+          aria-label="物料类别"
+          value={activeCategory}
+          onChange={event => setCategoryFilter(event.target.value)}
+          className={`${aggregateControl} max-w-44`}
+        >
+          <option value="">全部类别（{rows.length}）</option>
+          {categoryOptions}
+        </select>
+        <label className="inline-flex min-h-8 cursor-pointer items-center gap-1.5 whitespace-nowrap px-1 text-xs font-medium text-slate-700">
+          <input
+            type="checkbox"
+            checked={reviewOnly}
+            onChange={event => setReviewOnly(event.target.checked)}
+            className="size-3.5 cursor-pointer accent-blue-600 focus-visible:outline-2 focus-visible:outline-blue-500"
+          />
+          只看需复核
+        </label>
+        <span role="status" className="ml-auto whitespace-nowrap text-xs tabular-nums text-slate-600">
+          {filteredRows.length} / {rows.length} 项
+        </span>
+        {(keyword || activeCategory || reviewOnly) && filteredRows.length > 0 && (
+          <button type="button" onClick={clearFilters} className={aggregateControl}>清空筛选</button>
+        )}
+        <button
+          type="button"
+          onClick={toggleFilteredSources}
+          aria-busy={sourcesPending}
+          disabled={sourcesPending || !filteredRows.length}
+          className={`${aggregateControl} min-w-28 whitespace-nowrap`}
+        >
+          {sourcesPending && <LoaderCircle className="size-3.5 motion-safe:animate-spin" />}
+          {sourcesPending ? '更新来源中…' : allFilteredExpanded ? '收起全部来源' : '展开全部来源'}
+        </button>
       </div>
-
       {filteredRows.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-slate-300 bg-white p-6 text-center text-xs text-slate-500">
-          未找到匹配「{keyword}」的汇总物料。
+        <div className="flex flex-col items-center gap-2 rounded-b-lg border border-t-0 border-slate-200 p-6 text-sm text-slate-600">
+          <p>没有匹配的物料</p>
+          <button type="button" onClick={clearFilters} className={aggregateControl}>清空筛选</button>
         </div>
       ) : (
-        <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
-          <table className="w-full divide-y divide-slate-200 text-left text-xs">
-            <thead className="bg-slate-50 text-slate-600">
+        <div
+          role="region"
+          aria-label="汇总物料表格"
+          tabIndex={0}
+          className="overflow-x-auto rounded-b-lg border border-t-0 border-slate-200 bg-white focus-visible:outline-2 focus-visible:outline-blue-500 @min-[810px]:overflow-visible"
+        >
+          <table className={`w-full table-fixed text-left text-xs ${setMode ? 'min-w-[800px]' : 'min-w-[720px]'}`}>
+            <colgroup>
+              <col className="w-9" />
+              <col className="w-12" />
+              <col className="w-24 2xl:w-28" />
+              <col />
+              <col className="w-12" />
+              {setMode && <col className="w-20" />}
+              <col className="w-20" />
+              <col className="w-24" />
+              <col className="w-40" />
+            </colgroup>
+            <thead className="bg-slate-100 text-slate-700 shadow-[inset_0_-1px_0_#e2e8f0] @min-[810px]:sticky @min-[810px]:top-12 @min-[810px]:z-10">
               <tr>
-                <th className="w-8 px-2 py-2.5" />
-                <th className="whitespace-nowrap px-2.5 py-2.5 font-semibold">编码</th>
-                <th className="whitespace-nowrap px-2.5 py-2.5 font-semibold">类别</th>
-                <th className="min-w-44 whitespace-nowrap px-2.5 py-2.5 font-semibold">规格型号 / 品牌</th>
-                <th className="w-12 whitespace-nowrap px-2 py-2.5 text-center font-semibold">单位</th>
-                {setMode && <th className="whitespace-nowrap px-2.5 py-2.5 text-right font-semibold">单套用量</th>}
-                <th className="whitespace-nowrap px-2.5 py-2.5 text-right font-semibold">订单用量</th>
-                <th className="whitespace-nowrap px-2.5 py-2.5 font-semibold">来源</th>
-                <th className="whitespace-nowrap px-2.5 py-2.5 font-semibold">涉及子图</th>
+                <th scope="col"><span className="sr-only">展开</span></th>
+                <th scope="col" className="px-2 py-2.5 font-semibold">编码</th>
+                <th scope="col" className="px-2 py-2.5 font-semibold">类别</th>
+                <th scope="col" className="px-2 py-2.5 font-semibold">规格型号 / 品牌</th>
+                <th scope="col" className="px-1 py-2.5 text-center font-semibold">单位</th>
+                {setMode && <th scope="col" className="px-2 py-2.5 text-right font-semibold">单套用量</th>}
+                <th scope="col" className="px-2 py-2.5 text-right font-semibold">订单用量</th>
+                <th scope="col" className="px-2 py-2.5 font-semibold">来源 / 复核</th>
+                <th scope="col" className="py-2.5 pr-2 font-semibold">涉及子图</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {filteredRows.map(row => {
-                const expanded = expandedKeys.has(row.materialKey);
-                const hasBrand = isMeaningfulMeta(row.brand);
-                const hasColor = isMeaningfulMeta(row.colorOrCode);
-                return (
-                  <Fragment key={row.materialKey}>
-                    <tr
-                      className={
-                        row.customerSupplied
-                          ? 'bg-slate-50/70 text-slate-500'
-                          : row.style === 'warn'
-                            ? 'bg-amber-50/70 hover:bg-amber-50'
-                            : 'bg-white hover:bg-slate-50/70'
-                      }
-                    >
-                      <td className="px-2 py-2.5">
-                        <button
-                          type="button"
-                          onClick={() => onToggleKey(row.materialKey)}
-                          aria-expanded={expanded}
-                          aria-label={`展开 ${row.spec} 子图来源`}
-                          className="flex h-6 w-6 cursor-pointer items-center justify-center rounded text-slate-500 hover:bg-slate-200/70 hover:text-slate-900"
-                        >
-                          {expanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-                        </button>
-                      </td>
-                      <td className="whitespace-nowrap px-2.5 py-2.5 font-mono font-semibold text-slate-700">{row.materialCode}</td>
-                      <td className="whitespace-nowrap px-2.5 py-2.5 font-medium text-slate-800">{row.category}</td>
-                      <td className="px-2.5 py-2.5">
-                        <div className="font-semibold text-slate-900 wrap-anywhere">{row.spec}</div>
-                        {(hasBrand || hasColor) && (
-                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
-                            {hasBrand && <span className="rounded bg-slate-100 px-1.5 py-0.2 font-medium text-slate-700">{row.brand}</span>}
-                            {hasColor && <span className="wrap-anywhere">{row.colorOrCode}</span>}
-                          </div>
-                        )}
-                      </td>
-                      <td className="whitespace-nowrap px-2 py-2.5 text-center font-mono text-slate-600">{row.unit}</td>
-                      {setMode && (
-                        <td className="whitespace-nowrap px-2.5 py-2.5 text-right font-mono tabular-nums">
-                          <div className="font-semibold text-slate-900">{row.setCutQty ?? '—'}</div>
-                          <div className="text-[10px] text-slate-400">净 {row.setNetQty ?? '—'}</div>
-                        </td>
-                      )}
-                      <td className="whitespace-nowrap px-2.5 py-2.5 text-right font-mono tabular-nums">
-                        <div className="font-semibold text-blue-700">{row.orderCutQty}</div>
-                        <div className="text-[10px] text-slate-400">净 {row.orderNetQty}</div>
-                      </td>
-                      <td className="whitespace-nowrap px-2.5 py-2.5">
-                        <div className="flex flex-wrap items-center gap-1">
-                          <span className={`inline-flex rounded px-1.5 py-0.5 text-[11px] font-medium ${SOURCE_TAG_BADGE[row.sourceTag]}`}>
-                            {row.sourceTag}
-                          </span>
-                          {(row.auditStatus === 'needs_review' || row.style === 'warn') && (
-                            <span
-                              title={(row.riskNotes ?? []).join('；') || '存在复核风险，请展开子图核对'}
-                              className={`inline-flex rounded px-1.5 py-0.5 text-[11px] font-medium ${
-                                row.auditSeverity === 'blocker' ? 'bg-red-100 text-red-700' : 'bg-amber-100 text-amber-800'
-                              }`}
-                            >
-                              需复核
-                            </span>
-                          )}
-                        </div>
-                      </td>
-                      <td className="whitespace-nowrap px-2.5 py-2.5">
-                        <button
-                          type="button"
-                          onClick={() => onToggleKey(row.materialKey)}
-                          title={row.partNos.join('、')}
-                          className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700 transition-colors hover:bg-blue-50 hover:text-blue-700"
-                        >
-                          <span className="tabular-nums">{row.itemCount} 张</span>
-                          <span className="max-w-28 truncate text-slate-500">({row.partNos.join('、')})</span>
-                        </button>
-                      </td>
-                    </tr>
-                    {expanded && (
-                      <tr className="bg-slate-50/80">
-                        <td colSpan={colSpan} className="px-6 py-3">
-                          <div className="text-[11px] font-semibold text-slate-600">子图用量构成（{row.breakdown.length} 条）</div>
-                          {row.riskNotes && row.riskNotes.length > 0 && (
-                            <div className="mt-1.5 rounded-md border border-amber-200 bg-amber-50/80 px-2.5 py-1.5 text-[11px] text-amber-900">
-                              风险提示：{row.riskNotes.join('；')}
-                            </div>
-                          )}
-                          <div className="mt-1.5 grid gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
-                            {row.breakdown.map((part, idx) => (
-                              <div key={`${part.jobId}-${idx}`} className="flex items-center justify-between gap-2 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs">
-                                <div className="min-w-0">
-                                  <div className="truncate font-medium text-slate-800">{part.itemKey} · {part.partNo}</div>
-                                  {isMeaningfulMeta(part.colorOrCode) && (
-                                    <div className="truncate text-[11px] text-slate-500">{part.colorOrCode}</div>
-                                  )}
-                                </div>
-                                <span className="shrink-0 font-mono tabular-nums text-slate-600">
-                                  净 {part.netQty} / 含余量 {part.cutQty} × {setMode ? `${part.qtyPerSet}/套` : `${part.quantity}件`}
-                                </span>
-                              </div>
-                            ))}
-                          </div>
-                        </td>
-                      </tr>
-                    )}
-                  </Fragment>
-                );
-              })}
+              {filteredRows.map(row => (
+                <AggregatedBomRow key={row.materialKey} row={row} setMode={setMode} expanded={expandedKeys.has(row.materialKey)} onToggle={toggleKey} />
+              ))}
             </tbody>
           </table>
         </div>
       )}
     </div>
   );
+});
+
+const historyDockQuery = '(min-width: 1200px)';
+
+function subscribeToHistoryDock(onChange: () => void) {
+  const query = window.matchMedia?.(historyDockQuery);
+  query?.addEventListener('change', onChange);
+  return () => query?.removeEventListener('change', onChange);
+}
+
+function getHistoryDock() {
+  return window.matchMedia?.(historyDockQuery).matches ?? true;
 }
 
 export default function AiBomPage({ userId }: { userId: string }) {
   const [workspaceMode, setWorkspaceMode] = useState<'single' | 'project'>('single');
   const [historyTab, setHistoryTab] = useState<'single' | 'project'>('single');
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const historyDocked = useSyncExternalStore(subscribeToHistoryDock, getHistoryDock, () => true);
+  const [sidebarOverride, setSidebarOpen] = useState<boolean | null>(null);
+  const sidebarOpen = sidebarOverride ?? historyDocked;
+  const historyId = useId();
+  const [pendingSelection, setPendingSelection] = useState<{ mode: 'single' | 'project'; id: string } | null>(null);
 
   const [jobs, setJobs] = useState<AiBomJobSummary[]>([]);
   const [projects, setProjects] = useState<AiBomProjectHistory[]>([]);
   const [activeJob, setActiveJob] = useState<AiBomJobDetail | null>(null);
   const [activeProject, setActiveProject] = useState<AiBomProject | null>(null);
   const [historyError, setHistoryError] = useState('');
+  const [historySelectionError, setHistorySelectionError] = useState('');
 
   // 单图表单状态
   const [singleFiles, setSingleFiles] = useState<File[]>([]);
@@ -731,8 +815,9 @@ export default function AiBomPage({ userId }: { userId: string }) {
   const [projectDragging, setProjectDragging] = useState(false);
   const [projectViewTab, setProjectViewTab] = useState<'summary' | 'items'>('summary');
   const [childFilter, setChildFilter] = useState<'all' | 'completed' | 'needs_review' | 'active' | 'queued' | 'failed'>('all');
-  const [expandedMaterialKeys, setExpandedMaterialKeys] = useState<Set<string>>(() => new Set());
   const [expandedChildIds, setExpandedChildIds] = useState<Set<string>>(() => new Set());
+  const [childrenPending, startChildrenTransition] = useTransition();
+  const showChildItems = useCallback(() => setProjectViewTab('items'), []);
 
   // 复制提示反馈
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -740,6 +825,7 @@ export default function AiBomPage({ userId }: { userId: string }) {
 
   const nextDraftId = useRef(0);
   const selectionSeqRef = useRef(0);
+  const workspaceScrollRef = useRef<HTMLDivElement>(null);
   const importRequestRef = useRef(false);
   const draftGroupsRef = useRef<DraftGroup[]>([]);
   const singleFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -1095,7 +1181,6 @@ export default function AiBomPage({ userId }: { userId: string }) {
       setActiveProject(started);
       setProjectViewTab(started.aggregatedBom.length > 0 ? 'summary' : 'items');
       setChildFilter('all');
-      setExpandedMaterialKeys(new Set());
       setExpandedChildIds(new Set());
       setDraftProjectId(null);
       updateDraftGroups([]);
@@ -1138,20 +1223,28 @@ export default function AiBomPage({ userId }: { userId: string }) {
 
   async function handleSelectJob(jobId: string) {
     const seq = ++selectionSeqRef.current;
+    setPendingSelection({ mode: 'single', id: jobId });
+    setHistorySelectionError('');
     setActionError('');
     try {
       const detail = await getAiBomJob(userId, jobId);
       if (selectionSeqRef.current !== seq) return;
       setActiveJob(detail);
       switchWorkspaceMode('single');
+      if (!historyDocked) setSidebarOpen(false);
+      workspaceScrollRef.current?.scrollTo?.({ top: 0 });
     } catch (error) {
       if (selectionSeqRef.current !== seq) return;
-      setActionError(errorMessage(error));
+      setHistorySelectionError(errorMessage(error));
+    } finally {
+      if (selectionSeqRef.current === seq) setPendingSelection(null);
     }
   }
 
   async function handleSelectProject(projectId: string) {
     const seq = ++selectionSeqRef.current;
+    setPendingSelection({ mode: 'project', id: projectId });
+    setHistorySelectionError('');
     setActionError('');
     try {
       const detail = await getAiBomProject(userId, projectId);
@@ -1159,13 +1252,16 @@ export default function AiBomPage({ userId }: { userId: string }) {
       setActiveProject(detail);
       setProjectViewTab(detail.aggregatedBom.length === 0 && isActiveStatus(detail.status) ? 'items' : 'summary');
       setChildFilter('all');
-      setExpandedMaterialKeys(new Set());
       setExpandedChildIds(new Set());
       if (draftGroupsRef.current.length === 0) setProjectFormExpanded(false);
       switchWorkspaceMode('project');
+      if (!historyDocked) setSidebarOpen(false);
+      workspaceScrollRef.current?.scrollTo?.({ top: 0 });
     } catch (error) {
       if (selectionSeqRef.current !== seq) return;
-      setActionError(errorMessage(error));
+      setHistorySelectionError(errorMessage(error));
+    } finally {
+      if (selectionSeqRef.current === seq) setPendingSelection(null);
     }
   }
 
@@ -1265,30 +1361,19 @@ export default function AiBomPage({ userId }: { userId: string }) {
   const singleTotalBytes = singleFiles.reduce((sum, file) => sum + file.size, 0);
   const showProjectForm = projectFormExpanded || !activeProject || draftGroups.length > 0;
 
-  function toggleExpandedMaterial(key: string) {
-    setExpandedMaterialKeys(prev => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
-  }
-
-  function toggleExpandedChild(id: string) {
-    setExpandedChildIds(prev => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
+  function toggleExpandedChild(id: string, expand: boolean) {
+    setExpandedChildIds(prev => updateExpandedKeys(prev, [id], expand));
   }
 
   return (
-    <div className="flex h-full min-h-0 overflow-hidden bg-slate-100">
+    <div className="relative flex h-full min-h-0 overflow-hidden bg-slate-100">
       {/* 左侧历史侧边栏 */}
       <aside
-        className={`flex shrink-0 flex-col border-r border-slate-200 bg-white transition-[width] duration-200 ${
-          sidebarOpen ? 'w-64' : 'w-12'
+        id={historyId}
+        aria-label="纯 BOM 历史记录"
+        hidden={!sidebarOpen && !historyDocked}
+        className={`shrink-0 flex-col border-r border-slate-200 bg-white ${
+          sidebarOpen ? 'absolute inset-y-0 left-0 z-30 flex w-60 shadow-xl min-[1200px]:static min-[1200px]:w-52 min-[1200px]:shadow-none' : 'w-10 min-[1200px]:flex'
         }`}
       >
         <div className={`flex h-12 shrink-0 items-center border-b border-slate-200 px-2 ${sidebarOpen ? 'justify-between' : 'justify-center'}`}>
@@ -1307,7 +1392,8 @@ export default function AiBomPage({ userId }: { userId: string }) {
             )}
             <button
               type="button"
-              onClick={() => setSidebarOpen(prev => !prev)}
+              onClick={() => setSidebarOpen(!sidebarOpen)}
+              aria-expanded={sidebarOpen}
               title={sidebarOpen ? '收起历史栏' : '展开历史栏'}
               aria-label={sidebarOpen ? '收起历史栏' : '展开历史栏'}
               className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-slate-500 hover:bg-slate-100 hover:text-slate-900"
@@ -1343,6 +1429,11 @@ export default function AiBomPage({ userId }: { userId: string }) {
             {historyError && (
               <div className="m-2 rounded-lg bg-red-50 px-2.5 py-2 text-xs text-red-700">{historyError}</div>
             )}
+            {historySelectionError && (
+              <div role="alert" className="mx-2 mt-2 rounded-md bg-red-50 px-2.5 py-2 text-xs/5 text-red-800">
+                {historySelectionError} 可再次点击记录重试。
+              </div>
+            )}
 
             <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto p-2">
               {historyTab === 'single' ? (
@@ -1351,20 +1442,23 @@ export default function AiBomPage({ userId }: { userId: string }) {
                 ) : (
                   jobs.map(job => {
                     const selected = activeJob?.id === job.id && workspaceMode === 'single';
+                    const pending = pendingSelection?.mode === 'single' && pendingSelection.id === job.id;
                     return (
                       <div
                         key={job.id}
-                        className={`group rounded-lg border p-2.5 text-xs transition-colors ${
-                          selected ? 'border-blue-500 bg-blue-50/50' : 'border-slate-200 bg-white hover:border-slate-300'
+                        className={`group rounded-lg border p-2 text-xs transition-colors ${
+                          selected ? 'border-blue-300 bg-blue-50 ring-1 ring-blue-100' : pending ? 'border-blue-300 bg-slate-50' : 'border-slate-200 bg-white hover:border-slate-300'
                         }`}
                       >
                         <div className="flex items-start justify-between gap-1.5">
                           <button
                             type="button"
                             onClick={() => void handleSelectJob(job.id)}
-                            className="min-w-0 flex-1 cursor-pointer text-left"
+                            aria-current={selected || undefined}
+                            aria-busy={pending}
+                            className="min-w-0 flex-1 cursor-pointer rounded-sm text-left focus-visible:outline-2 focus-visible:outline-blue-500"
                           >
-                            <p className="truncate font-semibold text-slate-900">{job.title}</p>
+                            <p className={`truncate font-semibold ${selected ? 'text-blue-900' : 'text-slate-900'}`} title={job.title}>{job.title}</p>
                             <div className="mt-1 flex flex-wrap items-center gap-1.5">
                               <span className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${STATUS_BADGE[job.status] ?? 'bg-slate-100 text-slate-700'}`}>
                                 {isActiveStatus(job.status) && <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-blue-600" />}
@@ -1372,6 +1466,11 @@ export default function AiBomPage({ userId }: { userId: string }) {
                               </span>
                               <span className="text-[11px] text-slate-500">{dateFormat.format(new Date(job.createdAt))}</span>
                             </div>
+                            {pending && (
+                              <span className="mt-1 flex items-center gap-1 text-[11px] font-medium text-blue-700">
+                                <LoaderCircle className="size-3 animate-spin" />加载详情中
+                              </span>
+                            )}
                           </button>
                           {!isActiveStatus(job.status) && (
                             <button
@@ -1394,20 +1493,23 @@ export default function AiBomPage({ userId }: { userId: string }) {
               ) : (
                 projects.map(project => {
                   const selected = activeProject?.id === project.id && workspaceMode === 'project';
+                  const pending = pendingSelection?.mode === 'project' && pendingSelection.id === project.id;
                   return (
                     <div
                       key={project.id}
-                      className={`group rounded-lg border p-2.5 text-xs transition-colors ${
-                        selected ? 'border-blue-500 bg-blue-50/50' : 'border-slate-200 bg-white hover:border-slate-300'
+                      className={`group rounded-lg border p-2 text-xs transition-colors ${
+                        selected ? 'border-blue-300 bg-blue-50 ring-1 ring-blue-100' : pending ? 'border-blue-300 bg-slate-50' : 'border-slate-200 bg-white hover:border-slate-300'
                       }`}
                     >
                       <div className="flex items-start justify-between gap-1.5">
                         <button
                           type="button"
                           onClick={() => void handleSelectProject(project.id)}
-                          className="min-w-0 flex-1 cursor-pointer text-left"
+                          aria-current={selected || undefined}
+                          aria-busy={pending}
+                          className="min-w-0 flex-1 cursor-pointer rounded-sm text-left focus-visible:outline-2 focus-visible:outline-blue-500"
                         >
-                          <p className="truncate font-semibold text-slate-900">{project.name}</p>
+                          <p className={`truncate font-semibold ${selected ? 'text-blue-900' : 'text-slate-900'}`} title={project.name}>{project.name}</p>
                           <div className="mt-1 flex flex-wrap items-center gap-1.5">
                             <span className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${STATUS_BADGE[project.status] ?? 'bg-slate-100 text-slate-700'}`}>
                               {isActiveStatus(project.status) && <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-blue-600" />}
@@ -1418,6 +1520,11 @@ export default function AiBomPage({ userId }: { userId: string }) {
                             </span>
                             <span className="text-[11px] text-slate-400">{dateFormat.format(new Date(project.createdAt))}</span>
                           </div>
+                          {pending && (
+                            <span className="mt-1 flex items-center gap-1 text-[11px] font-medium text-blue-700">
+                              <LoaderCircle className="size-3 animate-spin" />加载详情中
+                            </span>
+                          )}
                         </button>
                         {!isActiveStatus(project.status) && (
                           <button
@@ -1442,7 +1549,8 @@ export default function AiBomPage({ userId }: { userId: string }) {
 
       {/* 主工作区 */}
       <div
-        className="min-w-0 flex-1 overflow-y-auto p-4 sm:p-5"
+        ref={workspaceScrollRef}
+        className="min-w-0 flex-1 overflow-y-auto px-2 pb-2 [scrollbar-gutter:stable] sm:px-3 sm:pb-3"
         onDragOver={event => {
           const hasFiles = Array.from(event.dataTransfer?.types ?? []).includes('Files')
             || (event.dataTransfer?.files?.length ?? 0) > 0
@@ -1474,24 +1582,30 @@ export default function AiBomPage({ userId }: { userId: string }) {
           }
         }}
       >
-        <div className="mx-auto max-w-6xl space-y-4">
+        <div className="mx-auto max-w-7xl space-y-2.5 pt-2 sm:pt-3">
           {/* 顶部模式切换 */}
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 shadow-2xs">
-            <div className="min-w-0">
-              <h2 className="text-base font-semibold text-slate-900">AI 纯 BOM 拆解工作台</h2>
-              <p className="text-xs text-slate-500">
-                仅抽取图纸 BOM 与工程复核疑点（无价格/工价噪音），拖入压缩包或项目特征图纸将自动切换至整套项目。
-              </p>
-            </div>
-            <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-sm" role="tablist">
+          <div className="flex flex-wrap items-center gap-2">
+            {!sidebarOpen && !historyDocked && (
+              <button
+                type="button"
+                aria-label="展开历史栏"
+                aria-controls={historyId}
+                aria-expanded={false}
+                onClick={() => setSidebarOpen(true)}
+                className={aggregateControl}
+              >
+                <PanelLeftOpen className="size-4" />历史
+              </button>
+            )}
+            <div className="inline-flex max-w-full rounded-lg border border-slate-200 bg-white p-0.5 text-xs" role="tablist" aria-label="BOM 模式">
               <button
                 type="button"
                 role="tab"
                 aria-selected={workspaceMode === 'single'}
                 disabled={importing}
                 onClick={() => switchWorkspaceMode('single')}
-                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition-colors disabled:opacity-60 ${
-                  workspaceMode === 'single' ? 'bg-white text-blue-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1.5 font-medium transition-colors focus-visible:outline-2 focus-visible:outline-blue-500 disabled:opacity-60 ${
+                  workspaceMode === 'single' ? 'bg-blue-50 text-blue-800' : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 <FileSpreadsheet className="h-4 w-4" />
@@ -1508,12 +1622,12 @@ export default function AiBomPage({ userId }: { userId: string }) {
                 aria-selected={workspaceMode === 'project'}
                 disabled={importing}
                 onClick={() => switchWorkspaceMode('project')}
-                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition-colors disabled:opacity-60 ${
-                  workspaceMode === 'project' ? 'bg-white text-blue-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1.5 font-medium transition-colors focus-visible:outline-2 focus-visible:outline-blue-500 disabled:opacity-60 ${
+                  workspaceMode === 'project' ? 'bg-blue-50 text-blue-800' : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 <Layers className="h-4 w-4" />
-                <span>整套项目（1~{MAX_PROJECT_DRAWINGS} 张子图）</span>
+                <span>整套项目</span>
                 {draftGroups.length > 0 && (
                   <span className={`rounded-full px-1.5 py-0.2 text-[11px] font-semibold tabular-nums ${
                     isOverProjectLimit ? 'bg-red-100 text-red-700' : 'bg-blue-100 text-blue-700'
@@ -1523,8 +1637,32 @@ export default function AiBomPage({ userId }: { userId: string }) {
                 )}
               </button>
             </div>
+            {workspaceMode === 'project' && !showProjectForm && (
+              <div
+                role="group"
+                aria-label="整套项目图纸拖放区"
+                onDrop={event => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setProjectDragging(false);
+                  setProjectFormExpanded(true);
+                  void handleProjectImport(() => extractDroppedEntries(event.dataTransfer));
+                }}
+                className={`ml-auto flex flex-wrap items-center gap-x-2 rounded-md ${projectDragging ? 'bg-blue-50 ring-2 ring-blue-400' : ''}`}
+              >
+                <span className="hidden text-xs text-slate-500 sm:inline">拖入图纸、文件夹或压缩包</span>
+                <button type="button" onClick={() => setProjectFormExpanded(true)} className={aggregateControl}>
+                  <UploadCloud className="size-4 text-blue-700" />新建项目
+                </button>
+              </div>
+            )}
           </div>
 
+          {!sidebarOpen && historySelectionError && (
+            <div role="alert" className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs/5 text-red-800">
+              {historySelectionError} 可从历史栏重新打开记录。
+            </div>
+          )}
           {actionError && (
             <div role="alert" className="flex items-center justify-between rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-sm text-red-700">
               <span>{actionError}</span>
@@ -1786,15 +1924,6 @@ export default function AiBomPage({ userId }: { userId: string }) {
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setSidebarOpen(prev => !prev)}
-                        title={sidebarOpen ? '收起历史栏，进入宽屏查看' : '展开历史栏'}
-                        className="hidden cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 lg:inline-flex"
-                      >
-                        {sidebarOpen ? <PanelLeftClose className="h-3.5 w-3.5" /> : <PanelLeftOpen className="h-3.5 w-3.5" />}
-                        {sidebarOpen ? '宽屏查看' : '展开历史栏'}
-                      </button>
                       {isActiveStatus(activeJob.status) && (
                         <button type="button" onClick={() => void handleCancelJob(activeJob.id)} className={secondaryBtn}>
                           取消任务
@@ -1865,42 +1994,7 @@ export default function AiBomPage({ userId }: { userId: string }) {
           {/* 模式二：整套项目纯 BOM（1~30 张子图） */}
           {workspaceMode === 'project' && (
             <>
-              {!showProjectForm ? (
-                <div
-                  role="group"
-                  aria-label="整套项目图纸拖放区"
-                  onDragEnter={event => { event.preventDefault(); if (!projectLocked && !importing) setProjectDragging(true); }}
-                  onDragOver={event => { event.preventDefault(); if (!projectLocked && !importing) setProjectDragging(true); }}
-                  onDragLeave={event => {
-                    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setProjectDragging(false);
-                  }}
-                  onDrop={event => {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    setProjectDragging(false);
-                    setProjectFormExpanded(true);
-                    void handleProjectImport(() => extractDroppedEntries(event.dataTransfer));
-                  }}
-                  className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 shadow-2xs transition-colors ${
-                    projectDragging
-                      ? 'border-blue-500 bg-blue-50 ring-2 ring-blue-100'
-                      : 'border-slate-200 bg-white hover:border-blue-300'
-                  }`}
-                >
-                  <div className="flex items-center gap-2.5 text-xs">
-                    <UploadCloud className="h-4 w-4 shrink-0 text-blue-600" />
-                    <span className="font-semibold text-slate-900">新建整套项目纯 BOM</span>
-                    <span className="text-slate-500">直接拖入图纸、文件夹或 ZIP/RAR/7z 压缩包，或展开配置新建</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setProjectFormExpanded(true)}
-                    className={secondaryBtn}
-                  >
-                    展开新建项目
-                  </button>
-                </div>
-              ) : (
+              {showProjectForm && (
                 <form onSubmit={event => void handleProjectSubmit(event)} className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-2xs">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
@@ -2441,11 +2535,11 @@ export default function AiBomPage({ userId }: { userId: string }) {
                 ];
 
                 return (
-                  <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-2xs">
-                    <div className="flex flex-wrap items-start justify-between gap-3">
+                  <section className="space-y-2.5 rounded-xl border border-slate-200 bg-white p-2.5 shadow-2xs sm:p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-0.5">
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
-                          <h3 className="text-base font-semibold text-slate-900">{activeProject.name}</h3>
+                          <h3 className="text-lg/6 font-semibold wrap-anywhere text-slate-900">{activeProject.name}</h3>
                           <span className={`rounded-md px-2 py-0.5 text-xs font-medium ${STATUS_BADGE[activeProject.status] ?? 'bg-slate-100 text-slate-700'}`}>
                             {PROJECT_STATUS_LABELS[activeProject.status] ?? activeProject.status}
                           </span>
@@ -2464,16 +2558,7 @@ export default function AiBomPage({ userId }: { userId: string }) {
                         </p>
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setSidebarOpen(prev => !prev)}
-                          title={sidebarOpen ? '收起历史栏，进入宽屏查看' : '展开历史栏'}
-                          className="hidden cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 lg:inline-flex"
-                        >
-                          {sidebarOpen ? <PanelLeftClose className="h-3.5 w-3.5" /> : <PanelLeftOpen className="h-3.5 w-3.5" />}
-                          {sidebarOpen ? '宽屏查看' : '展开历史栏'}
-                        </button>
+                      <div className="flex flex-wrap items-center gap-1.5">
                         {activeProject.status === 'draft' && activeProject.items.length > 0 && (
                           <button
                             type="button"
@@ -2569,29 +2654,33 @@ export default function AiBomPage({ userId }: { userId: string }) {
 
                     {activeProject.summary && (
                       <AuditAndQuestions
+                        key={activeProject.id}
                         summary={null}
                         questions={activeProject.summary.questions}
                         findings={activeProject.summary.auditFindings}
                         manualReview={activeProject.summary.manualReview}
+                        compact
                       />
                     )}
 
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2 text-sm">
-                      <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-slate-200">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5" role="group" aria-label="整套项目结果视图">
                         <button
                           type="button"
                           onClick={() => setProjectViewTab('summary')}
-                          className={`cursor-pointer rounded-md px-3 py-1.5 font-medium transition-colors ${
-                            projectViewTab === 'summary' ? 'bg-blue-50 text-blue-700' : 'text-slate-600 hover:bg-slate-100'
+                          aria-pressed={projectViewTab === 'summary'}
+                          className={`cursor-pointer rounded-t-md border-b-2 px-2 py-1.5 text-xs font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-blue-500 sm:text-sm ${
+                            projectViewTab === 'summary' ? 'border-blue-600 bg-blue-50 text-blue-800' : 'border-transparent text-slate-600 hover:bg-slate-100'
                           }`}
                         >
                           整套汇总 BOM（{activeProject.aggregatedBom.length} 种物料）
                         </button>
                         <button
                           type="button"
-                          onClick={() => setProjectViewTab('items')}
-                          className={`cursor-pointer rounded-md px-3 py-1.5 font-medium transition-colors ${
-                            projectViewTab === 'items' ? 'bg-blue-50 text-blue-700' : 'text-slate-600 hover:bg-slate-100'
+                          onClick={showChildItems}
+                          aria-pressed={projectViewTab === 'items'}
+                          className={`cursor-pointer rounded-t-md border-b-2 px-2 py-1.5 text-xs font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-blue-500 sm:text-sm ${
+                            projectViewTab === 'items' ? 'border-blue-600 bg-blue-50 text-blue-800' : 'border-transparent text-slate-600 hover:bg-slate-100'
                           }`}
                         >
                           逐图明细 BOM（{activeProject.items.length} 张子图）
@@ -2600,28 +2689,33 @@ export default function AiBomPage({ userId }: { userId: string }) {
                       {projectViewTab === 'items' && completedVisibleIds.length > 0 && (
                         <button
                           type="button"
-                          onClick={() => setExpandedChildIds(allCompletedExpanded ? new Set() : new Set(completedVisibleIds))}
+                          onClick={() => {
+                            startChildrenTransition(() => {
+                              setExpandedChildIds(prev => updateExpandedKeys(prev, completedVisibleIds, !allCompletedExpanded));
+                            });
+                          }}
+                          disabled={childrenPending}
+                          aria-busy={childrenPending}
                           className={compactBtn}
                         >
-                          {allCompletedExpanded ? '收起全部子图' : `展开已完成（${completedVisibleIds.length}）`}
+                          {childrenPending && <LoaderCircle className="size-3.5 motion-safe:animate-spin" />}
+                          {childrenPending ? '更新子图中…' : allCompletedExpanded ? '收起全部子图' : `展开已完成（${completedVisibleIds.length}）`}
                         </button>
                       )}
                     </div>
 
-                    {projectViewTab === 'summary' ? (
+                    <div hidden={projectViewTab !== 'summary'}>
                       <AggregatedBomTable
+                        key={activeProject.id}
                         rows={activeProject.aggregatedBom}
                         setMode={activeProject.quantityMode === 'set'}
-                        expandedKeys={expandedMaterialKeys}
-                        onToggleKey={toggleExpandedMaterial}
-                        onExpandAll={keys => setExpandedMaterialKeys(new Set(keys))}
-                        onCollapseAll={() => setExpandedMaterialKeys(new Set())}
                         running={isActiveStatus(activeProject.status)}
                         completedCount={activeProject.completedCount}
                         itemCount={activeProject.itemCount}
-                        onSwitchToItems={() => setProjectViewTab('items')}
+                        onSwitchToItems={showChildItems}
                       />
-                    ) : (
+                    </div>
+                    {projectViewTab === 'items' && (
                       <div className="space-y-3">
                         {activeProject.items.length > 1 && (
                           <div className="flex flex-wrap items-center gap-1.5">
@@ -2673,7 +2767,7 @@ export default function AiBomPage({ userId }: { userId: string }) {
                                   <button
                                     type="button"
                                     disabled={!hasResult}
-                                    onClick={() => hasResult && toggleExpandedChild(item.id)}
+                                    onClick={() => hasResult && toggleExpandedChild(item.id, !expanded)}
                                     aria-expanded={hasResult ? expanded : undefined}
                                     className={`flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 text-left ${
                                       hasResult ? 'cursor-pointer' : 'cursor-default'
