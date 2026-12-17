@@ -1,13 +1,18 @@
-import { useRef, useState } from 'react';
+import { useImperativeHandle, useRef, useState, type Ref } from 'react';
+import { UploadCloud } from 'lucide-react';
 import {
   AI_QUOTE_MODEL_LABELS, AI_QUOTE_REASONING_EFFORT_LABELS, AI_QUOTE_DEPTH_LABELS, AI_QUOTE_CRITIC_MODEL_LABELS,
   DEFAULT_AI_QUOTE_REASONING_EFFORT, createQuoteProject, uploadQuoteProjectItem, quoteProjectAction, deleteQuoteProject,
   type ProjectOptions, type QuoteProject,
 } from '@/lib/aiQuote';
+import {
+  DRAWING_ACCEPT, MAX_DRAWING_BYTES, MAX_PROJECT_DRAWINGS, SUPPORTED_DRAWING_RE,
+  drawingImportMessage, extractDroppedEntries, importAiQuoteSources,
+  type DroppedEntries, type ImportedDrawingBundle,
+} from '@/lib/aiQuoteFiles';
 
 export const projectButton = 'rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm hover:bg-slate-100 disabled:opacity-50';
 export const projectInput = 'block w-full rounded-md border border-slate-300 p-1.5 text-sm';
-const accept = '.pdf,.png,.jpg,.jpeg';
 const directory = { webkitdirectory: '' };
 const defaults: ProjectOptions = {
   name: '', quantityMode: 'set', setQuantity: 100, notes: '', mode: 'estimate',
@@ -25,44 +30,80 @@ interface Group {
   included: boolean;
 }
 
-export function ProjectBatchPanel({ userId, onStarted }: { userId: string; onStarted: (project: QuoteProject) => void }) {
+export interface ProjectBatchImport {
+  add: (bundle: ImportedDrawingBundle, notice?: string) => void;
+}
+
+export function ProjectBatchPanel({ userId, onStarted, ref }: {
+  userId: string;
+  onStarted: (project: QuoteProject) => void;
+  ref?: Ref<ProjectBatchImport>;
+}) {
   const [options, setOptions] = useState(defaults);
   const [groups, setGroups] = useState<Group[]>([]);
   const [error, setError] = useState('');
   const [progress, setProgress] = useState('');
   const [draft, setDraft] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [importNotice, setImportNotice] = useState('');
+  const [dragging, setDragging] = useState(false);
   const nextId = useRef(0);
   const request = useRef(false);
+  const importRequest = useRef(false);
   const locked = busy || draft !== null;
 
   function option<Key extends keyof ProjectOptions>(key: Key, value: ProjectOptions[Key]) {
     setOptions(previous => ({ ...previous, [key]: value }));
   }
 
-  function add(files: File[], folder = false) {
-    if (locked || !files.length) return;
-    const supported = folder ? files.filter(file => /\.(pdf|png|jpe?g)$/i.test(file.name)) : files;
-    if (!supported.length || supported.some(file => !file.size || !/\.(pdf|png|jpe?g)$/i.test(file.name))) {
-      setError('请选择非空的 PDF、JPG 或 PNG 图纸。');
-      return;
+  function add(bundle: ImportedDrawingBundle, notice = '') {
+    if (locked || request.current) {
+      throw new Error('项目批量中已有待完成的上传草稿，请先继续上传或放弃草稿，再导入图纸。');
     }
-    if (groups.length + supported.length > 30) {
-      setError('每个项目最多导入 30 张子图。');
-      return;
+    if (!bundle.files.length) {
+      const skipped = bundle.skippedCount ? '已跳过 ' + bundle.skippedCount + ' 个非图纸文件。' : '';
+      throw new Error('未找到可导入的 PDF、JPG 或 PNG 图纸。' + skipped);
     }
-    if (supported.some(file => file.size > 20 * 1024 * 1024)) {
-      setError('每个子图的文件总大小不能超过 20 MB。');
-      return;
+    const total = groups.length + bundle.files.length;
+    if (total > MAX_PROJECT_DRAWINGS) {
+      throw new Error('导入后共有 ' + total + ' 张子图，单个项目最多 30 张。');
     }
     setError('');
-    if (folder && !options.name) option('name', supported[0].webkitRelativePath.split('/').slice(0, -1)[0] || '');
-    setGroups([...groups, ...supported.map(file => {
+    if (!options.name.trim() && bundle.suggestedProjectName) option('name', bundle.suggestedProjectName.slice(0, 160));
+    const added = bundle.files.map(file => {
       const stem = file.name.replace(/\.[^.]+$/, '');
       const [partNo, ...name] = stem.split('+');
       return { id: String(nextId.current++), files: [file], partNo, title: name.join('+') || stem,
         notes: '', qtyPerSet: 1, quantity: 100, included: true };
-    })]);
+    });
+    setGroups(previous => [...previous, ...added]);
+    setImportNotice([notice, drawingImportMessage(bundle), ...bundle.warnings].filter(Boolean).join(''));
+  }
+
+  useImperativeHandle(ref, () => ({
+    add(bundle, notice) {
+      if (importRequest.current) throw new Error('项目批量正在解析图纸，请稍后重试。');
+      add(bundle, notice);
+    },
+  }));
+
+  async function importSources(read: () => Pick<DroppedEntries, 'files' | 'hasDirectory'> | Promise<DroppedEntries>) {
+    if (locked || request.current || importRequest.current) return;
+    importRequest.current = true;
+    setImporting(true);
+    setError('');
+    setImportNotice('');
+    try {
+      const sources = await read();
+      if (!sources.files.length && !sources.hasDirectory) return;
+      add(await importAiQuoteSources(sources.files, sources));
+    } catch (problem) {
+      setError(problem instanceof Error ? problem.message : String(problem));
+    } finally {
+      importRequest.current = false;
+      setImporting(false);
+    }
   }
 
   function change(id: string, patch: Partial<Group>) {
@@ -71,8 +112,8 @@ export function ProjectBatchPanel({ userId, onStarted }: { userId: string; onSta
 
   function append(group: Group, files: File[]) {
     const next = [...group.files, ...files];
-    if (next.length > 5 || next.reduce((size, file) => size + file.size, 0) > 20 * 1024 * 1024 ||
-        next.some(file => !file.size || !/\.(pdf|png|jpe?g)$/i.test(file.name))) {
+    if (next.length > 5 || next.reduce((size, file) => size + file.size, 0) > MAX_DRAWING_BYTES ||
+        next.some(file => !file.size || !SUPPORTED_DRAWING_RE.test(file.name))) {
       setError('每组请选用有效的 PDF、JPG 或 PNG，最多 5 份、20 MB，服务端会校验 6 页上限。');
       return;
     }
@@ -87,7 +128,7 @@ export function ProjectBatchPanel({ userId, onStarted }: { userId: string; onSta
   }
 
   async function submit() {
-    if (!groups.length || request.current) return;
+    if (!groups.length || request.current || importRequest.current) return;
     request.current = true;
     setBusy(true);
     setError('');
@@ -109,6 +150,7 @@ export function ProjectBatchPanel({ userId, onStarted }: { userId: string; onSta
       setDraft(null);
       setGroups([]);
       setOptions(defaults);
+      setImportNotice('');
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : String(problem));
     } finally {
@@ -131,7 +173,7 @@ export function ProjectBatchPanel({ userId, onStarted }: { userId: string; onSta
   }
 
   return <form className="space-y-3 p-4" onSubmit={event => { event.preventDefault(); void submit(); }}>
-    <fieldset disabled={locked} className="space-y-3">
+    <fieldset disabled={locked || importing} className="space-y-3">
       <label className="block text-sm">项目名称<input className={projectInput} value={options.name} required maxLength={160}
         onChange={event => option('name', event.target.value)} /></label>
       <div className="grid grid-cols-2 gap-2 text-sm">
@@ -144,13 +186,34 @@ export function ProjectBatchPanel({ userId, onStarted }: { userId: string; onSta
       </div>
       <label className="block text-sm">项目备注<textarea className={projectInput} value={options.notes} maxLength={2000}
         onChange={event => option('notes', event.target.value)} /></label>
-      <div className="space-y-2 rounded-md border border-dashed border-blue-300 bg-blue-50 p-3 text-sm"
-        onDragOver={event => event.preventDefault()} onDrop={event => { event.preventDefault(); add([...event.dataTransfer.files]); }}>
-        <label className="block">选择或拖入子图<input className="block w-full" type="file" multiple accept={accept}
-          onChange={event => { add(Array.from(event.target.files ?? [])); event.target.value = ''; }} /></label>
-        <label className="block">选择图纸文件夹<input className="block w-full" type="file" multiple {...directory}
-          onChange={event => { add(Array.from(event.target.files ?? []), true); event.target.value = ''; }} /></label>
-        <p>{groups.length}/30 张子图 · 每组最多 5 份文件、6 页、20 MB</p>
+      <div aria-label="项目图纸拖放区" role="group"
+        className={'space-y-2 rounded-xl border border-dashed p-4 text-center text-sm transition-colors ' +
+          (dragging ? 'border-blue-500 bg-blue-50 ring-2 ring-blue-100' : 'border-blue-300 bg-blue-50/40')}
+        onDragOver={event => { event.preventDefault(); if (!locked && !importing) setDragging(true); }}
+        onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false); }}
+        onDrop={event => {
+          event.preventDefault();
+          setDragging(false);
+          void importSources(() => extractDroppedEntries(event.dataTransfer));
+        }}>
+        <UploadCloud className="mx-auto text-blue-600" size={24} />
+        <p className="font-medium text-blue-700">拖入图纸、文件夹或 ZIP / RAR / 7z</p>
+        <div className="flex flex-wrap justify-center gap-2">
+          {[
+            { label: '选择多份图纸', accept: DRAWING_ACCEPT },
+            { label: '选择文件夹', attributes: directory },
+            { label: '上传压缩包 (ZIP/RAR/7z)', accept: '.zip,.rar,.7z' },
+          ].map(picker => <label key={picker.label} className={projectButton + ' focus-within:ring-2 focus-within:ring-blue-500'}>
+            {picker.label}
+            <input type="file" className="sr-only" multiple accept={picker.accept} {...picker.attributes}
+              onChange={event => {
+                const files = Array.from(event.currentTarget.files ?? []);
+                event.currentTarget.value = '';
+                void importSources(() => ({ files, hasDirectory: 'attributes' in picker }));
+              }} />
+          </label>)}
+        </div>
+        <p className="text-xs leading-5 text-slate-500">{groups.length}/{MAX_PROJECT_DRAWINGS} 张子图 · 每组最多 5 份文件、6 页、20 MB</p>
       </div>
       {groups.map((group, index) => <fieldset key={group.id} className="space-y-2 rounded-md border border-slate-200 p-2 text-sm">
         <legend className="max-w-full truncate">{group.files[0].name}</legend>
@@ -167,7 +230,7 @@ export function ProjectBatchPanel({ userId, onStarted }: { userId: string; onSta
         </div>
         <label className="block">子图备注<input className={projectInput} value={group.notes} maxLength={2000}
           onChange={event => change(group.id, { notes: event.target.value })} /></label>
-        <label className="block">追加同产品文件<input className="block w-full" type="file" multiple accept={accept}
+        <label className="block">追加同产品文件<input className="block w-full" type="file" multiple accept={DRAWING_ACCEPT}
           onChange={event => { append(group, Array.from(event.target.files ?? [])); event.target.value = ''; }} /></label>
         {group.files.slice(1).map((file, i) => <div key={file.name + i} className="flex justify-between gap-2">
           <span className="truncate">{file.name}</span><button type="button" onClick={() => change(group.id, { files: group.files.filter((_, at) => at !== i + 1) })}>移除附件</button>
@@ -202,9 +265,11 @@ export function ProjectBatchPanel({ userId, onStarted }: { userId: string; onSta
       </div>
     </fieldset>
     {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
+    {importing && <p role="status" className="text-sm text-blue-700">正在解析文件夹与压缩包…</p>}
+    {importNotice && <p role="status" className="rounded-lg bg-blue-50 px-3 py-2 text-sm text-blue-800">{importNotice}</p>}
     {progress && <p role="status">{progress}</p>}
     <div className="flex gap-2">
-      <button className={projectButton} disabled={busy || !groups.length}>{draft ? '继续上传并启动' : '上传并启动项目'}</button>
+      <button className={projectButton} disabled={busy || importing || !groups.length}>{draft ? '继续上传并启动' : '上传并启动项目'}</button>
       {draft && <button type="button" className={projectButton} disabled={busy} onClick={() => void abandon()}>放弃草稿</button>}
     </div>
   </form>;

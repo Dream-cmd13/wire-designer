@@ -53,6 +53,7 @@ excel/
 
 # Generated OCCT runtime assets
 public/model-engine/
+public/ai-quote-archive/
 
 # Local AI / editor tool directories (keep .agents/ for project rules)
 .workbuddy/

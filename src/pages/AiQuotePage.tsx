@@ -1,4 +1,4 @@
-import { ProjectBatchPanel } from '@/components/aiQuote/ProjectBatchPanel';
+import { ProjectBatchPanel, type ProjectBatchImport } from '@/components/aiQuote/ProjectBatchPanel';
 import { ProjectReview } from '@/components/aiQuote/ProjectReview';
 import { useCallback, useEffect, useRef, useState, type RefObject, type SubmitEvent } from 'react';
 import {
@@ -60,6 +60,10 @@ import {
   type ProjectRevision, type QuoteProject, type QuoteProjectHistory,
   PROJECT_STATUS_LABELS, isActiveProject, listQuoteProjects, quoteProjectAction, deleteQuoteProject, downloadQuoteProject,
 } from '@/lib/aiQuote';
+import {
+  AI_QUOTE_ACCEPT, MAX_DRAWING_BYTES, SUPPORTED_ARCHIVE_RE,
+  extractDroppedEntries, importAiQuoteSources, isAiQuoteDrawing, type DroppedEntries,
+} from '@/lib/aiQuoteFiles';
 
 const action = 'inline-flex items-center justify-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-medium text-white shadow-xs transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-slate-300';
 const secondary = 'inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50';
@@ -1488,6 +1492,10 @@ export default function AiQuotePage({ userId }: { userId: string }) {
 function QuoteWorkspace({ userId }: { userId: string }) {
   const [files, setFiles] = useState<File[]>([]);
   const [dragging, setDragging] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [importNotice, setImportNotice] = useState('');
+  const importRequest = useRef(false);
+  const projectBatch = useRef<ProjectBatchImport>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [showExtendedRates, setShowExtendedRates] = useState(false);
@@ -1713,21 +1721,50 @@ function QuoteWorkspace({ userId }: { userId: string }) {
     }
   }
 
-  function updateFiles(next: File[]) {
-    if (next.length > 5 || next.reduce((sum, file) => sum + file.size, 0) > 20 * 1024 * 1024) {
-      setError('最多上传 5 份图纸，总大小不能超过 20 MB。');
-      return;
-    }
-    if (next.some(file => !file.size || !/\.(pdf|jpe?g|png)$/i.test(file.name))) {
-      setError('请上传非空的 PDF、JPG 或 PNG 文件。');
-      return;
-    }
+  async function importSources(
+    read: () => Pick<DroppedEntries, 'files' | 'hasDirectory'> | Promise<DroppedEntries>,
+    manual = false,
+  ) {
+    if (importRequest.current) return;
+    importRequest.current = true;
+    setImporting(true);
     setError('');
-    setFiles(next);
+    setImportNotice('');
+    try {
+      const source = read();
+      const selected = source instanceof Promise ? await source : source;
+      if (!selected.files.length && !selected.hasDirectory && !manual) return;
+      const next = [...files, ...selected.files];
+      const drawings = selected.files.filter(isAiQuoteDrawing);
+      const nextDrawings = [...files, ...drawings];
+      const total = nextDrawings.reduce((size, file) => size + file.size, 0);
+      if (manual || selected.hasDirectory || next.some(file => SUPPORTED_ARCHIVE_RE.test(file.name)) ||
+          nextDrawings.length > 5 || (nextDrawings.length > 1 && total > MAX_DRAWING_BYTES)) {
+        const bundle = await importAiQuoteSources(next, selected);
+        if (!projectBatch.current) return;
+        projectBatch.current.add(bundle, manual ? '已转为项目批量模式。' : '已自动切换为项目批量模式。');
+        setFiles([]);
+        setBatch(true);
+        return;
+      }
+      if (!drawings.length) throw new Error('请选择非空的 PDF、JPG 或 PNG 图纸。');
+      const empty = drawings.find(file => !file.size);
+      if (empty) throw new Error('图纸「' + empty.name + '」是空文件，请重新选择。');
+      const oversized = drawings.find(file => file.size > MAX_DRAWING_BYTES);
+      if (oversized) throw new Error('图纸「' + oversized.name + '」超过单张图纸 20 MB 上限。');
+      const skipped = selected.files.length - drawings.length;
+      if (skipped) setImportNotice('已导入 ' + drawings.length + ' 份图纸，跳过 ' + skipped + ' 个非图纸或隐藏文件。');
+      setFiles(nextDrawings);
+    } catch (problem) {
+      setError(message(problem));
+    } finally {
+      importRequest.current = false;
+      setImporting(false);
+    }
   }
 
   async function submit(formElement: HTMLFormElement, effort: AiQuoteReasoningEffort) {
-    if (!files.length || submitRequest.current) return;
+    if (!files.length || submitRequest.current || importRequest.current) return;
     const form = new FormData(formElement);
     form.set('modelKey', modelKey);
     form.set('reasoningEffort', effort);
@@ -1777,11 +1814,23 @@ function QuoteWorkspace({ userId }: { userId: string }) {
       <div className={`min-w-0 border-b border-slate-200 bg-white lg:h-full lg:overflow-y-auto lg:border-r lg:border-b-0 ${
         effectiveSidebarCollapsed ? 'lg:hidden' : ''
       }`}>
-        <div className="flex gap-2 border-b p-4" aria-label="拆图方式">
-          <button type="button" className={secondary} aria-pressed={!batch} onClick={() => setBatch(false)}>单品拆图</button>
-          <button type="button" className={secondary} aria-pressed={batch} onClick={() => setBatch(true)}>项目批量</button>
+        <div className="space-y-2 border-b border-slate-200 p-4 sm:px-5">
+          <div className="grid grid-cols-2 gap-1 rounded-xl bg-slate-100/80 p-1" role="group" aria-label="拆图方式">
+            {[
+              { label: '单品拆图', value: false },
+              { label: '项目批量', value: true },
+            ].map(choice => <button key={choice.label} type="button" aria-pressed={batch === choice.value}
+              disabled={importing} onClick={() => setBatch(choice.value)}
+              className={'rounded-lg px-2 py-2.5 text-sm font-semibold transition-colors disabled:opacity-60 ' +
+                (batch === choice.value ? 'bg-blue-600 text-white shadow-xs' : 'text-slate-600 hover:bg-slate-100')}>
+              {choice.label}
+            </button>)}
+          </div>
+          <p className="text-xs leading-5 text-slate-500">
+            {batch ? '最多 30 张子图 · 支持文件夹 / ZIP / RAR / 7z' : '同一产品最多 5 份 · 合计不超过 20 MB'}
+          </p>
         </div>
-        <div hidden={!batch}><ProjectBatchPanel userId={userId} onStarted={next => {
+        <div hidden={!batch}><ProjectBatchPanel ref={projectBatch} userId={userId} onStarted={next => {
           openProject(next.id); applyProject(next);
         }} /></div>
         <form hidden={batch} ref={quoteForm} className="p-4 sm:p-5" onSubmit={event => {
@@ -1793,24 +1842,46 @@ function QuoteWorkspace({ userId }: { userId: string }) {
             <button type="button" className={secondary} onClick={() => setShowExtendedRates(true)}>非标扩展工价</button>
           </div>
           <p className="mt-1 text-xs leading-5 text-slate-500">每次分析一个产品，可合并同一产品的图纸、照片和询价截图。</p>
-          <fieldset className="mt-4 min-w-0 space-y-3.5">
-            <label
-              className={`flex cursor-pointer flex-col items-center gap-1.5 rounded-xl border border-dashed p-4 text-center transition-colors focus-within:ring-2 focus-within:ring-blue-500 ${
+          <fieldset disabled={importing} className="mt-4 min-w-0 space-y-3.5">
+            <div role="group" aria-label="单品图纸拖放区"
+              className={`space-y-2 rounded-xl border border-dashed p-4 text-center transition-colors ${
                 dragging
                   ? 'border-blue-500 bg-blue-50 ring-2 ring-blue-100'
                   : 'border-blue-300 bg-blue-50/40 hover:bg-blue-50/80'
               }`}
-              onDragEnter={e => { e.preventDefault(); setDragging(true); }}
-              onDragOver={e => { e.preventDefault(); if (!dragging) setDragging(true); }}
+              onDragEnter={e => { e.preventDefault(); if (!importing) setDragging(true); }}
+              onDragOver={e => { e.preventDefault(); if (!importing) setDragging(true); }}
               onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragging(false); }}
-              onDrop={e => { e.preventDefault(); setDragging(false); updateFiles([...files, ...e.dataTransfer.files]); }}
+              onDrop={e => {
+                e.preventDefault();
+                setDragging(false);
+                void importSources(() => extractDroppedEntries(e.dataTransfer));
+              }}
             >
-              <UploadCloud className="text-blue-600" size={24} />
-              <span className="text-sm font-medium text-blue-700">选择或拖入图纸<span aria-hidden="true" className="ml-0.5 text-red-500">*</span></span>
-              <span className="text-xs leading-5 text-slate-500">PDF、JPG、PNG · 最多 5 份 · 合计不超过 6 页、20 MB</span>
-              <input type="file" multiple aria-label="上传图纸" accept=".pdf,.jpg,.jpeg,.png" className="sr-only"
-                onChange={e => { updateFiles([...files, ...Array.from(e.target.files ?? [])]); e.target.value = ''; }} />
-            </label>
+              <UploadCloud className="mx-auto text-blue-600" size={24} />
+              <p className="text-sm font-medium text-blue-700">拖入图纸、文件夹或 ZIP / RAR / 7z</p>
+              <div className="flex flex-wrap justify-center gap-2">
+                <label className={secondary + ' cursor-pointer focus-within:ring-2 focus-within:ring-blue-500'}>
+                  选择图纸或压缩包
+                  <input type="file" multiple aria-label="上传图纸" accept={AI_QUOTE_ACCEPT} className="sr-only"
+                    onChange={event => {
+                      const files = Array.from(event.currentTarget.files ?? []);
+                      event.currentTarget.value = '';
+                      void importSources(() => ({ files, hasDirectory: false }));
+                    }} />
+                </label>
+                <label className={secondary + ' cursor-pointer focus-within:ring-2 focus-within:ring-blue-500'}>
+                  选择文件夹
+                  <input type="file" multiple {...{ webkitdirectory: '' }} aria-label="上传图纸文件夹" className="sr-only"
+                    onChange={event => {
+                      const files = Array.from(event.currentTarget.files ?? []);
+                      event.currentTarget.value = '';
+                      if (files.length) void importSources(() => ({ files, hasDirectory: true }));
+                    }} />
+                </label>
+              </div>
+              <p className="text-xs leading-5 text-slate-500">图纸格式为 PDF、JPG、PNG · 单品合计最多 6 页</p>
+            </div>
 
             {files.length > 0 && (
               <ul className="space-y-1.5">
@@ -1820,13 +1891,17 @@ function QuoteWorkspace({ userId }: { userId: string }) {
                     <span className="min-w-0 flex-1 truncate font-medium text-slate-800" title={file.name}>{file.name}</span>
                     <span className="shrink-0 tabular-nums text-slate-400">{formatFileSize(file.size)}</span>
                     <button type="button" aria-label={`移除 ${file.name}`} className="rounded p-0.5 text-slate-400 hover:bg-red-50 hover:text-red-600"
-                      onClick={() => updateFiles(files.filter((_, index) => i !== index))}>
+                      onClick={() => { setError(''); setImportNotice(''); setFiles(files.filter((_, index) => i !== index)); }}>
                       <X size={15} />
                     </button>
                   </li>
                 ))}
               </ul>
             )}
+            {files.length >= 2 && <button type="button" className="text-xs font-medium text-blue-700 hover:underline"
+              onClick={() => void importSources(() => ({ files: [], hasDirectory: false }), true)}>
+              按多款产品转为项目批量
+            </button>}
 
             <label className="block text-xs font-medium text-slate-700">补充说明（可选）
               <textarea name="notes" rows={3} maxLength={2000} className={field} placeholder="例如：A 端连接器由客户提供，B 端只压接不插壳，随线包装。" />
@@ -1895,6 +1970,8 @@ function QuoteWorkspace({ userId }: { userId: string }) {
               )}
             </div>
           </fieldset>
+          {importing && <p role="status" className="mt-3 text-sm text-blue-700">正在解析文件夹与压缩包…</p>}
+          {importNotice && <p role="status" className="mt-3 text-sm text-blue-700">{importNotice}</p>}
           {error && <p role="alert" className="mt-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">{error}</p>}
         </form>
 

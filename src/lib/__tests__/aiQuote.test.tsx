@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
 import { afterEach, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { strToU8, zipSync } from 'fflate';
 import { listAiQuoteJobs, type AiQuoteJobDetail, type AiQuoteResult, type AiQuoteRevisionPayload, type ExtendedLaborRateItem } from '@/lib/aiQuote';
 import AiQuotePage from '@/pages/AiQuotePage';
 
@@ -137,12 +139,12 @@ it('uploads groups in order and resumes a partially failed project, then synchro
   fireEvent.click(screen.getByRole('button', { name: '项目批量' }));
   expect(screen.getByRole<HTMLSelectElement>('combobox', { name: '计价方式' }).value).toBe('set');
   expect(screen.getByLabelText<HTMLInputElement>('订单套数').value).toBe('100');
-  const input = screen.getByLabelText(/选择或拖入子图/);
+  const input = screen.getByLabelText('选择多份图纸');
   fireEvent.change(input, { target: { files: Array.from({ length: 31 }, (_, i) => new File(['drawing'], i + '.png')) } });
-  expect(screen.getByRole('alert').textContent).toContain('30 张');
+  expect((await screen.findByRole('alert')).textContent).toContain('31 张子图，单个项目最多 30 张');
   fireEvent.change(screen.getByLabelText('项目名称'), { target: { value: '机械臂' } });
   fireEvent.change(input, { target: { files: [new File(['drawing'], '0449+产品.png'), new File(['drawing'], '0450.png')] } });
-  fireEvent.change(screen.getAllByLabelText('追加同产品文件')[0], { target: { files: [new File(['photo'], '近照.jpg')] } });
+  fireEvent.change((await screen.findAllByLabelText('追加同产品文件'))[0], { target: { files: [new File(['photo'], '近照.jpg')] } });
   fireEvent.change(screen.getAllByLabelText('每套根数')[0], { target: { value: '2' } });
   fireEvent.change(screen.getAllByLabelText('装机状态')[1], { target: { value: 'reference' } });
   fireEvent.click(screen.getByRole('button', { name: '上传并启动项目' }));
@@ -442,6 +444,146 @@ it('rejects unsupported files and allows removing accepted files', async () => {
   expect(form.submit.disabled).toBe(false);
   fireEvent.click(screen.getByRole('button', { name: '移除 产品.jpg' }));
   expect(form.submit.disabled).toBe(true);
+});
+
+function drawings(count: number) {
+  return Array.from({ length: count }, (_, index) => new File(['drawing'], '图纸' + (index + 1) + '.pdf'));
+}
+
+function drawingZip(name: string, count: number) {
+  const entries = Object.fromEntries(drawings(count).map(file => [file.name, strToU8('drawing')]));
+  return new File([zipSync({ ...entries, 'readme.txt': strToU8('ignored') })], name);
+}
+
+function chooseDrawings(label: string, files: File[]) {
+  fireEvent.change(screen.getByLabelText(label), { target: { files } });
+}
+
+function folderFiles(name: string, files: File[]) {
+  for (const file of files) Object.defineProperty(file, 'webkitRelativePath', { value: name + '/子目录/' + file.name });
+  return files;
+}
+
+function folderDrop(name: string, files: File[]) {
+  const children = files.map(file => ({
+    name: file.name, isFile: true, isDirectory: false, file: (receive: (value: File) => void) => receive(file),
+  }));
+  const reader = vi.fn()
+    .mockImplementationOnce((receive: (value: typeof children) => void) => receive(children))
+    .mockImplementation((receive: (value: typeof children) => void) => receive([]));
+  return { files: [], items: [{
+    kind: 'file',
+    webkitGetAsEntry: () => ({ name, isDirectory: true, isFile: false, createReader: () => ({ readEntries: reader }) }),
+  }] };
+}
+
+it('keeps supported files in single mode when a mixed drop also contains hidden and unsupported files', async () => {
+  mockApi(() => Response.json({ jobs: [] }));
+  render(<AiQuotePage userId="eng" />);
+  await screen.findByText('暂无拆图记录');
+  const drop = screen.getByRole('group', { name: '单品图纸拖放区' });
+  const files = [new File(['x'], '图纸.pdf'), new File(['x'], '.hidden.pdf'), new File(['x'], '说明.txt')];
+  fireEvent.drop(drop, { dataTransfer: { files } });
+  await screen.findByText('已导入 1 份图纸，跳过 2 个非图纸或隐藏文件。');
+  expect(screen.getByRole('button', { name: '单品拆图', pressed: true })).toBeTruthy();
+  expect(screen.getByRole('button', { name: '移除 图纸.pdf' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: '移除 .hidden.pdf' })).toBeNull();
+});
+
+it.each([
+  ['drop', '图纸1'],
+  ['zip', '线束归档'],
+  ['folder picker', '线束文件夹'],
+  ['folder drop', '成套图纸'],
+])('prefills eight drawings and a project name when single mode imports a %s', async (source, projectName) => {
+  mockApi(() => Response.json({ jobs: [] }));
+  render(<AiQuotePage userId="eng" />);
+  await screen.findByText('暂无拆图记录');
+  const drop = screen.getByRole('group', { name: '单品图纸拖放区' });
+  if (source === 'drop') fireEvent.drop(drop, { dataTransfer: { files: drawings(8) } });
+  if (source === 'zip') chooseDrawings('上传图纸', [drawingZip(projectName + '.zip', 8)]);
+  if (source === 'folder picker') {
+    expect(screen.getByLabelText('上传图纸文件夹').hasAttribute('webkitdirectory')).toBe(true);
+    chooseDrawings('上传图纸文件夹', folderFiles(projectName, drawings(8)));
+  }
+  if (source === 'folder drop') fireEvent.drop(drop, { dataTransfer: folderDrop(projectName, drawings(8)) });
+  await screen.findByText(/已自动切换为项目批量模式。已导入 8 份图纸/);
+  expect(screen.getByRole('button', { name: '项目批量', pressed: true })).toBeTruthy();
+  expect(screen.getByLabelText<HTMLInputElement>('项目名称').value).toBe(projectName);
+  expect(screen.getAllByRole('textbox', { name: '图号' })).toHaveLength(8);
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it('switches when cumulative selections exceed five files or a combined 20 MB', async () => {
+  mockApi(() => Response.json({ jobs: [] }));
+  render(<AiQuotePage userId="eng" />);
+  await screen.findByText('暂无拆图记录');
+  const files = drawings(6);
+  chooseDrawings('上传图纸', files.slice(0, 4));
+  chooseDrawings('上传图纸', files.slice(4));
+  await screen.findByText(/已自动切换为项目批量模式。已导入 6 份图纸/);
+  fireEvent.click(screen.getByRole('button', { name: '单品拆图' }));
+  const oversizedTogether = drawings(2);
+  for (const file of oversizedTogether) Object.defineProperty(file, 'size', { value: 11 * 1024 * 1024 });
+  chooseDrawings('上传图纸', [oversizedTogether[0]]);
+  chooseDrawings('上传图纸', [oversizedTogether[1]]);
+  await screen.findByText(/已自动切换为项目批量模式。已导入 2 份图纸/);
+  expect(screen.getAllByRole('textbox', { name: '图号' })).toHaveLength(8);
+});
+
+it('manually moves drawings into an existing batch and preserves its project options', async () => {
+  mockApi(() => Response.json({ jobs: [] }));
+  render(<AiQuotePage userId="eng" />);
+  await screen.findByText('暂无拆图记录');
+  fireEvent.click(screen.getByRole('button', { name: '项目批量' }));
+  fireEvent.change(screen.getByLabelText('项目名称'), { target: { value: '原有项目' } });
+  fireEvent.change(screen.getByLabelText('项目备注'), { target: { value: '原有备注' } });
+  chooseDrawings('选择多份图纸', [new File(['drawing'], '原有子图.pdf')]);
+  await screen.findByText(/已导入 1 份图纸/);
+  fireEvent.click(screen.getByRole('button', { name: '单品拆图' }));
+  chooseDrawings('上传图纸', drawings(2));
+  fireEvent.click(screen.getByRole('button', { name: '按多款产品转为项目批量' }));
+  await screen.findByText(/已转为项目批量模式。已导入 2 份图纸/);
+  expect(screen.getByLabelText<HTMLInputElement>('项目名称').value).toBe('原有项目');
+  expect(screen.getByLabelText<HTMLTextAreaElement>('项目备注').value).toBe('原有备注');
+  expect(screen.getAllByRole('textbox', { name: '图号' })).toHaveLength(3);
+  fireEvent.click(screen.getByRole('button', { name: '单品拆图' }));
+  expect(screen.queryByRole('button', { name: '移除 图纸1.pdf' })).toBeNull();
+});
+
+it('shows the combined batch count and keeps single-mode drawings if transfer exceeds 30', async () => {
+  mockApi(() => Response.json({ jobs: [] }));
+  render(<AiQuotePage userId="eng" />);
+  await screen.findByText('暂无拆图记录');
+  fireEvent.click(screen.getByRole('button', { name: '项目批量' }));
+  chooseDrawings('选择多份图纸', drawings(30));
+  await screen.findByText(/已导入 30 份图纸/);
+  fireEvent.click(screen.getByRole('button', { name: '单品拆图' }));
+  chooseDrawings('上传图纸', drawings(2));
+  fireEvent.click(screen.getByRole('button', { name: '按多款产品转为项目批量' }));
+  expect((await screen.findByRole('alert')).textContent).toContain('共有 32 张子图，单个项目最多 30 张');
+  expect(screen.getByRole('button', { name: '单品拆图', pressed: true })).toBeTruthy();
+  expect(screen.getByRole('button', { name: '移除 图纸2.pdf' })).toBeTruthy();
+});
+
+it('imports ZIP, real 7z and a dropped directory into batch mode and names non-drawing skips', async () => {
+  const api = mockApi(() => Response.json({ jobs: [] }));
+  const sevenZipWasm = Uint8Array.from(readFileSync('node_modules/7z-wasm/7zz.wasm'));
+  vi.stubGlobal('fetch', (url: string, init: RequestInit) =>
+    url === '/ai-quote-archive/7zz.wasm' ? Promise.resolve(new Response(sevenZipWasm)) : api(url, init));
+  render(<AiQuotePage userId="eng" />);
+  await screen.findByText('暂无拆图记录');
+  fireEvent.click(screen.getByRole('button', { name: '项目批量' }));
+  chooseDrawings('上传压缩包 (ZIP/RAR/7z)', [drawingZip('主项目.zip', 2)]);
+  await screen.findByText(/已导入 2 份图纸（来自「主项目」，跳过 1 个非图纸文件）/);
+  const archive = 'N3q8ryccAARoO2twkgAAAAAAAAAhAAAAAAAAAAJBEwTgACYAGV0AEpQEhHCtpMcnhYKHo0XIgRkfIPHeTWQgAAAAAIEzB64P0B3SfJ8/R0EtHqDWohT7KgFKJYIKyikRVY/23/UVhQ7DB4Uo9uTv3KLdNKnWa5VWflGxdbf1J9QDFQYdy7rzg1lnvAQQAwmzG5S+ooGR+l9nWeo9YU6Qdhxw+kgQe568/41b9PguNusAABcGIQEJcQAHCwEAASMDAQEFXQAQAAAMgKIKAQsQyAAAAA==';
+  const drop = screen.getByRole('group', { name: '项目图纸拖放区' });
+  fireEvent.drop(drop, { dataTransfer: { files: [new File([Uint8Array.from(Buffer.from(archive, 'base64'))], '附图.7z')] } });
+  await screen.findByText(/已导入 2 份图纸（来自「附图」，跳过 1 个非图纸文件）/);
+  fireEvent.drop(drop, { dataTransfer: folderDrop('附加文件夹', [...drawings(1), new File(['x'], 'readme.txt')]) });
+  await screen.findByText(/已导入 1 份图纸（来自「附加文件夹」，跳过 1 个非图纸文件）/);
+  expect(screen.getAllByRole('textbox', { name: '图号' })).toHaveLength(5);
+  expect(screen.getByLabelText<HTMLInputElement>('项目名称').value).toBe('主项目');
 });
 
 it.each([
