@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock,
   Copy,
   Download,
   FileSpreadsheet,
@@ -19,6 +20,7 @@ import {
   Play,
   RefreshCw,
   RotateCcw,
+  Search,
   Trash2,
   UploadCloud,
   X,
@@ -84,6 +86,7 @@ import {
 
 const primaryBtn = 'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-medium text-white shadow-xs transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-slate-300';
 const secondaryBtn = 'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50';
+const compactBtn = 'inline-flex cursor-pointer items-center justify-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50';
 const fieldCls = 'mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition-colors focus:border-blue-500 focus:ring-2 focus:ring-blue-100 disabled:bg-slate-50 disabled:text-slate-400';
 
 const MODEL_LABELS: Record<AiBomModelKey, string> = {
@@ -189,112 +192,247 @@ function AuditAndQuestions({
   questions,
   findings,
   manualReview = false,
+  defaultExpanded,
 }: {
   summary: string | null;
   questions: string[];
   findings: (AiBomAuditFinding & { itemKey?: string; partNo?: string })[];
   manualReview?: boolean;
+  defaultExpanded?: boolean;
 }) {
-  if (!summary && !questions.length && !findings.length && !manualReview) return null;
   const ordered = [...findings].sort((a, b) => FINDING_ORDER[a.severity] - FINDING_ORDER[b.severity]);
+  const totalDetails = ordered.length + questions.length;
+  const blockerFindings = ordered.filter(item => item.severity === 'blocker');
+  const warningCount = ordered.filter(item => item.severity === 'warning').length;
+  const infoCount = ordered.filter(item => item.severity === 'info').length;
+  const [expanded, setExpanded] = useState(() => defaultExpanded ?? totalDetails <= 3);
+
+  if (!summary && !questions.length && !findings.length && !manualReview) return null;
+
   return (
-    <div className="space-y-3 rounded-xl border border-amber-200 bg-amber-50/50 p-4">
-      <div className="flex items-center gap-2 text-sm font-semibold text-amber-950">
-        <AlertTriangle className="h-4 w-4 text-amber-600" />
-        <span>反方复核与工程疑点</span>
+    <div className="rounded-xl border border-amber-200/90 bg-amber-50/50">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <span className="inline-flex items-center gap-1.5 font-semibold text-amber-950">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+            反方复核与工程疑点
+          </span>
+          {blockerFindings.length > 0 && (
+            <span className="rounded-full bg-red-100 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-red-800">
+              {blockerFindings.length} 阻断
+            </span>
+          )}
+          {warningCount > 0 && (
+            <span className="rounded-full bg-amber-200/80 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-amber-950">
+              {warningCount} 警告
+            </span>
+          )}
+          {infoCount > 0 && (
+            <span className="rounded-full bg-sky-100 px-2 py-0.5 text-[11px] font-medium tabular-nums text-sky-800">
+              {infoCount} 提示
+            </span>
+          )}
+          {questions.length > 0 && (
+            <span className="rounded-full bg-white/90 px-2 py-0.5 text-[11px] font-medium tabular-nums text-slate-700 ring-1 ring-inset ring-amber-200">
+              {questions.length} 项待确认
+            </span>
+          )}
+        </div>
+        {totalDetails > 0 && (
+          <button
+            type="button"
+            onClick={() => setExpanded(prev => !prev)}
+            aria-expanded={expanded}
+            className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-amber-300/80 bg-white px-2.5 py-1 text-xs font-medium text-amber-950 transition-colors hover:bg-amber-100/70"
+          >
+            {expanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+            {expanded ? '收起复核详情' : `展开复核详情（${totalDetails} 项）`}
+          </button>
+        )}
       </div>
+
       {summary ? (
-        <p className="text-sm text-slate-700">{summary}</p>
+        <p className={`border-t border-amber-200/60 px-3.5 py-2 text-xs leading-5 text-slate-700 ${expanded ? '' : 'line-clamp-2'}`}>
+          {summary}
+        </p>
       ) : (
         manualReview && !questions.length && !ordered.length && (
-          <p className="text-sm text-slate-700">当前结果已标记需人工复核，请对照原始图纸核实关键规格与用量。</p>
+          <p className="border-t border-amber-200/60 px-3.5 py-2 text-xs leading-5 text-slate-700">
+            当前结果已标记需人工复核，请对照原始图纸核实关键规格与用量。
+          </p>
         )
       )}
-      {ordered.length > 0 && (
-        <div className="space-y-2">
-          {ordered.map((finding, index) => (
-            <div key={`${finding.category}-${finding.targetIndex ?? 'd'}-${index}`} className="rounded-lg border border-amber-200/80 bg-white px-3 py-2 text-xs">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className={`rounded px-1.5 py-0.5 font-semibold ${FINDING_BADGE[finding.severity]}`}>
-                  {FINDING_LABEL[finding.severity]}
-                </span>
+
+      {!expanded && blockerFindings.length > 0 && (
+        <div className="space-y-1.5 border-t border-red-200/70 bg-red-50/40 px-3.5 py-2.5">
+          {blockerFindings.map((finding, index) => (
+            <div key={`blocker-${finding.category}-${index}`} className="rounded-lg border border-red-200 bg-white px-3 py-2 text-xs">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className={`rounded px-1.5 py-0.5 font-semibold ${FINDING_BADGE.blocker}`}>阻断</span>
                 <span className="font-semibold text-slate-900">{finding.category}</span>
                 {finding.partNo && (
                   <span className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-600">
                     {finding.itemKey ? `${finding.itemKey} · ` : ''}{finding.partNo}
                   </span>
                 )}
-                {finding.targetType === 'material' && finding.targetIndex !== null && (
-                  <span className="text-slate-500">物料 #{finding.targetIndex + 1}</span>
-                )}
               </div>
               <p className="mt-1 text-slate-800">{finding.issue}</p>
-              {finding.evidence && <p className="mt-0.5 text-slate-500">依据：{finding.evidence}</p>}
-              {finding.suggestion && <p className="mt-0.5 text-blue-700">建议：{finding.suggestion}</p>}
             </div>
           ))}
         </div>
       )}
-      {questions.length > 0 && (
-        <ul className="list-disc space-y-1 pl-5 text-xs text-slate-700">
-          {questions.map((question, index) => (
-            <li key={`${index}-${question}`}>{question}</li>
-          ))}
-        </ul>
+
+      {expanded && totalDetails > 0 && (
+        <div className="space-y-3 border-t border-amber-200/70 px-3.5 py-3">
+          {ordered.length > 0 && (
+            <div className="space-y-2">
+              {ordered.map((finding, index) => (
+                <div key={`${finding.category}-${finding.targetIndex ?? 'd'}-${index}`} className="rounded-lg border border-amber-200/80 bg-white px-3 py-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className={`rounded px-1.5 py-0.5 font-semibold ${FINDING_BADGE[finding.severity]}`}>
+                      {FINDING_LABEL[finding.severity]}
+                    </span>
+                    <span className="font-semibold text-slate-900">{finding.category}</span>
+                    {finding.partNo && (
+                      <span className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-600">
+                        {finding.itemKey ? `${finding.itemKey} · ` : ''}{finding.partNo}
+                      </span>
+                    )}
+                    {finding.targetType === 'material' && finding.targetIndex !== null && (
+                      <span className="text-slate-500">物料 #{finding.targetIndex + 1}</span>
+                    )}
+                  </div>
+                  <p className="mt-1 leading-5 text-slate-800">{finding.issue}</p>
+                  {finding.evidence && <p className="mt-0.5 leading-5 text-slate-500">依据：{finding.evidence}</p>}
+                  {finding.suggestion && <p className="mt-0.5 leading-5 text-blue-700">建议：{finding.suggestion}</p>}
+                </div>
+              ))}
+            </div>
+          )}
+          {questions.length > 0 && (
+            <div className="rounded-lg border border-amber-200/70 bg-white/90 px-3 py-2.5">
+              <div className="mb-1.5 text-[11px] font-semibold text-amber-950">待工程确认问题（{questions.length} 项）</div>
+              <ul className="list-disc space-y-1.5 pl-4 text-xs leading-5 text-slate-700">
+                {questions.map((question, index) => (
+                  <li key={`${index}-${question}`}>{question}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
       )}
     </div>
   );
 }
 
+function isMeaningfulMeta(value?: string | null) {
+  const trimmed = value?.trim();
+  return Boolean(trimmed && trimmed !== '未指定' && trimmed !== '-' && trimmed !== '—' && trimmed !== 'N/A');
+}
+
 function BomItemsTable({ items }: { items: AiBomMaterialItem[] }) {
+  const [expandedNotes, setExpandedNotes] = useState<Set<number>>(() => new Set());
+
+  function toggleNote(index: number) {
+    setExpandedNotes(prev => {
+      const next = new Set(prev);
+      if (next.has(index)) next.delete(index);
+      else next.add(index);
+      return next;
+    });
+  }
+
   return (
     <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
-      <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+      <table className="w-full divide-y divide-slate-200 text-left text-xs">
         <thead className="bg-slate-50 text-slate-600">
           <tr>
-            <th className="px-3 py-2.5 font-semibold">#</th>
-            <th className="px-3 py-2.5 font-semibold">类别</th>
-            <th className="px-3 py-2.5 font-semibold">规格型号</th>
-            <th className="px-3 py-2.5 font-semibold">品牌</th>
-            <th className="px-3 py-2.5 font-semibold">颜色/料号</th>
-            <th className="px-3 py-2.5 font-semibold">单位</th>
-            <th className="px-3 py-2.5 text-right font-semibold">单件净用量</th>
-            <th className="px-3 py-2.5 text-right font-semibold">含余量用量</th>
-            <th className="px-3 py-2.5 font-semibold">图纸标注</th>
-            <th className="px-3 py-2.5 font-semibold">来源</th>
-            <th className="px-3 py-2.5 font-semibold">复核</th>
-            <th className="px-3 py-2.5 font-semibold">备注</th>
+            <th className="w-9 whitespace-nowrap px-2.5 py-2.5 text-center font-semibold">#</th>
+            <th className="whitespace-nowrap px-2.5 py-2.5 font-semibold">类别</th>
+            <th className="min-w-44 whitespace-nowrap px-2.5 py-2.5 font-semibold">规格型号 / 品牌</th>
+            <th className="w-12 whitespace-nowrap px-2 py-2.5 text-center font-semibold">单位</th>
+            <th className="whitespace-nowrap px-2.5 py-2.5 text-right font-semibold">净用量</th>
+            <th className="whitespace-nowrap px-2.5 py-2.5 text-right font-semibold">含余量</th>
+            <th className="whitespace-nowrap px-2.5 py-2.5 font-semibold">来源 / 复核</th>
+            <th className="min-w-36 whitespace-nowrap px-2.5 py-2.5 font-semibold">备注</th>
           </tr>
         </thead>
         <tbody className="divide-y divide-slate-100">
-          {items.map((item, index) => (
-            <tr key={`${item.spec}-${item.unit}-${index}`} className={materialRowClass(item)}>
-              <td className="px-3 py-2 font-mono text-slate-500">{index + 1}</td>
-              <td className="whitespace-nowrap px-3 py-2 font-medium text-slate-800">{item.category}</td>
-              <td className="min-w-44 px-3 py-2 font-medium text-slate-900">{item.spec}</td>
-              <td className="whitespace-nowrap px-3 py-2">{item.brand}</td>
-              <td className="whitespace-nowrap px-3 py-2">{item.colorOrCode}</td>
-              <td className="whitespace-nowrap px-3 py-2 font-mono">{item.unit}</td>
-              <td className="whitespace-nowrap px-3 py-2 text-right font-mono">{item.netQty}</td>
-              <td className="whitespace-nowrap px-3 py-2 text-right font-mono font-semibold text-slate-900">{item.cutQty}</td>
-              <td className="whitespace-nowrap px-3 py-2">{item.drawingQty}</td>
-              <td className="whitespace-nowrap px-3 py-2">
-                <span className={`inline-flex rounded px-1.5 py-0.5 text-[11px] font-medium ${SOURCE_TAG_BADGE[item.sourceTag]}`}>
-                  {item.sourceTag}
-                </span>
-              </td>
-              <td className="whitespace-nowrap px-3 py-2">
-                {item.auditSeverity ? (
-                  <span className={`inline-flex rounded px-1.5 py-0.5 text-[11px] font-semibold ${FINDING_BADGE[item.auditSeverity]}`}>
-                    {FINDING_LABEL[item.auditSeverity]}
-                  </span>
-                ) : (
-                  <span className="text-slate-600">{BOM_AUDIT_STATUS_LABELS[item.auditStatus]}</span>
-                )}
-              </td>
-              <td className="min-w-40 px-3 py-2 text-slate-600">{item.note}</td>
-            </tr>
-          ))}
+          {items.map((item, index) => {
+            const hasBrand = isMeaningfulMeta(item.brand);
+            const hasColor = isMeaningfulMeta(item.colorOrCode);
+            const noteText = item.note?.trim() ?? '';
+            const isLongNote = noteText.length > 36 || noteText.includes('\n');
+            const noteExpanded = expandedNotes.has(index);
+            return (
+              <tr key={`${item.spec}-${item.unit}-${index}`} className={`${materialRowClass(item)} align-top transition-colors hover:bg-slate-50/80`}>
+                <td className="whitespace-nowrap px-2.5 py-2.5 text-center font-mono text-slate-400">{index + 1}</td>
+                <td className="whitespace-nowrap px-2.5 py-2.5 font-medium text-slate-800">{item.category}</td>
+                <td className="px-2.5 py-2.5">
+                  <div className="font-semibold text-slate-900 wrap-anywhere">{item.spec}</div>
+                  {(hasBrand || hasColor) && (
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
+                      {hasBrand && (
+                        <span className="rounded bg-slate-100 px-1.5 py-0.2 font-medium text-slate-700">
+                          {item.brand}
+                        </span>
+                      )}
+                      {hasColor && <span className="wrap-anywhere">{item.colorOrCode}</span>}
+                    </div>
+                  )}
+                </td>
+                <td className="whitespace-nowrap px-2 py-2.5 text-center font-mono text-slate-600">{item.unit}</td>
+                <td className="whitespace-nowrap px-2.5 py-2.5 text-right font-mono tabular-nums text-slate-700">
+                  <div>{item.netQty}</div>
+                  {item.drawingQty && (
+                    <div className="mt-0.5 font-sans text-[10px] text-slate-400" title={`图纸标注：${item.drawingQty}`}>
+                      图注 {item.drawingQty}
+                    </div>
+                  )}
+                </td>
+                <td className="whitespace-nowrap px-2.5 py-2.5 text-right font-mono font-semibold tabular-nums text-slate-900">
+                  {item.cutQty}
+                </td>
+                <td className="whitespace-nowrap px-2.5 py-2.5">
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span className={`inline-flex rounded px-1.5 py-0.5 text-[11px] font-medium ${SOURCE_TAG_BADGE[item.sourceTag]}`}>
+                      {item.sourceTag}
+                    </span>
+                    {item.auditSeverity ? (
+                      <span className={`inline-flex rounded px-1.5 py-0.5 text-[11px] font-semibold ${FINDING_BADGE[item.auditSeverity]}`}>
+                        {FINDING_LABEL[item.auditSeverity]}
+                      </span>
+                    ) : (
+                      <span className="text-[11px] text-slate-500">{BOM_AUDIT_STATUS_LABELS[item.auditStatus]}</span>
+                    )}
+                  </div>
+                </td>
+                <td className="max-w-52 px-2.5 py-2.5 text-slate-600">
+                  {noteText ? (
+                    <div>
+                      <p
+                        className={`leading-5 wrap-anywhere ${isLongNote && !noteExpanded ? 'line-clamp-2' : 'whitespace-pre-line'}`}
+                        title={noteText}
+                      >
+                        {noteText}
+                      </p>
+                      {isLongNote && (
+                        <button
+                          type="button"
+                          onClick={() => toggleNote(index)}
+                          className="mt-0.5 cursor-pointer text-[11px] font-medium text-blue-600 hover:underline"
+                        >
+                          {noteExpanded ? '收起' : '展开全部'}
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <span className="text-slate-300">—</span>
+                  )}
+                </td>
+              </tr>
+            );
+          })}
         </tbody>
       </table>
     </div>
@@ -306,102 +444,231 @@ function AggregatedBomTable({
   setMode,
   expandedKeys,
   onToggleKey,
+  onExpandAll,
+  onCollapseAll,
+  running = false,
+  completedCount = 0,
+  itemCount = 0,
+  onSwitchToItems,
 }: {
   rows: AiBomAggregatedMaterial[];
   setMode: boolean;
   expandedKeys: Set<string>;
   onToggleKey: (key: string) => void;
+  onExpandAll: (keys: string[]) => void;
+  onCollapseAll: () => void;
+  running?: boolean;
+  completedCount?: number;
+  itemCount?: number;
+  onSwitchToItems?: () => void;
 }) {
+  const [keyword, setKeyword] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState('全部');
+
   if (!rows.length) {
+    if (running) {
+      return (
+        <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-blue-200 bg-blue-50/40 p-8 text-center">
+          <LoaderCircle className="h-6 w-6 animate-spin text-blue-600" />
+          <div className="space-y-1">
+            <p className="text-sm font-medium text-slate-800">
+              整套拆解进行中（已完成 {completedCount}/{itemCount} 张子图）
+            </p>
+            <p className="text-xs text-slate-500">
+              全部子图完成后将自动按「规格 + 单位 + 客供」生成整套汇总 BOM；现在可先查看已完成子图的逐图明细。
+            </p>
+          </div>
+          {onSwitchToItems && (
+            <button type="button" onClick={onSwitchToItems} className={secondaryBtn}>
+              查看逐图明细 BOM
+            </button>
+          )}
+        </div>
+      );
+    }
     return (
       <div className="rounded-xl border border-dashed border-slate-300 bg-white p-8 text-center text-sm text-slate-500">
         暂无可汇总的物料明细。
       </div>
     );
   }
-  const colSpan = setMode ? 12 : 10;
+
+  const categories = ['全部', ...Array.from(new Set(rows.map(row => row.category).filter(Boolean)))];
+  const activeCategory = categories.includes(categoryFilter) ? categoryFilter : '全部';
+  const normalizedKeyword = keyword.trim().toLowerCase();
+  const filteredRows = rows.filter(row => {
+    if (activeCategory !== '全部' && row.category !== activeCategory) return false;
+    if (!normalizedKeyword) return true;
+    return [row.materialCode, row.category, row.spec, row.brand, row.colorOrCode, ...row.partNos]
+      .some(field => field.toLowerCase().includes(normalizedKeyword));
+  });
+
+  const colSpan = setMode ? 9 : 8;
+  const allFilteredExpanded = filteredRows.length > 0 && filteredRows.every(row => expandedKeys.has(row.materialKey));
+
   return (
-    <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
-      <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
-        <thead className="bg-slate-50 text-slate-600">
-          <tr>
-            <th className="w-8 px-2 py-2.5" />
-            <th className="px-3 py-2.5 font-semibold">编码</th>
-            <th className="px-3 py-2.5 font-semibold">类别</th>
-            <th className="px-3 py-2.5 font-semibold">规格型号</th>
-            <th className="px-3 py-2.5 font-semibold">品牌</th>
-            <th className="px-3 py-2.5 font-semibold">单位</th>
-            {setMode && <th className="px-3 py-2.5 text-right font-semibold">单套净用量</th>}
-            {setMode && <th className="px-3 py-2.5 text-right font-semibold">单套含余量</th>}
-            <th className="px-3 py-2.5 text-right font-semibold">订单净用量</th>
-            <th className="px-3 py-2.5 text-right font-semibold">订单含余量</th>
-            <th className="px-3 py-2.5 font-semibold">来源</th>
-            <th className="px-3 py-2.5 font-semibold">涉及子图</th>
-          </tr>
-        </thead>
-        <tbody className="divide-y divide-slate-100">
-          {rows.map(row => {
-            const expanded = expandedKeys.has(row.materialKey);
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {categories.map(cat => {
+            const active = activeCategory === cat;
+            const count = cat === '全部' ? rows.length : rows.filter(r => r.category === cat).length;
             return (
-              <Fragment key={row.materialKey}>
-                <tr
-                  className={
-                    row.customerSupplied
-                      ? 'bg-slate-50/70 text-slate-500'
-                      : row.style === 'warn'
-                        ? 'bg-amber-50/70 hover:bg-amber-50'
-                        : 'bg-white hover:bg-slate-50/70'
-                  }
-                >
-                  <td className="px-2 py-2">
-                    <button
-                      type="button"
-                      onClick={() => onToggleKey(row.materialKey)}
-                      aria-expanded={expanded}
-                      aria-label={`展开 ${row.spec} 子图来源`}
-                      className="flex h-6 w-6 cursor-pointer items-center justify-center rounded text-slate-500 hover:bg-slate-200/70 hover:text-slate-900"
-                    >
-                      {expanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-                    </button>
-                  </td>
-                  <td className="whitespace-nowrap px-3 py-2 font-mono font-semibold text-slate-700">{row.materialCode}</td>
-                  <td className="whitespace-nowrap px-3 py-2">{row.category}</td>
-                  <td className="min-w-48 px-3 py-2 font-medium text-slate-900">{row.spec}</td>
-                  <td className="whitespace-nowrap px-3 py-2">{row.brand}</td>
-                  <td className="whitespace-nowrap px-3 py-2 font-mono">{row.unit}</td>
-                  {setMode && <td className="whitespace-nowrap px-3 py-2 text-right font-mono">{row.setNetQty ?? '—'}</td>}
-                  {setMode && <td className="whitespace-nowrap px-3 py-2 text-right font-mono font-semibold text-slate-900">{row.setCutQty ?? '—'}</td>}
-                  <td className="whitespace-nowrap px-3 py-2 text-right font-mono">{row.orderNetQty}</td>
-                  <td className="whitespace-nowrap px-3 py-2 text-right font-mono font-semibold text-blue-700">{row.orderCutQty}</td>
-                  <td className="whitespace-nowrap px-3 py-2">
-                    <span className={`inline-flex rounded px-1.5 py-0.5 text-[11px] font-medium ${SOURCE_TAG_BADGE[row.sourceTag]}`}>
-                      {row.sourceTag}
-                    </span>
-                  </td>
-                  <td className="px-3 py-2 text-slate-600">{row.itemCount} 张（{row.partNos.join('、')}）</td>
-                </tr>
-                {expanded && (
-                  <tr className="bg-slate-50/80">
-                    <td colSpan={colSpan} className="px-8 py-3">
-                      <div className="text-[11px] font-semibold text-slate-600">子图用量构成</div>
-                      <div className="mt-1.5 grid gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
-                        {row.breakdown.map((part, idx) => (
-                          <div key={`${part.jobId}-${idx}`} className="flex items-center justify-between rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs">
-                            <span className="truncate font-medium text-slate-800">{part.itemKey} · {part.partNo}</span>
-                            <span className="ml-2 shrink-0 font-mono text-slate-600">
-                              净 {part.netQty} / 含余量 {part.cutQty} × {setMode ? `${part.qtyPerSet}/套` : `${part.quantity}件`}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    </td>
-                  </tr>
-                )}
-              </Fragment>
+              <button
+                key={cat}
+                type="button"
+                onClick={() => setCategoryFilter(cat)}
+                className={`cursor-pointer rounded-md px-2 py-1 text-xs font-medium transition-colors ${
+                  active ? 'bg-slate-900 text-white shadow-2xs' : 'bg-white text-slate-600 ring-1 ring-inset ring-slate-200 hover:bg-slate-100'
+                }`}
+              >
+                {cat} <span className={`ml-0.5 tabular-nums ${active ? 'text-white/75' : 'text-slate-400'}`}>{count}</span>
+              </button>
             );
           })}
-        </tbody>
-      </table>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative">
+            <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+            <input
+              type="text"
+              value={keyword}
+              onChange={event => setKeyword(event.target.value)}
+              placeholder="搜索规格 / 品牌 / 图号…"
+              aria-label="筛选汇总物料"
+              className="w-44 rounded-md border border-slate-300 bg-white py-1 pr-7 pl-8 text-xs text-slate-900 outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-100"
+            />
+            {keyword && (
+              <button
+                type="button"
+                onClick={() => setKeyword('')}
+                aria-label="清除搜索"
+                className="absolute top-1/2 right-1.5 -translate-y-1/2 cursor-pointer text-slate-400 hover:text-slate-700"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => (allFilteredExpanded ? onCollapseAll() : onExpandAll(filteredRows.map(r => r.materialKey)))}
+            className={compactBtn}
+          >
+            {allFilteredExpanded ? '收起全部来源' : '展开全部来源'}
+          </button>
+        </div>
+      </div>
+
+      {filteredRows.length === 0 ? (
+        <div className="rounded-xl border border-dashed border-slate-300 bg-white p-6 text-center text-xs text-slate-500">
+          未找到匹配「{keyword}」的汇总物料。
+        </div>
+      ) : (
+        <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
+          <table className="w-full divide-y divide-slate-200 text-left text-xs">
+            <thead className="bg-slate-50 text-slate-600">
+              <tr>
+                <th className="w-8 px-2 py-2.5" />
+                <th className="whitespace-nowrap px-2.5 py-2.5 font-semibold">编码</th>
+                <th className="whitespace-nowrap px-2.5 py-2.5 font-semibold">类别</th>
+                <th className="min-w-44 whitespace-nowrap px-2.5 py-2.5 font-semibold">规格型号 / 品牌</th>
+                <th className="w-12 whitespace-nowrap px-2 py-2.5 text-center font-semibold">单位</th>
+                {setMode && <th className="whitespace-nowrap px-2.5 py-2.5 text-right font-semibold">单套用量</th>}
+                <th className="whitespace-nowrap px-2.5 py-2.5 text-right font-semibold">订单用量</th>
+                <th className="whitespace-nowrap px-2.5 py-2.5 font-semibold">来源</th>
+                <th className="whitespace-nowrap px-2.5 py-2.5 font-semibold">涉及子图</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {filteredRows.map(row => {
+                const expanded = expandedKeys.has(row.materialKey);
+                const hasBrand = isMeaningfulMeta(row.brand);
+                const hasColor = isMeaningfulMeta(row.colorOrCode);
+                return (
+                  <Fragment key={row.materialKey}>
+                    <tr
+                      className={
+                        row.customerSupplied
+                          ? 'bg-slate-50/70 text-slate-500'
+                          : row.style === 'warn'
+                            ? 'bg-amber-50/70 hover:bg-amber-50'
+                            : 'bg-white hover:bg-slate-50/70'
+                      }
+                    >
+                      <td className="px-2 py-2.5">
+                        <button
+                          type="button"
+                          onClick={() => onToggleKey(row.materialKey)}
+                          aria-expanded={expanded}
+                          aria-label={`展开 ${row.spec} 子图来源`}
+                          className="flex h-6 w-6 cursor-pointer items-center justify-center rounded text-slate-500 hover:bg-slate-200/70 hover:text-slate-900"
+                        >
+                          {expanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                        </button>
+                      </td>
+                      <td className="whitespace-nowrap px-2.5 py-2.5 font-mono font-semibold text-slate-700">{row.materialCode}</td>
+                      <td className="whitespace-nowrap px-2.5 py-2.5 font-medium text-slate-800">{row.category}</td>
+                      <td className="px-2.5 py-2.5">
+                        <div className="font-semibold text-slate-900 wrap-anywhere">{row.spec}</div>
+                        {(hasBrand || hasColor) && (
+                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
+                            {hasBrand && <span className="rounded bg-slate-100 px-1.5 py-0.2 font-medium text-slate-700">{row.brand}</span>}
+                            {hasColor && <span className="wrap-anywhere">{row.colorOrCode}</span>}
+                          </div>
+                        )}
+                      </td>
+                      <td className="whitespace-nowrap px-2 py-2.5 text-center font-mono text-slate-600">{row.unit}</td>
+                      {setMode && (
+                        <td className="whitespace-nowrap px-2.5 py-2.5 text-right font-mono tabular-nums">
+                          <div className="font-semibold text-slate-900">{row.setCutQty ?? '—'}</div>
+                          <div className="text-[10px] text-slate-400">净 {row.setNetQty ?? '—'}</div>
+                        </td>
+                      )}
+                      <td className="whitespace-nowrap px-2.5 py-2.5 text-right font-mono tabular-nums">
+                        <div className="font-semibold text-blue-700">{row.orderCutQty}</div>
+                        <div className="text-[10px] text-slate-400">净 {row.orderNetQty}</div>
+                      </td>
+                      <td className="whitespace-nowrap px-2.5 py-2.5">
+                        <span className={`inline-flex rounded px-1.5 py-0.5 text-[11px] font-medium ${SOURCE_TAG_BADGE[row.sourceTag]}`}>
+                          {row.sourceTag}
+                        </span>
+                      </td>
+                      <td className="whitespace-nowrap px-2.5 py-2.5">
+                        <button
+                          type="button"
+                          onClick={() => onToggleKey(row.materialKey)}
+                          title={row.partNos.join('、')}
+                          className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700 transition-colors hover:bg-blue-50 hover:text-blue-700"
+                        >
+                          <span className="tabular-nums">{row.itemCount} 张</span>
+                          <span className="max-w-28 truncate text-slate-500">({row.partNos.join('、')})</span>
+                        </button>
+                      </td>
+                    </tr>
+                    {expanded && (
+                      <tr className="bg-slate-50/80">
+                        <td colSpan={colSpan} className="px-6 py-3">
+                          <div className="text-[11px] font-semibold text-slate-600">子图用量构成（{row.breakdown.length} 条）</div>
+                          <div className="mt-1.5 grid gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
+                            {row.breakdown.map((part, idx) => (
+                              <div key={`${part.jobId}-${idx}`} className="flex items-center justify-between rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs">
+                                <span className="truncate font-medium text-slate-800">{part.itemKey} · {part.partNo}</span>
+                                <span className="ml-2 shrink-0 font-mono tabular-nums text-slate-600">
+                                  净 {part.netQty} / 含余量 {part.cutQty} × {setMode ? `${part.qtyPerSet}/套` : `${part.quantity}件`}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   );
 }
@@ -441,6 +708,7 @@ export default function AiBomPage({ userId }: { userId: string }) {
   const [projectNotice, setProjectNotice] = useState('');
   const [projectDragging, setProjectDragging] = useState(false);
   const [projectViewTab, setProjectViewTab] = useState<'summary' | 'items'>('summary');
+  const [childFilter, setChildFilter] = useState<'all' | 'completed' | 'needs_review' | 'active' | 'queued' | 'failed'>('all');
   const [expandedMaterialKeys, setExpandedMaterialKeys] = useState<Set<string>>(() => new Set());
   const [expandedChildIds, setExpandedChildIds] = useState<Set<string>>(() => new Set());
 
@@ -803,7 +1071,8 @@ export default function AiBomPage({ userId }: { userId: string }) {
       setProjectProgress('正在启动整套纯 BOM 并发拆解…');
       const started = await runAiBomProjectAction(userId, projectId, { action: 'bom-start-project' });
       setActiveProject(started);
-      setProjectViewTab('summary');
+      setProjectViewTab(started.aggregatedBom.length > 0 ? 'summary' : 'items');
+      setChildFilter('all');
       setExpandedMaterialKeys(new Set());
       setExpandedChildIds(new Set());
       setDraftProjectId(null);
@@ -866,7 +1135,8 @@ export default function AiBomPage({ userId }: { userId: string }) {
       const detail = await getAiBomProject(userId, projectId);
       if (selectionSeqRef.current !== seq) return;
       setActiveProject(detail);
-      setProjectViewTab('summary');
+      setProjectViewTab(detail.aggregatedBom.length === 0 && isActiveStatus(detail.status) ? 'items' : 'summary');
+      setChildFilter('all');
       setExpandedMaterialKeys(new Set());
       setExpandedChildIds(new Set());
       if (draftGroupsRef.current.length === 0) setProjectFormExpanded(false);
@@ -1074,7 +1344,8 @@ export default function AiBomPage({ userId }: { userId: string }) {
                           >
                             <p className="truncate font-semibold text-slate-900">{job.title}</p>
                             <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                              <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${STATUS_BADGE[job.status] ?? 'bg-slate-100 text-slate-700'}`}>
+                              <span className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${STATUS_BADGE[job.status] ?? 'bg-slate-100 text-slate-700'}`}>
+                                {isActiveStatus(job.status) && <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-blue-600" />}
                                 {AI_QUOTE_JOB_STATUS_LABELS[job.status]}
                               </span>
                               <span className="text-[11px] text-slate-500">{dateFormat.format(new Date(job.createdAt))}</span>
@@ -1116,10 +1387,11 @@ export default function AiBomPage({ userId }: { userId: string }) {
                         >
                           <p className="truncate font-semibold text-slate-900">{project.name}</p>
                           <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                            <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${STATUS_BADGE[project.status] ?? 'bg-slate-100 text-slate-700'}`}>
+                            <span className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${STATUS_BADGE[project.status] ?? 'bg-slate-100 text-slate-700'}`}>
+                              {isActiveStatus(project.status) && <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-blue-600" />}
                               {PROJECT_STATUS_LABELS[project.status] ?? project.status}
                             </span>
-                            <span className="text-[11px] text-slate-500">
+                            <span className="text-[11px] tabular-nums text-slate-500">
                               {project.completedCount}/{project.itemCount} 图
                             </span>
                             <span className="text-[11px] text-slate-400">{dateFormat.format(new Date(project.createdAt))}</span>
@@ -1492,6 +1764,15 @@ export default function AiBomPage({ userId }: { userId: string }) {
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setSidebarOpen(prev => !prev)}
+                        title={sidebarOpen ? '收起历史栏，进入宽屏查看' : '展开历史栏'}
+                        className="hidden cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 lg:inline-flex"
+                      >
+                        {sidebarOpen ? <PanelLeftClose className="h-3.5 w-3.5" /> : <PanelLeftOpen className="h-3.5 w-3.5" />}
+                        {sidebarOpen ? '宽屏查看' : '展开历史栏'}
+                      </button>
                       {isActiveStatus(activeJob.status) && (
                         <button type="button" onClick={() => void handleCancelJob(activeJob.id)} className={secondaryBtn}>
                           取消任务
@@ -2100,212 +2381,397 @@ export default function AiBomPage({ userId }: { userId: string }) {
               )}
 
               {/* 整套项目结果展示 */}
-              {activeProject && (
-                <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-2xs">
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <h3 className="text-base font-semibold text-slate-900">{activeProject.name}</h3>
-                        <span className={`rounded-md px-2 py-0.5 text-xs font-medium ${STATUS_BADGE[activeProject.status] ?? 'bg-slate-100 text-slate-700'}`}>
-                          {PROJECT_STATUS_LABELS[activeProject.status] ?? activeProject.status}
-                        </span>
-                        {activeProject.summary && (
-                          <span className={`rounded-md px-2 py-0.5 text-xs font-semibold ${VERDICT_META[activeProject.summary.overallVerdict].badge}`}>
-                            {VERDICT_META[activeProject.summary.overallVerdict].label}
-                          </span>
-                        )}
-                      </div>
-                      <p className="mt-1 text-xs text-slate-500">
-                        {activeProject.quantityMode === 'set' ? `按套汇总 · ${activeProject.setQuantity} 套` : '独立数量模式'}
-                        {' · '}完成 {activeProject.completedCount}/{activeProject.itemCount} 张子图
-                        {activeProject.failedCount > 0 ? `（失败 ${activeProject.failedCount} 张）` : ''}
-                        {' · '}模型：{activeProject.modelLabel}
-                        {activeProject.criticModelLabel ? ` · 复核：${activeProject.criticModelLabel}` : ''}
-                      </p>
-                    </div>
+              {activeProject && (() => {
+                const runningItemsCount = activeProject.items.filter(item => item.status === 'running').length;
+                const queuedItemsCount = activeProject.items.filter(item => item.status === 'queued').length;
+                const completedItemsCount = activeProject.items.filter(item => item.status === 'completed').length;
+                const failedItemsCount = activeProject.items.filter(item => item.status === 'failed' || item.status === 'cancelled').length;
+                const needsReviewItemsCount = activeProject.items.filter(
+                  item => item.result && (item.result.audit.overallVerdict !== 'pass' || item.result.manualReview),
+                ).length;
+                const totalItemsCount = Math.max(activeProject.itemCount, activeProject.items.length, 1);
+                const progressPercent = Math.min(100, Math.round((activeProject.completedCount / totalItemsCount) * 100));
 
-                    <div className="flex flex-wrap items-center gap-2">
-                      {activeProject.status === 'draft' && activeProject.items.length > 0 && (
+                const visibleChildItems = activeProject.items.filter(item => {
+                  if (childFilter === 'completed') return item.status === 'completed';
+                  if (childFilter === 'needs_review') {
+                    return Boolean(item.result && (item.result.audit.overallVerdict !== 'pass' || item.result.manualReview));
+                  }
+                  if (childFilter === 'active') return item.status === 'running';
+                  if (childFilter === 'queued') return item.status === 'queued';
+                  if (childFilter === 'failed') return item.status === 'failed' || item.status === 'cancelled';
+                  return true;
+                });
+                const completedVisibleIds = visibleChildItems.filter(item => Boolean(item.result)).map(item => item.id);
+                const allCompletedExpanded = completedVisibleIds.length > 0 && completedVisibleIds.every(id => expandedChildIds.has(id));
+
+                const childFilterTabs: Array<{
+                  id: 'all' | 'completed' | 'needs_review' | 'active' | 'queued' | 'failed';
+                  label: string;
+                  count: number;
+                }> = [
+                  { id: 'all', label: '全部', count: activeProject.items.length },
+                  { id: 'completed', label: '已完成', count: completedItemsCount },
+                  ...(needsReviewItemsCount > 0 ? [{ id: 'needs_review' as const, label: '需复核', count: needsReviewItemsCount }] : []),
+                  ...(runningItemsCount > 0 ? [{ id: 'active' as const, label: '进行中', count: runningItemsCount }] : []),
+                  ...(queuedItemsCount > 0 ? [{ id: 'queued' as const, label: '排队中', count: queuedItemsCount }] : []),
+                  ...(failedItemsCount > 0 ? [{ id: 'failed' as const, label: '失败/取消', count: failedItemsCount }] : []),
+                ];
+
+                return (
+                  <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-2xs">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="text-base font-semibold text-slate-900">{activeProject.name}</h3>
+                          <span className={`rounded-md px-2 py-0.5 text-xs font-medium ${STATUS_BADGE[activeProject.status] ?? 'bg-slate-100 text-slate-700'}`}>
+                            {PROJECT_STATUS_LABELS[activeProject.status] ?? activeProject.status}
+                          </span>
+                          {activeProject.summary && (
+                            <span className={`rounded-md px-2 py-0.5 text-xs font-semibold ${VERDICT_META[activeProject.summary.overallVerdict].badge}`}>
+                              {VERDICT_META[activeProject.summary.overallVerdict].label}
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-1 text-xs text-slate-500">
+                          {activeProject.quantityMode === 'set' ? `按套汇总 · ${activeProject.setQuantity} 套` : '独立数量模式'}
+                          {' · '}完成 <span className="font-medium tabular-nums text-slate-700">{activeProject.completedCount}/{activeProject.itemCount}</span> 张子图
+                          {activeProject.failedCount > 0 ? `（失败 ${activeProject.failedCount} 张）` : ''}
+                          {' · '}模型：{activeProject.modelLabel}
+                          {activeProject.criticModelLabel ? ` · 复核：${activeProject.criticModelLabel}` : ''}
+                        </p>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="button"
-                          onClick={() => void handleProjectAction(activeProject.id, { action: 'bom-start-project' })}
-                          className={primaryBtn}
+                          onClick={() => setSidebarOpen(prev => !prev)}
+                          title={sidebarOpen ? '收起历史栏，进入宽屏查看' : '展开历史栏'}
+                          className="hidden cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 lg:inline-flex"
                         >
-                          <Play className="h-4 w-4" />
-                          启动拆解
+                          {sidebarOpen ? <PanelLeftClose className="h-3.5 w-3.5" /> : <PanelLeftOpen className="h-3.5 w-3.5" />}
+                          {sidebarOpen ? '宽屏查看' : '展开历史栏'}
                         </button>
-                      )}
-                      {isActiveStatus(activeProject.status) && (
-                        <button
-                          type="button"
-                          onClick={() => void handleProjectAction(activeProject.id, { action: 'bom-cancel-project' })}
-                          className={secondaryBtn}
-                        >
-                          取消项目
-                        </button>
-                      )}
-                      {!isActiveStatus(activeProject.status) && activeProject.items.some(item => item.status === 'failed' || item.status === 'cancelled') && (
-                        <button
-                          type="button"
-                          onClick={() => void handleProjectAction(activeProject.id, { action: 'bom-retry-project-failed' })}
-                          className={secondaryBtn}
-                        >
-                          <RotateCcw className="h-4 w-4" />
-                          重试全部失败
-                        </button>
-                      )}
-                      {activeProject.summary && (
-                        <>
+                        {activeProject.status === 'draft' && activeProject.items.length > 0 && (
                           <button
                             type="button"
-                            onClick={() => void handleCopyJson(`project-${activeProject.id}`, buildProjectBomJsonPayload(activeProject))}
+                            onClick={() => void handleProjectAction(activeProject.id, { action: 'bom-start-project' })}
+                            className={primaryBtn}
+                          >
+                            <Play className="h-4 w-4" />
+                            启动拆解
+                          </button>
+                        )}
+                        {isActiveStatus(activeProject.status) && (
+                          <button
+                            type="button"
+                            onClick={() => void handleProjectAction(activeProject.id, { action: 'bom-cancel-project' })}
                             className={secondaryBtn}
                           >
-                            {copiedId === `project-${activeProject.id}` ? <Check className="h-4 w-4 text-emerald-600" /> : <Copy className="h-4 w-4" />}
-                            {copiedId === `project-${activeProject.id}` ? '已复制整套 JSON' : '复制整套 JSON'}
+                            取消项目
                           </button>
-                          <button type="button" onClick={() => handleExportProjectCsv(activeProject)} className={primaryBtn}>
-                            <Download className="h-4 w-4" />
-                            导出汇总 CSV
+                        )}
+                        {!isActiveStatus(activeProject.status) && activeProject.items.some(item => item.status === 'failed' || item.status === 'cancelled') && (
+                          <button
+                            type="button"
+                            onClick={() => void handleProjectAction(activeProject.id, { action: 'bom-retry-project-failed' })}
+                            className={secondaryBtn}
+                          >
+                            <RotateCcw className="h-4 w-4" />
+                            重试全部失败
                           </button>
-                        </>
+                        )}
+                        {activeProject.summary && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyJson(`project-${activeProject.id}`, buildProjectBomJsonPayload(activeProject))}
+                              className={secondaryBtn}
+                            >
+                              {copiedId === `project-${activeProject.id}` ? <Check className="h-4 w-4 text-emerald-600" /> : <Copy className="h-4 w-4" />}
+                              {copiedId === `project-${activeProject.id}` ? '已复制整套 JSON' : '复制整套 JSON'}
+                            </button>
+                            <button type="button" onClick={() => handleExportProjectCsv(activeProject)} className={primaryBtn}>
+                              <Download className="h-4 w-4" />
+                              导出汇总 CSV
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    {isActiveStatus(activeProject.status) && (
+                      <div className="space-y-2.5 rounded-xl border border-blue-200 bg-blue-50/70 px-4 py-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-blue-900">
+                          <div className="flex items-center gap-2 font-medium">
+                            <LoaderCircle className="h-4 w-4 shrink-0 animate-spin text-blue-600" />
+                            <span>
+                              正在并发解析与复核子图 · 当前阶段：{formatStage(activeProject.stage)}
+                            </span>
+                          </div>
+                          <span className="font-semibold tabular-nums text-blue-700">
+                            {progressPercent}%（{activeProject.completedCount}/{activeProject.itemCount}）
+                          </span>
+                        </div>
+                        <div className="h-2 w-full overflow-hidden rounded-full bg-blue-100" role="progressbar" aria-valuenow={progressPercent} aria-valuemin={0} aria-valuemax={100}>
+                          <div
+                            className="h-full rounded-full bg-blue-600 transition-all duration-300"
+                            style={{ width: `${Math.max(progressPercent, activeProject.completedCount > 0 ? 4 : 2)}%` }}
+                          />
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                          <span className="rounded-full bg-emerald-100/90 px-2 py-0.5 font-medium tabular-nums text-emerald-800">
+                            已完成 {completedItemsCount}
+                          </span>
+                          <span className="rounded-full bg-blue-100 px-2 py-0.5 font-medium tabular-nums text-blue-800">
+                            进行中 {runningItemsCount}
+                          </span>
+                          <span className="rounded-full bg-white/90 px-2 py-0.5 font-medium tabular-nums text-slate-600 ring-1 ring-inset ring-slate-200">
+                            排队中 {queuedItemsCount}
+                          </span>
+                          {failedItemsCount > 0 && (
+                            <span className="rounded-full bg-red-100 px-2 py-0.5 font-medium tabular-nums text-red-700">
+                              失败 {failedItemsCount}
+                            </span>
+                          )}
+                          <span className="ml-auto text-slate-500">任务在云端后台运行，可安全刷新或切页查看</span>
+                        </div>
+                      </div>
+                    )}
+
+                    {activeProject.error && (
+                      <div role="alert" className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900">
+                        {activeProject.error}
+                      </div>
+                    )}
+
+                    {activeProject.summary && (
+                      <AuditAndQuestions
+                        summary={null}
+                        questions={activeProject.summary.questions}
+                        findings={activeProject.summary.auditFindings}
+                        manualReview={activeProject.summary.manualReview}
+                      />
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2 text-sm">
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setProjectViewTab('summary')}
+                          className={`cursor-pointer rounded-md px-3 py-1.5 font-medium transition-colors ${
+                            projectViewTab === 'summary' ? 'bg-blue-50 text-blue-700' : 'text-slate-600 hover:bg-slate-100'
+                          }`}
+                        >
+                          整套汇总 BOM（{activeProject.aggregatedBom.length} 种物料）
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setProjectViewTab('items')}
+                          className={`cursor-pointer rounded-md px-3 py-1.5 font-medium transition-colors ${
+                            projectViewTab === 'items' ? 'bg-blue-50 text-blue-700' : 'text-slate-600 hover:bg-slate-100'
+                          }`}
+                        >
+                          逐图明细 BOM（{activeProject.items.length} 张子图）
+                        </button>
+                      </div>
+                      {projectViewTab === 'items' && completedVisibleIds.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setExpandedChildIds(allCompletedExpanded ? new Set() : new Set(completedVisibleIds))}
+                          className={compactBtn}
+                        >
+                          {allCompletedExpanded ? '收起全部子图' : `展开已完成（${completedVisibleIds.length}）`}
+                        </button>
                       )}
                     </div>
-                  </div>
 
-                  {isActiveStatus(activeProject.status) && (
-                    <div className="flex items-center gap-2.5 rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-800">
-                      <LoaderCircle className="h-4 w-4 animate-spin" />
-                      <span>
-                        正在并发解析与复核子图（已完成 {activeProject.completedCount}/{activeProject.itemCount}，当前阶段：{formatStage(activeProject.stage)}）…
-                      </span>
-                    </div>
-                  )}
+                    {projectViewTab === 'summary' ? (
+                      <AggregatedBomTable
+                        rows={activeProject.aggregatedBom}
+                        setMode={activeProject.quantityMode === 'set'}
+                        expandedKeys={expandedMaterialKeys}
+                        onToggleKey={toggleExpandedMaterial}
+                        onExpandAll={keys => setExpandedMaterialKeys(new Set(keys))}
+                        onCollapseAll={() => setExpandedMaterialKeys(new Set())}
+                        running={isActiveStatus(activeProject.status)}
+                        completedCount={activeProject.completedCount}
+                        itemCount={activeProject.itemCount}
+                        onSwitchToItems={() => setProjectViewTab('items')}
+                      />
+                    ) : (
+                      <div className="space-y-3">
+                        {activeProject.items.length > 1 && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {childFilterTabs.map(tab => {
+                              const active = childFilter === tab.id;
+                              return (
+                                <button
+                                  key={tab.id}
+                                  type="button"
+                                  onClick={() => setChildFilter(tab.id)}
+                                  className={`cursor-pointer rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                                    active
+                                      ? 'bg-slate-900 text-white shadow-2xs'
+                                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200/80 hover:text-slate-900'
+                                  }`}
+                                >
+                                  {tab.label}
+                                  <span className={`ml-1 tabular-nums ${active ? 'text-white/75' : 'text-slate-400'}`}>
+                                    {tab.count}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
 
-                  {activeProject.error && (
-                    <div role="alert" className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900">
-                      {activeProject.error}
-                    </div>
-                  )}
+                        <div className="space-y-2">
+                          {visibleChildItems.map((item: AiBomProjectItem) => {
+                            const expanded = expandedChildIds.has(item.id);
+                            const hasResult = Boolean(item.result);
+                            const childIssueCount = item.result
+                              ? item.result.auditFindings.length + item.result.questions.length
+                              : 0;
+                            const isRunningItem = item.status === 'running';
+                            const isQueuedItem = item.status === 'queued';
 
-                  {activeProject.summary && (
-                    <AuditAndQuestions
-                      summary={null}
-                      questions={activeProject.summary.questions}
-                      findings={activeProject.summary.auditFindings}
-                      manualReview={activeProject.summary.manualReview}
-                    />
-                  )}
-
-                  <div className="flex items-center gap-2 border-b border-slate-200 pb-2 text-sm">
-                    <button
-                      type="button"
-                      onClick={() => setProjectViewTab('summary')}
-                      className={`cursor-pointer rounded-md px-3 py-1.5 font-medium ${
-                        projectViewTab === 'summary' ? 'bg-blue-50 text-blue-700' : 'text-slate-600 hover:bg-slate-100'
-                      }`}
-                    >
-                      整套汇总 BOM（{activeProject.aggregatedBom.length} 种物料）
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setProjectViewTab('items')}
-                      className={`cursor-pointer rounded-md px-3 py-1.5 font-medium ${
-                        projectViewTab === 'items' ? 'bg-blue-50 text-blue-700' : 'text-slate-600 hover:bg-slate-100'
-                      }`}
-                    >
-                      逐图明细 BOM（{activeProject.items.length} 张子图）
-                    </button>
-                  </div>
-
-                  {projectViewTab === 'summary' ? (
-                    <AggregatedBomTable
-                      rows={activeProject.aggregatedBom}
-                      setMode={activeProject.quantityMode === 'set'}
-                      expandedKeys={expandedMaterialKeys}
-                      onToggleKey={toggleExpandedMaterial}
-                    />
-                  ) : (
-                    <div className="space-y-3">
-                      {activeProject.items.map((item: AiBomProjectItem) => {
-                        const expanded = expandedChildIds.has(item.id);
-                        return (
-                          <div key={item.id} className="rounded-xl border border-slate-200 bg-slate-50/50">
-                            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
-                              <button
-                                type="button"
-                                onClick={() => toggleExpandedChild(item.id)}
-                                className="flex cursor-pointer items-center gap-2 text-left"
+                            return (
+                              <div
+                                key={item.id}
+                                className={`overflow-hidden rounded-xl border transition-colors ${
+                                  expanded
+                                    ? 'border-blue-200 bg-white shadow-2xs'
+                                    : isRunningItem
+                                      ? 'border-blue-200/80 bg-blue-50/30'
+                                      : 'border-slate-200 bg-slate-50/40 hover:border-slate-300'
+                                }`}
                               >
-                                {expanded ? <ChevronDown className="h-4 w-4 text-slate-500" /> : <ChevronRight className="h-4 w-4 text-slate-500" />}
-                                <span className="font-mono text-xs font-semibold text-blue-700">{item.itemKey}</span>
-                                <span className="text-sm font-semibold text-slate-900">{item.partNo}</span>
-                                <span className="text-xs text-slate-600">{item.title}</span>
-                                <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${STATUS_BADGE[item.status] ?? 'bg-slate-100 text-slate-700'}`}>
-                                  {item.status in AI_QUOTE_JOB_STATUS_LABELS
-                                    ? AI_QUOTE_JOB_STATUS_LABELS[item.status as keyof typeof AI_QUOTE_JOB_STATUS_LABELS]
-                                    : item.status}
-                                </span>
-                                {!item.included && (
-                                  <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[11px] text-slate-600">未计入汇总</span>
-                                )}
-                              </button>
-
-                              <div className="flex items-center gap-1.5">
-                                {!isActiveStatus(activeProject.status) && (item.status === 'failed' || item.status === 'cancelled') && (
+                                <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
                                   <button
                                     type="button"
-                                    onClick={() => void handleProjectAction(activeProject.id, { action: 'bom-retry-project-item', jobId: item.id })}
-                                    className={secondaryBtn}
+                                    disabled={!hasResult}
+                                    onClick={() => hasResult && toggleExpandedChild(item.id)}
+                                    aria-expanded={hasResult ? expanded : undefined}
+                                    className={`flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 text-left ${
+                                      hasResult ? 'cursor-pointer' : 'cursor-default'
+                                    }`}
                                   >
-                                    <RotateCcw className="h-3.5 w-3.5" />
-                                    重试
+                                    {hasResult ? (
+                                      expanded ? <ChevronDown className="h-4 w-4 shrink-0 text-blue-600" /> : <ChevronRight className="h-4 w-4 shrink-0 text-slate-400" />
+                                    ) : isRunningItem ? (
+                                      <LoaderCircle className="h-4 w-4 shrink-0 animate-spin text-blue-600" />
+                                    ) : isQueuedItem ? (
+                                      <Clock className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                                    ) : (
+                                      <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-red-500" />
+                                    )}
+                                    <span className="rounded bg-blue-50 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-blue-700">
+                                      {item.itemKey}
+                                    </span>
+                                    <span className="text-xs font-semibold text-slate-900 sm:text-sm">{item.partNo}</span>
+                                    <span className="truncate text-xs text-slate-600">{item.title}</span>
+                                    <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${STATUS_BADGE[item.status] ?? 'bg-slate-100 text-slate-700'}`}>
+                                      {item.status in AI_QUOTE_JOB_STATUS_LABELS
+                                        ? AI_QUOTE_JOB_STATUS_LABELS[item.status as keyof typeof AI_QUOTE_JOB_STATUS_LABELS]
+                                        : item.status}
+                                    </span>
+                                    {isRunningItem && item.stage && (
+                                      <span className="text-[11px] text-blue-700">{formatStage(item.stage)}…</span>
+                                    )}
+                                    {item.result && (
+                                      <>
+                                        <span className={`rounded px-1.5 py-0.5 text-[11px] font-semibold ${VERDICT_META[item.result.audit.overallVerdict].badge}`}>
+                                          {VERDICT_META[item.result.audit.overallVerdict].label}
+                                        </span>
+                                        <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] tabular-nums text-slate-600">
+                                          {item.result.bomItems.length} 项物料
+                                        </span>
+                                        {childIssueCount > 0 && (
+                                          <span className="rounded bg-amber-100/80 px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-amber-900">
+                                            {childIssueCount} 条复核提示
+                                          </span>
+                                        )}
+                                      </>
+                                    )}
+                                    <span className="text-[11px] tabular-nums text-slate-400">
+                                      ×{activeProject.quantityMode === 'set' ? `${item.qtyPerSet}/套` : `${item.quantity}件`}
+                                    </span>
+                                    {!item.included && (
+                                      <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[11px] text-slate-600">未计入汇总</span>
+                                    )}
                                   </button>
+
+                                  <div className="flex shrink-0 items-center gap-1.5">
+                                    {!isActiveStatus(activeProject.status) && (item.status === 'failed' || item.status === 'cancelled') && (
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleProjectAction(activeProject.id, { action: 'bom-retry-project-item', jobId: item.id })}
+                                        className={compactBtn}
+                                      >
+                                        <RotateCcw className="h-3.5 w-3.5" />
+                                        重试
+                                      </button>
+                                    )}
+                                    {item.result && (
+                                      <>
+                                        <button
+                                          type="button"
+                                          onClick={() => void handleCopyJson(`child-${item.id}`, buildSingleBomJsonPayload(item))}
+                                          className={compactBtn}
+                                        >
+                                          {copiedId === `child-${item.id}` ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
+                                          {copiedId === `child-${item.id}` ? '已复制' : '复制 JSON'}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleExportSingleCsv(`${item.partNo}_${item.title}`, item.result!)}
+                                          className={compactBtn}
+                                        >
+                                          <Download className="h-3.5 w-3.5" />
+                                          导出 CSV
+                                        </button>
+                                      </>
+                                    )}
+                                  </div>
+                                </div>
+
+                                {item.error && (
+                                  <p className="border-t border-red-100 bg-red-50 px-4 py-2 text-xs text-red-700">{item.error}</p>
                                 )}
-                                {item.result && (
-                                  <>
-                                    <button
-                                      type="button"
-                                      onClick={() => void handleCopyJson(`child-${item.id}`, buildSingleBomJsonPayload(item))}
-                                      className={secondaryBtn}
-                                    >
-                                      {copiedId === `child-${item.id}` ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
-                                      {copiedId === `child-${item.id}` ? '已复制' : '复制 JSON'}
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => handleExportSingleCsv(`${item.partNo}_${item.title}`, item.result!)}
-                                      className={secondaryBtn}
-                                    >
-                                      <Download className="h-3.5 w-3.5" />
-                                      导出 CSV
-                                    </button>
-                                  </>
+
+                                {expanded && item.result && (
+                                  <div className="space-y-3 border-t border-slate-200 bg-white p-3.5">
+                                    <AuditAndQuestions
+                                      summary={item.result.audit.summary}
+                                      questions={item.result.questions}
+                                      findings={item.result.auditFindings}
+                                      manualReview={item.result.manualReview}
+                                    />
+                                    <BomItemsTable items={item.result.bomItems} />
+                                    {item.result.techRequirements.length > 0 && (
+                                      <details className="rounded-lg border border-slate-200 bg-slate-50/70 px-3.5 py-2 text-xs">
+                                        <summary className="cursor-pointer font-semibold text-slate-700 select-none">
+                                          图纸技术要求（{item.result.techRequirements.length} 条）
+                                        </summary>
+                                        <ul className="mt-2 list-disc space-y-1 pl-4 leading-5 text-slate-600">
+                                          {item.result.techRequirements.map((req, idx) => (
+                                            <li key={`${idx}-${req}`}>{req}</li>
+                                          ))}
+                                        </ul>
+                                      </details>
+                                    )}
+                                  </div>
                                 )}
                               </div>
-                            </div>
-
-                            {item.error && (
-                              <p className="border-t border-red-100 bg-red-50 px-4 py-2 text-xs text-red-700">{item.error}</p>
-                            )}
-
-                            {expanded && item.result && (
-                              <div className="space-y-3 border-t border-slate-200 bg-white p-4">
-                                <AuditAndQuestions
-                                  summary={item.result.audit.summary}
-                                  questions={item.result.questions}
-                                  findings={item.result.auditFindings}
-                                />
-                                <BomItemsTable items={item.result.bomItems} />
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </section>
-              )}
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </section>
+                );
+              })()}
             </>
           )}
         </div>

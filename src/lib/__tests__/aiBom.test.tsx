@@ -474,4 +474,91 @@ describe('AiBomPage 页面交互', () => {
     expect((await screen.findByRole('alert')).textContent).toContain('单项目最多支持 30 张');
     expect(screen.getByRole('tab', { name: /单图纯 BOM/, selected: true })).toBeTruthy();
   });
+
+  it('进行中项目展示进度条与逐图状态筛选，长篇反方复核默认折叠以便直接查看 BOM 表', async () => {
+    const denseQuestions = [
+      '问题 1：核对线径规格',
+      '问题 2：核对端子品牌',
+      '问题 3：核对热缩管长度',
+      '问题 4：核对号码管字样',
+    ];
+    const runningProject: AiBomProject = {
+      ...sampleProject,
+      id: 'bom-running-1',
+      name: '2D图纸-1',
+      status: 'running',
+      stage: 'analyzing',
+      itemCount: 3,
+      completedCount: 1,
+      failedCount: 0,
+      summary: null,
+      aggregatedBom: [],
+      items: [
+        {
+          ...sampleProject.items[0],
+          id: 'child-done',
+          itemKey: 'P01',
+          partNo: '6252141200461',
+          title: '3588电源线',
+          status: 'completed',
+          result: {
+            ...sampleResult,
+            questions: denseQuestions,
+          },
+        },
+        {
+          ...sampleProject.items[0],
+          id: 'child-run',
+          itemKey: 'P02',
+          partNo: '6252141200462',
+          title: 'J19-CAN通讯线',
+          status: 'running',
+          stage: 'analyzing',
+          result: null,
+        },
+        {
+          ...sampleProject.items[0],
+          id: 'child-queue',
+          itemKey: 'P03',
+          partNo: '6252141200463',
+          title: '急停开关线',
+          status: 'queued',
+          stage: 'queued',
+          result: null,
+        },
+      ],
+    };
+
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      const parsed = JSON.parse(String(init.body)) as { action: string; projectId?: string };
+      if (parsed.action === 'bom-list-jobs') return Response.json({ jobs: [] });
+      if (parsed.action === 'bom-list-projects') return Response.json({ projects: [runningProject] });
+      if (parsed.action === 'bom-get-project' && parsed.projectId === 'bom-running-1') {
+        return Response.json(runningProject);
+      }
+      throw new Error(`Unexpected action: ${parsed.action}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<AiBomPage userId="eng-1" />);
+    fireEvent.click(await screen.findByRole('button', { name: /整套项目（1）/ }));
+    fireEvent.click(await screen.findByText('2D图纸-1'));
+
+    // 进行中且汇总为空时自动定位到逐图明细并显示进度条
+    expect(await screen.findByRole('progressbar')).toBeTruthy();
+    expect(screen.getByText('33%（1/3）')).toBeTruthy();
+    expect(screen.getByText('2 项物料')).toBeTruthy();
+
+    // 展开已完成子图：反方复核（1 警告 + 4 问题 = 5 项）默认折叠，BOM 表直接可见
+    fireEvent.click(screen.getByRole('button', { name: /6252141200461/ }));
+    expect(await screen.findByText('VE0508')).toBeTruthy();
+    expect(screen.queryByText('问题 4：核对号码管字样')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /展开复核详情（5 项）/ }));
+    expect(screen.getByText('问题 4：核对号码管字样')).toBeTruthy();
+
+    // 按状态筛选“排队中”仅保留 P03
+    fireEvent.click(screen.getByRole('button', { name: /排队中\s*1/ }));
+    expect(screen.getByText('6252141200463')).toBeTruthy();
+    expect(screen.queryByText('6252141200461')).toBeNull();
+  });
 });
