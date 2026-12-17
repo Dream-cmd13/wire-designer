@@ -1,6 +1,8 @@
 import { Fragment, useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   Check,
   ChevronDown,
   ChevronRight,
@@ -12,6 +14,7 @@ import {
   LoaderCircle,
   PanelLeftClose,
   PanelLeftOpen,
+  Play,
   RefreshCw,
   RotateCcw,
   Trash2,
@@ -181,12 +184,14 @@ function AuditAndQuestions({
   summary,
   questions,
   findings,
+  manualReview = false,
 }: {
   summary: string | null;
   questions: string[];
   findings: (AiBomAuditFinding & { itemKey?: string; partNo?: string })[];
+  manualReview?: boolean;
 }) {
-  if (!summary && !questions.length && !findings.length) return null;
+  if (!summary && !questions.length && !findings.length && !manualReview) return null;
   const ordered = [...findings].sort((a, b) => FINDING_ORDER[a.severity] - FINDING_ORDER[b.severity]);
   return (
     <div className="space-y-3 rounded-xl border border-amber-200 bg-amber-50/50 p-4">
@@ -194,7 +199,13 @@ function AuditAndQuestions({
         <AlertTriangle className="h-4 w-4 text-amber-600" />
         <span>反方复核与工程疑点</span>
       </div>
-      {summary && <p className="text-sm text-slate-700">{summary}</p>}
+      {summary ? (
+        <p className="text-sm text-slate-700">{summary}</p>
+      ) : (
+        manualReview && !questions.length && !ordered.length && (
+          <p className="text-sm text-slate-700">当前结果已标记需人工复核，请对照原始图纸核实关键规格与用量。</p>
+        )
+      )}
       {ordered.length > 0 && (
         <div className="space-y-2">
           {ordered.map((finding, index) => (
@@ -329,7 +340,15 @@ function AggregatedBomTable({
             const expanded = expandedKeys.has(row.materialKey);
             return (
               <Fragment key={row.materialKey}>
-                <tr className={row.customerSupplied ? 'bg-slate-50/70 text-slate-500' : 'bg-white hover:bg-slate-50/70'}>
+                <tr
+                  className={
+                    row.customerSupplied
+                      ? 'bg-slate-50/70 text-slate-500'
+                      : row.style === 'warn'
+                        ? 'bg-amber-50/70 hover:bg-amber-50'
+                        : 'bg-white hover:bg-slate-50/70'
+                  }
+                >
                   <td className="px-2 py-2">
                     <button
                       type="button"
@@ -424,6 +443,7 @@ export default function AiBomPage({ userId }: { userId: string }) {
   const [actionError, setActionError] = useState('');
 
   const nextDraftId = useRef(0);
+  const selectionSeqRef = useRef(0);
   const singleFileInputRef = useRef<HTMLInputElement | null>(null);
   const projectFileInputRef = useRef<HTMLInputElement | null>(null);
   const projectFolderInputRef = useRef<HTMLInputElement | null>(null);
@@ -708,26 +728,32 @@ export default function AiBomPage({ userId }: { userId: string }) {
   }
 
   async function handleSelectJob(jobId: string) {
+    const seq = ++selectionSeqRef.current;
     setActionError('');
     try {
       const detail = await getAiBomJob(userId, jobId);
+      if (selectionSeqRef.current !== seq) return;
       setActiveJob(detail);
       setWorkspaceMode('single');
     } catch (error) {
+      if (selectionSeqRef.current !== seq) return;
       setActionError(errorMessage(error));
     }
   }
 
   async function handleSelectProject(projectId: string) {
+    const seq = ++selectionSeqRef.current;
     setActionError('');
     try {
       const detail = await getAiBomProject(userId, projectId);
+      if (selectionSeqRef.current !== seq) return;
       setActiveProject(detail);
       setProjectViewTab('summary');
       setExpandedMaterialKeys(new Set());
       setExpandedChildIds(new Set());
       setWorkspaceMode('project');
     } catch (error) {
+      if (selectionSeqRef.current !== seq) return;
       setActionError(errorMessage(error));
     }
   }
@@ -757,7 +783,7 @@ export default function AiBomPage({ userId }: { userId: string }) {
   async function handleProjectAction(
     projectId: string,
     operation:
-      | { action: 'bom-cancel-project' | 'bom-retry-project-failed' }
+      | { action: 'bom-start-project' | 'bom-cancel-project' | 'bom-retry-project-failed' }
       | { action: 'bom-retry-project-item'; jobId: string },
   ) {
     setActionError('');
@@ -783,6 +809,16 @@ export default function AiBomPage({ userId }: { userId: string }) {
 
   function updateDraftGroup(id: string, patch: Partial<DraftGroup>) {
     setDraftGroups(prev => prev.map(item => (item.id === id ? { ...item, ...patch } : item)));
+  }
+
+  function moveDraftGroup(index: number, delta: -1 | 1) {
+    const target = index + delta;
+    if (target < 0 || target >= draftGroups.length) return;
+    setDraftGroups(prev => {
+      const next = [...prev];
+      [next[index], next[target]] = [next[target], next[index]];
+      return next;
+    });
   }
 
   function appendGroupFiles(group: DraftGroup, files: File[]) {
@@ -1220,6 +1256,7 @@ export default function AiBomPage({ userId }: { userId: string }) {
                         summary={activeJob.result.audit.summary}
                         questions={activeJob.result.questions}
                         findings={activeJob.result.auditFindings}
+                        manualReview={activeJob.result.manualReview}
                       />
                       <BomItemsTable items={activeJob.result.bomItems} />
                       {activeJob.result.techRequirements.length > 0 && (
@@ -1514,15 +1551,35 @@ export default function AiBomPage({ userId }: { userId: string }) {
                               />
                             </td>
                             <td className="whitespace-nowrap px-2.5 py-2">
-                              <button
-                                type="button"
-                                disabled={projectBusy || draftProjectId !== null}
-                                onClick={() => setDraftGroups(prev => prev.filter(row => row.id !== group.id))}
-                                className="cursor-pointer rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-40"
-                                aria-label={`移除子图 ${group.partNo}`}
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
+                              <div className="inline-flex items-center gap-0.5">
+                                <button
+                                  type="button"
+                                  disabled={projectBusy || draftProjectId !== null || idx === 0}
+                                  onClick={() => moveDraftGroup(idx, -1)}
+                                  className="cursor-pointer rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-30"
+                                  aria-label={`上移子图 ${group.partNo}`}
+                                >
+                                  <ArrowUp className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={projectBusy || draftProjectId !== null || idx === draftGroups.length - 1}
+                                  onClick={() => moveDraftGroup(idx, 1)}
+                                  className="cursor-pointer rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-30"
+                                  aria-label={`下移子图 ${group.partNo}`}
+                                >
+                                  <ArrowDown className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={projectBusy || draftProjectId !== null}
+                                  onClick={() => setDraftGroups(prev => prev.filter(row => row.id !== group.id))}
+                                  className="cursor-pointer rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-40"
+                                  aria-label={`移除子图 ${group.partNo}`}
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
                             </td>
                           </tr>
                         ))}
@@ -1579,6 +1636,16 @@ export default function AiBomPage({ userId }: { userId: string }) {
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
+                      {activeProject.status === 'draft' && activeProject.items.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => void handleProjectAction(activeProject.id, { action: 'bom-start-project' })}
+                          className={primaryBtn}
+                        >
+                          <Play className="h-4 w-4" />
+                          启动拆解
+                        </button>
+                      )}
                       {isActiveStatus(activeProject.status) && (
                         <button
                           type="button"
@@ -1637,6 +1704,7 @@ export default function AiBomPage({ userId }: { userId: string }) {
                       summary={null}
                       questions={activeProject.summary.questions}
                       findings={activeProject.summary.auditFindings}
+                      manualReview={activeProject.summary.manualReview}
                     />
                   )}
 

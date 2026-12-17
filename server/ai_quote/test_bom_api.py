@@ -8,6 +8,7 @@ from threading import Event
 from unittest import TestCase
 from unittest.mock import patch
 
+import httpx
 from PIL import Image
 from werkzeug.datastructures import MultiDict
 
@@ -451,3 +452,47 @@ class LoginBomApiTest(BomApiTest):
         self.read_actor_mock.side_effect = lambda _authorization, include_settings=False: ('user-engineer', None, None)
         response = self.client.post(self.ROUTE + '?extra=1', json={'action': 'bom-list-jobs'}, headers=self.login_headers)
         self.assertEqual(response.status_code, 400)
+
+    def test_login_bom_auth_network_failure_returns_503(self):
+        self.read_actor_mock.side_effect = httpx.ConnectError('supabase unreachable')
+        response = self.login_action('list-jobs')
+        self.assertEqual(response.status_code, 503)
+        self.assertIn('登录权限', response.json['error'])
+
+    def test_bom_normalization_target_bounds_and_warn_propagation(self):
+        drawing = bom_extract.BomDrawing.model_validate({
+            'title': '校验样本', 'lengthMm': 600, 'manualReview': False, 'questions': [], 'techRequirements': [],
+            'bomItems': [
+                {'category': '线材', 'spec': 'UL1007 24AWG', 'brand': '未指定', 'colorOrCode': '红', 'unit': 'M',
+                 'netQty': 0.6, 'cutQty': 0.63, 'customerSupplied': False, 'note': 'P1', 'drawingQty': '按需',
+                 'sourceTag': '图纸BOM', 'style': 'normal'},
+                {'category': '端子', 'spec': '备选端子', 'brand': '未指定', 'colorOrCode': '无', 'unit': 'PCS',
+                 'netQty': 0, 'cutQty': 0, 'customerSupplied': False, 'note': '二选一', 'drawingQty': '0PCS',
+                 'sourceTag': '图纸BOM', 'style': 'normal'},
+            ],
+        })
+        review = bom_extract.BomAuditReview.model_validate({
+            'overallVerdict': 'needs_review', 'summary': '存在越界索引测试',
+            'findings': [{
+                'severity': 'warning', 'targetType': 'material', 'targetIndex': 99, 'category': '规格',
+                'issue': '越界索引测试', 'evidence': '图1', 'suggestion': '核对', 'suggestedQty': None,
+            }],
+        })
+        result = bom_extract.build_bom_result(drawing, '', 'Gemini (test)', 'high', 'deep', 'GPT (test)', review)
+        self.assertEqual(result['bomItems'][1]['sourceTag'], '备选')
+        self.assertEqual(result['bomItems'][1]['style'], 'muted')
+        self.assertIsNone(result['auditFindings'][0]['targetIndex'])
+
+        warn_item = {**result['bomItems'][0], 'style': 'warn'}
+        summary = bom_extract.compile_bom_project(
+            {'quantity_mode': 'set', 'set_quantity': 2},
+            [
+                {'id': 'j1', 'part_no': 'A1', 'item_order': 1, 'qty_per_set': 1, 'quantity': 2, 'included': 1, 'status': 'completed'},
+                {'id': 'j2', 'part_no': 'A2', 'item_order': 2, 'qty_per_set': 1, 'quantity': 2, 'included': 1, 'status': 'completed'},
+            ],
+            {
+                'j1': {**result, 'bomItems': [result['bomItems'][0]]},
+                'j2': {**result, 'bomItems': [warn_item]},
+            },
+        )
+        self.assertEqual(summary['aggregatedBom'][0]['style'], 'warn')

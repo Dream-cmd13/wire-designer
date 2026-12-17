@@ -189,6 +189,12 @@ function Invoke-LocalSystem {
     } else {
         Write-Host '联网搜索：未配置有效的服务商和密钥，拆图时将跳过。'
     }
+    $internalToken = ([string]$config.AI_QUOTE_INTERNAL_TOKEN).Trim()
+    if ($internalToken.Length -ge 16 -and $internalToken -match '^[!-~]+$') {
+        Write-Host '内部纯 BOM 联动：AI_QUOTE_INTERNAL_TOKEN 已配置（已脱敏）。'
+    } else {
+        Write-Host '内部纯 BOM 联动：未配置有效的 AI_QUOTE_INTERNAL_TOKEN（/api/internal/bom 将返回 503，不影响 /ai-bom 登录页）。'
+    }
     if (-not ($geminiReady -and $gptReady)) {
         Write-Host '提示：请在 .env.ai-quote.local 填入对应渠道配置后，关闭 5199 后端窗口并重新双击本脚本；当前仍继续启动以便访问页面或测试已配好的渠道' -ForegroundColor Yellow
     }

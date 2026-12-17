@@ -6,6 +6,7 @@ import {
   buildProjectBomJsonPayload,
   buildSingleBomCsv,
   buildSingleBomJsonPayload,
+  copyTextToClipboard,
   escapeCsvCell,
   type AiBomJobDetail,
   type AiBomProject,
@@ -228,6 +229,14 @@ describe('aiBom 导出与契约工具', () => {
     expect(project.overallVerdict).toBe('needs_review');
     expect(project.items[0]?.result?.bomItems).toHaveLength(2);
   });
+
+  it('copyTextToClipboard 在非 HTTPS 环境下可降级到 execCommand', async () => {
+    Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+    const execCommand = vi.fn(() => true);
+    Object.defineProperty(document, 'execCommand', { value: execCommand, configurable: true });
+    await copyTextToClipboard('{"ok":true}');
+    expect(execCommand).toHaveBeenCalledWith('copy');
+  });
 });
 
 describe('AiBomPage 页面交互', () => {
@@ -302,5 +311,48 @@ describe('AiBomPage 页面交互', () => {
     fireEvent.click(screen.getByRole('button', { name: '展开 UL1007 24AWG 红 子图来源' }));
     expect(await screen.findByText('P01 · H01')).toBeTruthy();
     expect(screen.getByText(/净 1.2 \/ 含余量 1.23/)).toBeTruthy();
+  });
+
+  it('历史草稿项目支持直接点击启动拆解', async () => {
+    const draftProject: AiBomProject = {
+      ...sampleProject,
+      id: 'bom-draft-1',
+      name: '待启动草稿',
+      status: 'draft',
+      stage: 'draft',
+      completedCount: 0,
+      summary: null,
+      aggregatedBom: [],
+    };
+    const startedProject: AiBomProject = {
+      ...draftProject,
+      status: 'running',
+      stage: 'analyzing',
+    };
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      const parsed = JSON.parse(String(init.body)) as { action: string; projectId?: string };
+      if (parsed.action === 'bom-list-jobs') return Response.json({ jobs: [] });
+      if (parsed.action === 'bom-list-projects') return Response.json({ projects: [draftProject] });
+      if (parsed.action === 'bom-get-project' && parsed.projectId === 'bom-draft-1') return Response.json(draftProject);
+      if (parsed.action === 'bom-start-project' && parsed.projectId === 'bom-draft-1') return Response.json(startedProject, { status: 202 });
+      throw new Error(`Unexpected action: ${parsed.action}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<AiBomPage userId="eng-1" />);
+    fireEvent.click(await screen.findByRole('button', { name: /整套项目（1）/ }));
+    fireEvent.click(await screen.findByText('待启动草稿'));
+
+    const startBtn = await screen.findByRole('button', { name: '启动拆解' });
+    fireEvent.click(startBtn);
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/ai-quote',
+        expect.objectContaining({
+          body: JSON.stringify({ action: 'bom-start-project', projectId: 'bom-draft-1' }),
+        }),
+      );
+    });
   });
 });

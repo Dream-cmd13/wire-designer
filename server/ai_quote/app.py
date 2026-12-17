@@ -370,7 +370,10 @@ def user_bom(upload, action, body):
     try:
         if request.method != 'POST' or request.query_string:
             raise pipeline.QuoteError('BOM 接口仅支持无查询参数的 POST。', 400)
-        user_id, _, error = read_actor(request.headers.get('Authorization', ''), include_settings=False)
+        try:
+            user_id, _, error = read_actor(request.headers.get('Authorization', ''), include_settings=False)
+        except (httpx.HTTPError, ValueError, TypeError, KeyError):
+            raise pipeline.QuoteError('暂时无法验证登录权限，请稍后再试。', 503) from None
         if error:
             return error
         if upload:
