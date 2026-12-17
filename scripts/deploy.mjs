@@ -25,6 +25,9 @@ function releaseSource() {
     'public/model-engine/LICENSE.occt-import-js.md',
     'public/model-engine/occt-import-js.mjs',
     'public/model-engine/occt-import-js.wasm',
+    'public/ai-quote-archive/unrar.wasm',
+    'public/ai-quote-archive/7zz.wasm',
+    'public/ai-quote-archive/7zz.es6.js',
   ])
   const ignoredPublic = git(root, 'ls-files', '--others', '--ignored', '--exclude-standard', '--', 'public')
   if (!branch || tracked || untracked || ignoredPublic.split('\n').some(path => path && !generatedAssets.has(path))) return null
