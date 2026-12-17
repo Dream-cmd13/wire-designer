@@ -68,17 +68,19 @@
    AI_QUOTE_GPT_API_KEY=GPT渠道业务密钥
    SUPABASE_URL=https://项目.supabase.co
    SUPABASE_PUBLISHABLE_KEY=Supabase publishable key
+   # 持久化数据目录（CentOS 7 / systemd 219 不支持 StateDirectory=，生产环境必须显式配置）
+   AI_QUOTE_DATA_DIR=/var/lib/wire-harness-ai-quote
    # 可选：公开行情搜索（支持 tavily / serper / bocha / brave）
    AI_QUOTE_SEARCH_PROVIDER=serper
    AI_QUOTE_SEARCH_API_KEY=搜索服务业务密钥
    # AI_QUOTE_SEARCH_ENDPOINT=https://google.serper.dev/search
    ```
 
-   示例地址不可用，请替换为已确认的服务地址。旧版 `OPENAI_API_KEY` 和 `AI_QUOTE_MODEL` 不再用于报价。严禁将凭据写入仓库、Vite 环境变量、systemd unit 文本、客户端代码或日志。运行身份**不能**读取 Supabase `service_role` / secret key，也不能更改 RLS。若线上通过独立启动器白名单加载环境文件，新增环境变量（如 `AI_QUOTE_SEARCH_*`）时须同步更新启动器的变量白名单并重启服务，否则会被静默过滤。
+   示例地址不可用，请替换为已确认的服务地址。旧版 `OPENAI_API_KEY` 和 `AI_QUOTE_MODEL` 不再用于报价。严禁将凭据写入仓库、Vite 环境变量、systemd unit 文本、客户端代码或日志。运行身份**不能**读取 Supabase `service_role` / secret key，也不能更改 RLS。若线上通过独立启动器白名单加载环境文件，新增环境变量（如 `AI_QUOTE_DATA_DIR`、`AI_QUOTE_SEARCH_*`）时须同步更新启动器的变量白名单并重启服务，否则会被静默过滤；若部署门禁校验主 unit 哈希并禁止 systemd `DropInPaths`，则必须通过环境文件加启动器白名单注入，不要新增 `.service.d/` drop-in。
 
-   宿主机运维排查兼容性说明：当前生产宿主机为 **CentOS 7（systemd 219，系统默认 `python3` 为 Python 3.6.8）**，业务服务运行在独立 Python 3.12 运行时中；编写宿主机排查命令时避免使用 `systemctl show --value`（改用 `systemctl show <unit> -p <属性> | cut -d= -f2`）以及 Python 3.8+ 语法。
+   宿主机运维排查兼容性说明：当前生产宿主机为 **CentOS 7（systemd 219，系统默认 `python3` 为 Python 3.6.8）**，业务服务运行在独立 Python 3.12 运行时中；编写宿主机排查命令时避免使用 `systemctl show --value`（改用 `systemctl show <unit> -p <属性> | cut -d= -f2`）以及 Python 3.8+ 语法。systemd 219 **不支持 `StateDirectory=`**（systemd 235+ 才支持），在开启 `PrivateTmp=yes` 且代码目录只读的正式环境上，必须预先创建持久化目录（如 `/var/lib/wire-harness-ai-quote`，属主为服务运行用户、权限 `0700`）并显式配置 `AI_QUOTE_DATA_DIR`，否则会静默降级写入进程私有 `/tmp/wire-harness-ai-quote`，导致每次重启或发版清空历史任务、工作簿和自定义扩展工价。
 
-   状态目录依次使用 `AI_QUOTE_DATA_DIR`、systemd 提供的 `STATE_DIRECTORY`、本地 `server/ai_quote/.data`。目录不可写时记录告警，降级至系统临时目录下的 `wire-harness-ai-quote`，其历史受临时目录清理策略影响。状态目录包含 `jobs.db`（WAL）、`workbooks/`、已完成任务的 `pages/` 及渲染期间的 `pending/`。旧版 SQLite 启动时补齐修订字段并保留原记录。并发线程数由 `AI_QUOTE_MAX_CONCURRENT_JOBS` 控制，默认 4，范围 1 至 8。活动任务配额包括正在接收并渲染、排队和运行的任务，`AI_QUOTE_MAX_USER_ACTIVE_JOBS` 和 `AI_QUOTE_MAX_ACTIVE_JOBS` 分别默认 2 和 8。
+   数据存储边界与状态目录：服务对远程 Supabase **只读不写**，仅凭调用方 Bearer 令牌读取 `/auth/v1/user`、RPC `current_app_role`，以及 `pricing_settings`、`catalog_items`、`material_prices`、`finished_harness_cost_analyses` 四张表，不向远程库写入任务历史或上传图纸/Excel。所有任务与项目状态保存在本地状态目录（依次读取 `AI_QUOTE_DATA_DIR`、systemd 提供的 `STATE_DIRECTORY`、本地 `server/ai_quote/.data`；不可写时记录告警并降级至系统临时目录下的 `wire-harness-ai-quote`）。状态目录包含 `jobs.db`（WAL，含 `ai_quote_jobs`、`ai_quote_projects`、`ai_quote_extended_rates`、`ai_quote_kv` 四张表）、`workbooks/`（单图与整套项目 Excel）、`pages/`（渲染后的 PNG 图页，不保留原始上传 PDF/原图，仅保留文件名列表与渲染图页以供修订嵌入原图及失败重试）以及渲染期间的 `pending/`（首次登录后请求接口时懒加载建库）。旧版 SQLite 启动时补齐新增字段并保留原记录。并发线程数由 `AI_QUOTE_MAX_CONCURRENT_JOBS` 控制，默认 4，范围 1 至 8。活动任务配额包括正在接收并渲染、排队和运行的任务，`AI_QUOTE_MAX_USER_ACTIVE_JOBS` 和 `AI_QUOTE_MAX_ACTIVE_JOBS` 分别默认 2 和 8。
 
 5. Nginx 代理示例（位于现有 HTTPS `server` 中）：
 
