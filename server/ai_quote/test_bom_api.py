@@ -1,0 +1,363 @@
+"""Local HTTP and SQLite regression coverage for the pure BOM service."""
+import io
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from unittest import TestCase
+from unittest.mock import patch
+
+from PIL import Image
+from werkzeug.datastructures import MultiDict
+
+from . import bom_extract, pipeline
+from .app import app, reset_store
+from .jobs import JobStore
+
+
+TOKEN = 'test-internal-token-123'
+ROUTE = '/api/internal/bom'
+
+
+class BomApiTest(TestCase):
+    def setUp(self):
+        env = {
+            'AI_QUOTE_INTERNAL_TOKEN': TOKEN,
+            'AI_QUOTE_INTERNAL_MAX_ACTIVE_JOBS': '1',
+            'AI_QUOTE_MAX_USER_ACTIVE_JOBS': '1',
+        }
+        for key in ('GEMINI', 'GPT'):
+            env.update({f'AI_QUOTE_{key}_ENDPOINT': f'https://{key.lower()}.invalid/v1/model',
+                        f'AI_QUOTE_{key}_MODEL': f'{key.lower()}-test',
+                        f'AI_QUOTE_{key}_API_KEY': 'fixture-key'})
+        self.enterContext(patch.dict(os.environ, env))
+        self.enterContext(patch('server.ai_quote.app.read_actor', side_effect=AssertionError('read_actor called')))
+        self.enterContext(patch('server.ai_quote.app.authenticated_client', side_effect=AssertionError('DB called')))
+        self.enterContext(patch('server.ai_quote.jobs.web_search.search_materials', side_effect=AssertionError('search called')))
+        self.enterContext(patch('server.ai_quote.pipeline.build_quote', side_effect=AssertionError('Excel called')))
+        self.path = Path(self.enterContext(TemporaryDirectory()))
+        self.store = JobStore(self.path)
+        reset_store(self.store)
+        self.addCleanup(reset_store)
+        self.client = app.test_client()
+        self.token = {'X-Internal-Token': TOKEN}
+        self.fail_notes = set()
+        self.fail_critic = False
+        self.invalid_extraction = False
+        self.calls = []
+        self.enterContext(patch.object(pipeline, 'call_model_json', side_effect=self.model))
+
+    def model(self, channel, effort, instructions, text, images, schema, *, schema_name, cancel_event):
+        self.calls.append((schema_name, channel.key, effort, text))
+        self.assertTrue(images)
+        self.assertIsInstance(schema, dict)
+        self.assertFalse(schema['additionalProperties'])
+        self.assert_pure(schema)
+        if schema_name == 'harness_bom_audit':
+            if self.fail_critic:
+                raise pipeline.QuoteError('分析服务暂时异常。', 502)
+            return json.dumps({
+                'overallVerdict': 'needs_review', 'summary': '需核对线材',
+                'findings': [{'severity': 'blocker', 'targetType': 'material', 'targetIndex': 0,
+                              'category': '规格', 'issue': '线材规格字迹模糊', 'evidence': '图框 B1',
+                              'suggestion': '请核对原图', 'suggestedQty': None}],
+            })
+        self.assertEqual(schema_name, 'harness_bom')
+        note = text.split('：', 1)[1]
+        if note in self.fail_notes:
+            raise pipeline.QuoteError('图纸暂未解析。', 502)
+        material = {'category': '线材', 'spec': 'UL 1007', 'brand': '图纸未标注', 'colorOrCode': '红色',
+                    'unit': 'M', 'netQty': 0.1, 'cutQty': 0.2, 'customerSupplied': False,
+                    'note': '按图', 'drawingQty': '100 mm', 'sourceTag': '图纸BOM', 'style': 'normal'}
+        if self.invalid_extraction:
+            material['cutQty'] = 0
+        return json.dumps({
+            'title': '样例线束', 'lengthMm': 100, 'bomItems': [material], 'questions': [],
+            'techRequirements': ['线序按图'], 'manualReview': False,
+        })
+
+    @staticmethod
+    def drawing():
+        content = io.BytesIO()
+        Image.new('RGB', (10, 10), 'white').save(content, 'PNG')
+        content.seek(0)
+        return content, 'X01+样例.png'
+
+    def upload(self, **fields):
+        return self.client.post(ROUTE, data={'drawings': self.drawing(), **fields}, headers=self.token)
+
+    def action(self, action, caller=None, **body):
+        headers = dict(self.token)
+        if caller is not None:
+            headers['X-Caller-Id'] = caller
+        return self.client.post(ROUTE, json={'action': action, **body}, headers=headers)
+
+    def project(self, **fields):
+        response = self.action('create-project', name='测试整套', **fields)
+        self.assertEqual(response.status_code, 201, response.json)
+        return response.json['id']
+
+    def item(self, project_id, **fields):
+        response = self.upload(projectId=project_id, **fields)
+        self.assertEqual(response.status_code, 201, response.json)
+        return response.json
+
+    def get_project(self, project_id):
+        return self.action('get-project', projectId=project_id).json
+
+    def wait(self):
+        self.assertTrue(self.store.wait_for_idle(timeout=15))
+
+    def assert_pure(self, value):
+        if isinstance(value, dict):
+            for key, nested in value.items():
+                self.assertNotRegex(key, r'(?i)price|labor|workbook|xlsx|^mode$')
+                self.assert_pure(nested)
+        elif isinstance(value, list):
+            for nested in value:
+                self.assert_pure(nested)
+
+    def test_auth_and_malformed_requests(self):
+        for token in ('', 'short', 'this is not a token', '测试' * 9):
+            with patch.dict(os.environ, {'AI_QUOTE_INTERNAL_TOKEN': token}):
+                self.assertEqual(self.action('list-jobs').status_code, 503)
+        for headers in ({}, {'X-Internal-Token': 'bad-token'}):
+            self.assertEqual(self.client.post(ROUTE, json={'action': 'list-jobs'}, headers=headers).status_code, 401)
+        self.assertEqual(self.action('list-jobs', caller='invalid/caller').status_code, 400)
+        self.assertEqual(self.client.get(ROUTE).status_code, 405)
+        response = self.client.post(f'{ROUTE}?extra=1', json={'action': 'list-jobs'}, headers=self.token)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.headers['Cache-Control'], 'private, no-store')
+        for body in ([], {'action': []}, {'action': 'list-jobs', 'limit': True},
+                     {'action': 'get-job', 'jobId': []}, {'action': 'list-jobs', 'extra': 'invalid'},
+                     {'action': 'create-project', 'name': '测试', 'mode': 'bom'}):
+            with self.subTest(body=body):
+                self.assertEqual(self.client.post(ROUTE, json=body, headers=self.token).status_code, 400)
+        self.assertEqual(self.upload(criticModelKey='bad').status_code, 400)
+        self.assertEqual(self.upload(quantity='2').status_code, 400)
+        duplicated = MultiDict([('drawings', self.drawing()), ('notes', 'a'), ('notes', 'b')])
+        self.assertEqual(self.client.post(ROUTE, data=duplicated, headers=self.token).status_code, 400)
+        self.assertEqual(self.calls, [])
+
+    def test_deep_cross_model_isolation_and_cleanup(self):
+        response = self.upload()
+        self.assertEqual(response.status_code, 202, response.json)
+        job_id = response.json['id']
+        self.wait()
+        self.assertEqual([call[:3] for call in self.calls],
+                         [('harness_bom', 'gemini', 'high'), ('harness_bom_audit', 'gpt', 'high')])
+        self.assertEqual(self.calls[0][3], '补充说明：无')
+        job = self.action('get-job', jobId=job_id).json
+        self.assertEqual((job['modelKey'], job['criticModelKey']), ('gemini', 'gpt'))
+        self.assertEqual(job['status'], 'completed')
+        self.assertEqual(job['result']['audit']['overallVerdict'], 'high_risk')
+        self.assertEqual(job['result']['bomItems'][0]['auditSeverity'], 'blocker')
+        self.assertTrue(job['result']['questions'])
+        self.assert_pure(job)
+        self.assertFalse(list(self.store.pending.iterdir()))
+        self.assertFalse(list(self.store.pages.iterdir()))
+        self.assertFalse(list(self.store.workbooks.iterdir()))
+        self.assertEqual(self.action('list-jobs', caller='other').json, {'jobs': []})
+        self.assertEqual(self.action('get-job', caller='other', jobId=job_id).status_code, 404)
+        with patch('server.ai_quote.app.read_actor', return_value=('internal:crm-ai', None, None)):
+            quote = self.client.get('/api/ai-quote', query_string={'jobId': job_id})
+            self.assertEqual(quote.status_code, 404)
+            self.assertEqual(self.client.get('/api/ai-quote').json, {'jobs': []})
+        self.assertEqual(self.action('delete-job', jobId=job_id).json, {'deleted': True})
+        self.assertEqual(self.action('get-job', jobId=job_id).status_code, 404)
+
+    def test_same_channel_fast_and_audit_failure(self):
+        with patch.dict(os.environ, {'AI_QUOTE_GEMINI_API_KEY': ''}):
+            response = self.upload()
+            self.assertEqual(response.status_code, 202, response.json)
+            self.wait()
+        job = self.action('get-job', jobId=response.json['id']).json
+        self.assertEqual((job['modelKey'], job['criticModelKey']), ('gpt', 'gpt'))
+        with patch.dict(os.environ, {'AI_QUOTE_GEMINI_API_KEY': '', 'AI_QUOTE_GPT_API_KEY': ''}):
+            self.assertEqual(self.upload().status_code, 503)
+        self.fail_critic = True
+        response = self.upload()
+        self.wait()
+        job = self.action('get-job', jobId=response.json['id']).json
+        self.assertEqual(job['result']['audit']['status'], 'failed')
+        self.assertEqual(len(job['result']['bomItems']), 1)
+        self.assertTrue(job['result']['manualReview'])
+        self.calls.clear()
+        response = self.upload(analysisDepth='fast', modelKey='gpt', reasoningEffort='low')
+        self.wait()
+        job = self.action('get-job', jobId=response.json['id']).json
+        self.assertIsNone(job['criticModelKey'])
+        self.assertEqual(job['result']['audit']['status'], 'skipped')
+        self.assertEqual([call[:3] for call in self.calls], [('harness_bom', 'gpt', 'low')])
+
+    def test_invalid_model_usage_is_rejected(self):
+        self.invalid_extraction = True
+        response = self.upload()
+        self.assertEqual(response.status_code, 202, response.json)
+        self.wait()
+        job = self.action('get-job', jobId=response.json['id']).json
+        self.assertEqual(job['status'], 'failed')
+        self.assertEqual(job['failedStage'], 'analyzing')
+        self.assertIsNone(job['result'])
+        self.assertEqual(len(self.calls), 1)
+
+    def test_project_decimal_demand_exclusion_and_retries(self):
+        project = self.project(setQuantity=7, analysisDepth='fast')
+        first = self.item(project, clientItemId='first')
+        second = self.item(project, qtyPerSet='2', notes='later')
+        third = self.item(project, qtyPerSet='99', included='false')
+        self.assertEqual([first['itemOrder'], second['itemOrder'], third['itemOrder']], [1, 2, 3])
+        duplicate = self.upload(projectId=project, clientItemId='first')
+        self.assertEqual((duplicate.status_code, duplicate.json['id']), (200, first['id']))
+        self.assertEqual(self.action('get-job', jobId=first['id']).status_code, 404)
+        self.fail_notes = {'later'}
+        self.assertEqual(self.action('start-project', projectId=project, reasoningEffort='medium').status_code, 202)
+        self.wait()
+        detail = self.get_project(project)
+        self.assertEqual(detail['status'], 'partial_failed')
+        self.assertEqual((detail['completedCount'], detail['failedCount']), (2, 1))
+        self.assertEqual(detail['reasoningEffort'], 'medium')
+        self.assertEqual(detail['summary']['aggregatedBom'][0]['setCutQty'], 0.2)
+        self.assertEqual(detail['items'][0]['reasoningEffort'], 'medium')
+        self.assertEqual(self.action('retry-project-item', projectId=project, jobId=second['id']).status_code, 202)
+        self.wait()
+        self.assertEqual(self.get_project(project)['status'], 'partial_failed')
+        self.fail_notes.clear()
+        self.assertEqual(self.action('retry-project-failed', projectId=project).status_code, 202)
+        self.wait()
+        detail = self.get_project(project)
+        self.assertEqual(detail['status'], 'completed')
+        row, = detail['summary']['aggregatedBom']
+        self.assertEqual((row['setNetQty'], row['setCutQty'], row['orderNetQty'], row['orderCutQty']), (0.3, 0.6, 2.1, 4.2))
+        self.assertEqual(row['jobIds'], [first['id'], second['id']])
+        self.assertEqual(row['itemCount'], 2)
+        self.assertFalse(detail['items'][2]['included'])
+        self.assert_pure(detail)
+        self.assertEqual(self.action('delete-project', projectId=project).json, {'deleted': True})
+        self.assertFalse(list(self.store.pages.iterdir()))
+
+    def test_project_limit_independent_and_remove(self):
+        project = self.project(quantityMode='independent', analysisDepth='fast')
+        self.assertEqual(self.action('start-project', projectId=project).status_code, 400)
+        removed = self.item(project)
+        self.assertEqual(self.action('remove-project-item', projectId=project, jobId=removed['id']).status_code, 200)
+        self.assertFalse((self.store.pages / removed['id']).exists())
+        for index in range(30):
+            self.item(project, included='true' if index < 2 else 'false', quantity=str(index + 1))
+        self.assertEqual(self.upload(projectId=project).status_code, 400)
+        self.assertEqual(self.action('start-project', projectId=project).status_code, 202)
+        self.wait()
+        row, = self.get_project(project)['summary']['aggregatedBom']
+        self.assertEqual((row['setNetQty'], row['setCutQty'], row['orderNetQty'], row['orderCutQty']), (None, None, 0.3, 0.6))
+
+    def test_active_quota_cancellation_and_restart(self):
+        project = self.project(analysisDepth='fast')
+        first = self.item(project)
+        second = self.item(project)
+        entered, release = Event(), Event()
+        original = bom_extract.extract_bom
+
+        def block(*args):
+            entered.set()
+            if not release.wait(10):
+                raise AssertionError('test timeout')
+            return original(*args)
+
+        with patch.object(bom_extract, 'extract_bom', side_effect=block):
+            response = self.upload(analysisDepth='fast')
+            self.assertEqual(response.status_code, 202, response.json)
+            job_id = response.json['id']
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(self.action('start-project', projectId=project).status_code, 429)
+                with self.store.connection() as connection:
+                    self.store.check_quota(connection, 'internal:crm-ai')
+                self.assertEqual(self.action('delete-job', jobId=job_id).status_code, 409)
+                self.assertEqual(self.action('cancel-job', jobId=job_id).json['status'], 'cancelled')
+            finally:
+                release.set()
+            self.wait()
+        self.assertEqual(self.action('delete-job', jobId=job_id).status_code, 200)
+        self.assertEqual(self.action('start-project', projectId=project).status_code, 202)
+        self.wait()
+        with self.store.connection() as connection:
+            connection.execute("UPDATE ai_quote_projects SET status='running',summary_json=NULL WHERE id=?", (project,))
+            connection.execute("UPDATE ai_quote_jobs SET status='running',result_json=NULL WHERE id=?", (second['id'],))
+        reset_store()
+        self.store = JobStore(self.path)
+        reset_store(self.store)
+        detail = self.get_project(project)
+        self.assertEqual(detail['status'], 'partial_failed')
+        self.assertEqual(detail['completedCount'], 1)
+        self.assertEqual(detail['items'][1]['status'], 'failed')
+        self.assertNotIn('Excel', detail['error'])
+        self.assertEqual(detail['summary']['aggregatedBom'][0]['jobIds'], [first['id']])
+        self.assertTrue((self.store.pages / second['id']).exists())
+        self.assertEqual(self.action('retry-project-failed', projectId=project).status_code, 202)
+        self.wait()
+        self.assertEqual(self.get_project(project)['status'], 'completed')
+        with self.store.connection() as connection:
+            connection.execute("UPDATE ai_quote_projects SET status='running',summary_json=NULL WHERE id=?", (project,))
+        reset_store()
+        self.store = JobStore(self.path)
+        reset_store(self.store)
+        detail = self.get_project(project)
+        self.assertEqual(detail['status'], 'completed')
+        self.assertEqual(detail['summary']['aggregatedBom'][0]['jobIds'], [first['id'], second['id']])
+
+    def test_project_cancel_delete_and_quote_kind_migration(self):
+        project = self.project(analysisDepth='fast')
+        item = self.item(project)
+        with self.store.connection() as connection:
+            connection.execute("UPDATE ai_quote_projects SET job_kind='quote' WHERE id=?", (project,))
+            connection.execute("UPDATE ai_quote_jobs SET job_kind='quote' WHERE id=?", (item['id'],))
+            connection.execute('ALTER TABLE ai_quote_jobs DROP COLUMN job_kind')
+            connection.execute('ALTER TABLE ai_quote_projects DROP COLUMN job_kind')
+        reset_store()
+        self.store = JobStore(self.path)
+        reset_store(self.store)
+        self.assertEqual(self.action('get-project', projectId=project).status_code, 404)
+        self.assertEqual(self.action('delete-project', projectId=project).status_code, 404)
+        self.assertEqual(self.store.get_project('internal:crm-ai', project)['items'][0]['id'], item['id'])
+        self.assertTrue((self.store.pages / item['id']).exists())
+        project = self.project(analysisDepth='fast')
+        item = self.item(project)
+        self.assertEqual(self.action('cancel-project', projectId=project).json['status'], 'cancelled')
+        self.assertEqual(self.action('delete-project', projectId=project).json, {'deleted': True})
+        self.assertFalse((self.store.pages / item['id']).exists())
+
+    def test_running_project_cancel_keeps_pages_until_delete(self):
+        project = self.project(analysisDepth='fast')
+        item = self.item(project)
+        entered, release = Event(), Event()
+        original = bom_extract.extract_bom
+
+        def block(*args):
+            entered.set()
+            if not release.wait(10):
+                raise AssertionError('test timeout')
+            return original(*args)
+
+        with patch.object(bom_extract, 'extract_bom', side_effect=block):
+            self.assertEqual(self.action('start-project', projectId=project).status_code, 202)
+            try:
+                self.assertTrue(entered.wait(5))
+                cancelled = self.action('cancel-project', projectId=project).json
+                self.assertEqual(cancelled['status'], 'cancelled')
+                self.assertEqual(cancelled['items'][0]['status'], 'cancelled')
+                self.assertEqual(self.action('delete-project', projectId=project).status_code, 409)
+            finally:
+                release.set()
+            self.wait()
+        self.assertTrue((self.store.pages / item['id']).exists())
+        self.assertEqual(self.action('delete-project', projectId=project).status_code, 200)
+        self.assertFalse((self.store.pages / item['id']).exists())
+
+    def test_internal_token_redacted_from_upstream_log(self):
+        channel = pipeline.load_channel('gemini')
+        with self.assertLogs(pipeline.logger, level='WARNING') as recorded:
+            pipeline.log_upstream_failure(channel, 503, TOKEN.upper(), 0)
+        line, = recorded.output
+        self.assertNotIn(TOKEN.casefold(), line.casefold())
+        self.assertIn('error_type=unknown', line)

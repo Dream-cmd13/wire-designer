@@ -55,7 +55,7 @@ function Show-ChannelStatus {
     if ($CheckAuth) {
         $details += ' | auth: ' + $Config["${Prefix}_AUTH"]
     }
-    foreach ($key in @('AI_QUOTE_GEMINI_API_KEY', 'AI_QUOTE_GPT_API_KEY', 'SUPABASE_PUBLISHABLE_KEY')) {
+    foreach ($key in @('AI_QUOTE_GEMINI_API_KEY', 'AI_QUOTE_GPT_API_KEY', 'AI_QUOTE_INTERNAL_TOKEN', 'SUPABASE_PUBLISHABLE_KEY')) {
         if ($Config[$key]) {
             $details = $details.Replace($Config[$key], '[已脱敏]')
         }
@@ -159,6 +159,7 @@ function Invoke-LocalSystem {
         'AI_QUOTE_GEMINI_ENDPOINT', 'AI_QUOTE_GEMINI_MODEL', 'AI_QUOTE_GEMINI_API_KEY', 'AI_QUOTE_GEMINI_AUTH',
         'AI_QUOTE_GPT_ENDPOINT', 'AI_QUOTE_GPT_MODEL', 'AI_QUOTE_GPT_API_KEY',
         'AI_QUOTE_SEARCH_PROVIDER', 'AI_QUOTE_SEARCH_API_KEY', 'AI_QUOTE_SEARCH_ENDPOINT',
+        'AI_QUOTE_INTERNAL_TOKEN', 'AI_QUOTE_INTERNAL_MAX_ACTIVE_JOBS',
         'SUPABASE_URL', 'SUPABASE_PUBLISHABLE_KEY'
     )
     $base = Read-DotEnv -Path $basePath -AllowedKeys @('VITE_SUPABASE_URL', 'VITE_SUPABASE_PUBLISHABLE_KEY')

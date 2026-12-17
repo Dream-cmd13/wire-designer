@@ -37,6 +37,75 @@
 
 联网搜索配置为服务端环境变量 `AI_QUOTE_SEARCH_PROVIDER`（`tavily`、`serper`、`bocha` 或 `brave`）、`AI_QUOTE_SEARCH_API_KEY` 和可选的 `AI_QUOTE_SEARCH_ENDPOINT`（完整 HTTPS API 地址）。缺少配置或上游报错时降级，拆图和复核继续。搜索仅发送物料规范、品牌及料号组成的关键词。旧任务启动时通过 SQLite 新增列保留原记录。
 
+## 内部纯 BOM 联动 API
+
+业务后端使用无查询参数的 `POST /api/internal/bom`。每次发送 `X-Internal-Token`，值与服务端 `AI_QUOTE_INTERNAL_TOKEN` 一致。服务端配置去除首尾空白后须为至少 16 个可见、非空白的 ASCII 字符。可选 `X-Caller-Id` 默认 `crm-ai`，允许 1 至 64 个 ASCII 字母、数字、下划线、点或连字符。任务和项目按调用方 ID 隔离，调用方后端应固定使用自己的 ID。该接口使用服务端令牌，处理过程无需 Supabase、采购价格、行情或 Excel。
+
+### 单图
+
+用 `multipart/form-data` 上传 `drawings`（同名字段可重复，支持 PDF / JPG / PNG，1 至 5 份文件、合计最多 20 MiB 和 6 页）。可提供 `notes`（最多 2000 字）及以下选项。提交返回 `202` 和任务详情，从响应的 `id` 获取后续操作所需的 `jobId`。
+
+| 字段 | 允许值与默认行为 |
+| --- | --- |
+| `modelKey` | 默认 `auto`，优先 Gemini，未配置时使用 GPT；也可指定 `gemini` 或 `gpt`。 |
+| `analysisDepth` | 默认 `deep`，先拆图再做独立视觉复核；`fast` 仅拆图。 |
+| `criticModelKey` | 默认 `auto`，深度模式优先使用另一个渠道，未配置时用主渠道。也可指定 `same`、`gemini` 或 `gpt`。 |
+| `reasoningEffort` | 默认 `high`，支持 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。 |
+
+后续操作使用 `Content-Type: application/json`。
+
+| JSON 请求 | 响应 |
+| --- | --- |
+| `{"action":"list-jobs","limit":20}` | `{"jobs":[...]}` |
+| `{"action":"get-job","jobId":"..."}` | 任务详情，包含实际模型和复核渠道、状态、阶段、错误及 `result`。 |
+| `{"action":"cancel-job","jobId":"..."}` | 更新后的任务详情。 |
+| `{"action":"delete-job","jobId":"..."}` | `{"deleted":true}`，请先取消或等待活动任务结束。 |
+
+任务状态包括 `queued`、`running`、`completed`、`failed` 和 `cancelled`。完成时读取 `result.bomItems`、`techRequirements`、`questions`、`auditFindings`、`manualReview` 和 `audit`。物料包含规格、单位、净用量、含余量用量和来源。复核出现可降级错误时，`audit.status` 为 `failed`，仍返回初版 BOM。时间为 UTC ISO 8601。
+
+### 整套项目
+
+1. 用 JSON 创建项目，示例为 `{"action":"create-project","name":"控制柜线束","quantityMode":"set","setQuantity":10}`。项目可带 `notes` 和单图表格中的四个模型选项。创建返回 `201` 和项目详情，使用其中的 `id` 作为 `projectId`。
+2. 对 1 至 30 张子图分别发送 multipart。每次附 `projectId` 和该张子图的 `drawings`，可带 `partNo`、`title`、`notes`、`qtyPerSet`（默认 1）、`quantity`（默认 100）、`included`（默认 `true`）。省略 `itemOrder` 时按上传顺序递增。可指定 `clientItemId` 作为项目内的幂等 ID，省略时由服务端生成。新上传返回 `201`，使用同一 ID 重复上传返回 `200` 和已有子图。
+3. 发送 `start-project` 后用 `get-project` 轮询。项目并发拆图、复核并生成汇总，最终状态包括 `completed`、`partial_failed`、`failed`，取消后为 `cancelled`。完成的子图可在部分失败时继续用于汇总，失败子图可重试。
+
+| JSON 请求 | 响应 |
+| --- | --- |
+| `{"action":"list-projects","limit":20}` | `{"projects":[...]}` |
+| `{"action":"get-project","projectId":"..."}` | 项目详情、状态、子图和汇总。 |
+| `{"action":"remove-project-item","projectId":"...","jobId":"..."}` | 更新后的项目信息。 |
+| `{"action":"start-project","projectId":"..."}` | `202` 和项目详情。 |
+| `{"action":"retry-project-item","projectId":"...","jobId":"..."}` | `202`，重跑指定失败子图。 |
+| `{"action":"retry-project-failed","projectId":"..."}` | `202`，重跑全部失败子图。 |
+| `{"action":"cancel-project","projectId":"..."}` | 更新后的项目详情。 |
+| `{"action":"delete-project","projectId":"..."}` | `{"deleted":true}`，同时清理子图图页。 |
+
+启动和重试时可提供 `reasoningEffort`。项目详情在 `items` 返回子图，并在 `aggregatedBom` 及 `summary.aggregatedBom` 提供汇总物料。汇总按规范化规格、单位和客供标记合并，仅计入 `included=true` 且已完成的子图。被排除的子图仍可在 `items` 查看。`set` 模式以 `qtyPerSet` 计算单套 `setNetQty`、`setCutQty`，乘 `setQuantity` 得 `orderNetQty`、`orderCutQty`。`independent` 模式以各子图的 `quantity` 计算订单量，单套数量字段为 `null`。每行包含物料编码、分组键、子图和料号列表以及 `breakdown` 用量明细。汇总还包含工程疑点、复核发现和总体结论。
+
+### 服务端配置
+
+在服务端私有环境文件配置 `AI_QUOTE_INTERNAL_TOKEN`。可选 `AI_QUOTE_INTERNAL_MAX_ACTIVE_JOBS` 默认 4，控制内部活动工作负载，并与工程师报价配额分别计数。两个通道共享执行线程池。SQLite 在既有任务和项目表增量加入 `job_kind`，历史报价沿用 `quote` 类型；内部任务使用 `bom`。进程重启时，遗留的排队或运行记录会标为失败，保留已有结果，项目可重试失败子图。
+
+配置缺失或主模型渠道不可用返回 `503`，令牌缺失或不匹配返回 `401`，非法调用方 ID、查询参数或请求字段返回 `400`。找不到当前调用方的任务或项目返回 `404`，状态冲突返回 `409`，请求体超限返回 `413`，无法渲染的图纸返回 `422`，配额不足返回 `429`。响应禁用缓存。独立启动器使用环境变量白名单时，应将上述两个新变量加入白名单。
+
+Nginx 可在给业务后端使用的 HTTPS 站点添加精确路由。网络访问范围按部署环境限制。
+
+```nginx
+location = /api/internal/bom {
+    if ($request_method != POST) { return 405; }
+    if ($args != "") { return 400; }
+    client_max_body_size 21m;
+    proxy_connect_timeout 5s;
+    proxy_send_timeout 360s;
+    proxy_read_timeout 360s;
+    proxy_pass http://127.0.0.1:5199;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Internal-Token $http_x_internal_token;
+    proxy_set_header X-Caller-Id $http_x_caller_id;
+}
+```
+
 ## 云服务器配置
 
 1. 在已部署的 HTTPS 站点同源反向代理 `/api/ai-quote` 到 `127.0.0.1:5199`。仅开放 HTTPS 给浏览器；不要将 Flask/Waitress 端口对公网监听。
@@ -105,7 +174,7 @@
 Windows 开发机可直接双击项目根目录的 [`启动线束设计系统.cmd`](../../启动线束设计系统.cmd)（底层执行 [`scripts/start-local-system.ps1`](../../scripts/start-local-system.ps1)）：
 
 1. 首次运行会自动检查 Node.js、npm、Python 与 `server/ai_quote/requirements.txt` 依赖，并从 [`scripts/ai-quote.env.example`](../../scripts/ai-quote.env.example) 在项目根目录生成受 `.gitignore` 忽略的 `.env.ai-quote.local`；
-2. `.env.ai-quote.local` 仅保存 AI 拆图服务所需的 9 个运行变量（与线上服务端独立环境文件一一对应，避免与根目录 `.env` 中高权限 Supabase 管理密钥混放）；留空 `SUPABASE_URL` / `SUPABASE_PUBLISHABLE_KEY` 时会自动复用根目录 `.env` 的公开 `VITE_SUPABASE_*` 配置；
+2. `.env.ai-quote.local` 仅保存 AI 拆图服务所需的运行变量（与线上服务端独立环境文件一一对应，避免与根目录 `.env` 中高权限 Supabase 管理密钥混放）；留空 `SUPABASE_URL` / `SUPABASE_PUBLISHABLE_KEY` 时会自动复用根目录 `.env` 的公开 `VITE_SUPABASE_*` 配置；
 3. 脚本会将该配置仅注入本地 `5199` 后端子进程（不写入系统环境变量、不向前端进程透传），依次拉起 `127.0.0.1:5199` 与 `localhost:5173`，完成后端/页面/代理三项连通性检查后自动打开 `http://localhost:5173/ai-quote`；也支持传入 `-CheckOnly -NoPause` 做只读依赖与脱敏配置核验。
 
 ## 首轮模型验证

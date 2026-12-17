@@ -1,15 +1,17 @@
 """Same-origin HTTP endpoint for internal drawing quote jobs."""
+import hmac
 import os
 import re
 from pathlib import Path
 from threading import Lock
+from uuid import uuid4
 
 import httpx
 from flask import Flask, request, send_file
 from werkzeug.exceptions import RequestEntityTooLarge
 
-from . import catalog_match, pipeline
-from .jobs import FAILURE_ERROR, STANDARD_NAMES, JobStore
+from . import bom_extract, catalog_match, pipeline
+from .jobs import BOM_FAILURE_ERROR, FAILURE_ERROR, STANDARD_NAMES, JobStore
 
 app = Flask(__name__)
 app.config.update(MAX_CONTENT_LENGTH=21 * 1024 * 1024, MAX_FORM_PARTS=16)
@@ -349,3 +351,154 @@ def submit_job(user_id, settings):
         # Do not log user input, model responses or request headers.
         app.logger.error('AI quote failed (%s)', type(error).__name__)
         return {'error': FAILURE_ERROR}, 500
+
+INTERNAL_JOB_ACTIONS = {'list-jobs', 'get-job', 'cancel-job', 'delete-job'}
+INTERNAL_PROJECT_ACTIONS = PROJECT_ACTIONS - {
+    'rebuild-project-workbook', 'revise-project-prices', 'download-project',
+}
+
+
+def read_internal_caller():
+    token = os.getenv('AI_QUOTE_INTERNAL_TOKEN', '').strip()
+    if not re.fullmatch(r'[!-~]{16,}', token):
+        raise pipeline.QuoteError('内部 BOM 服务尚未配置。', 503)
+    provided = request.headers.get('X-Internal-Token', '')
+    if not re.fullmatch(r'[!-~]+', provided) or not hmac.compare_digest(token, provided):
+        raise pipeline.QuoteError('内部 BOM 服务令牌无效。', 401)
+    caller_id = request.headers.get('X-Caller-Id', 'crm-ai')
+    if not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', caller_id):
+        raise pipeline.QuoteError('调用方标识无效。', 400)
+    return f'internal:{caller_id}'
+
+
+def internal_bom_upload(user_id):
+    form = request.form
+    project_upload = 'projectId' in form
+    fields = {'notes'}
+    if project_upload:
+        fields.update(('projectId', 'clientItemId', 'itemOrder', 'partNo', 'title', 'qtyPerSet', 'quantity', 'included'))
+    else:
+        fields.update(('modelKey', 'analysisDepth', 'criticModelKey', 'reasoningEffort'))
+    if (set(form) - fields or set(request.files) - {'drawings'}
+            or any(len(form.getlist(field)) > 1 for field in fields)):
+        raise pipeline.QuoteError('上传参数无效或重复。', 400)
+    files = request.files.getlist('drawings')
+    notes = form.get('notes', '').strip()
+    if not 1 <= len(files) <= 5 or len(notes) > 2000:
+        raise pipeline.QuoteError('请上传 1 至 5 份图纸，补充说明最多 2000 字。', 400)
+    sizes = [upload.stream.seek(0, 2) for upload in files]
+    if not min(sizes) or sum(sizes) > 20 * 1024 * 1024:
+        raise pipeline.QuoteError('文件不能为空，总大小不能超过 20 MB。', 400)
+    for upload in files:
+        upload.stream.seek(0)
+    if project_upload:
+        project_id = form['projectId']
+        client_id = form.get('clientItemId', '').strip() or uuid4().hex
+        order = form.get('itemOrder')
+        per_set = form.get('qtyPerSet', '1')
+        quantity = form.get('quantity', '100')
+        included = form.get('included', 'true').lower()
+        numbers = (per_set, quantity) if order is None else (per_set, quantity, order)
+        if (not project_id.strip() or len(client_id) > 100 or included not in ('true', 'false', '1', '0')
+                or not all(re.fullmatch(r'[0-9]{1,7}', value) and 1 <= int(value) <= 1000000 for value in numbers)):
+            raise pipeline.QuoteError('子图编号、顺序或数量无效。', 400)
+        stem = Path((files[0].filename or '图纸').replace(chr(92), '/')).stem
+        default_part, separator, default_title = stem.partition('+')
+        part_no = form.get('partNo', '').strip() or default_part
+        title = form.get('title', '').strip() or (default_title if separator and default_title else stem)
+        if not 1 <= len(part_no) <= 512 or not 1 <= len(title) <= 512:
+            raise pipeline.QuoteError('请填写有效的子图图号和名称。', 400)
+        metadata = (client_id, int(order) if order is not None else None, part_no, title,
+                    notes, int(per_set), int(quantity), included in ('true', '1'))
+        return get_store().upload_bom_project_item(user_id, project_id, files, metadata)
+
+    model_key = form.get('modelKey', 'auto')
+    depth = form.get('analysisDepth', 'deep')
+    critic_key = form.get('criticModelKey', 'auto')
+    effort = form.get('reasoningEffort', 'high')
+    if (model_key not in ('auto', 'gemini', 'gpt') or depth not in pipeline.ANALYSIS_DEPTHS
+            or critic_key not in ('auto', *pipeline.CRITIC_MODEL_KEYS) or effort not in pipeline.REASONING_EFFORTS):
+        raise pipeline.QuoteError('分析模型、深度或推理强度无效。', 400)
+    channel, critic = bom_extract.resolve_models(model_key, depth, critic_key)
+    return get_store().submit_bom_job(
+        user_id, files, notes, channel.key, channel, effort, depth, critic.key if critic else None, critic,
+    ), 202
+
+
+def internal_bom_action(user_id, body):
+    action = body.get('action')
+    if not isinstance(action, str) or action not in INTERNAL_JOB_ACTIONS | INTERNAL_PROJECT_ACTIONS:
+        raise pipeline.QuoteError('不支持的 BOM 操作。', 400)
+    if action == 'create-project':
+        return get_store().create_bom_project(user_id, {key: value for key, value in body.items() if key != 'action'}), 201
+    if action in ('list-jobs', 'list-projects'):
+        allowed = {'limit'}
+    elif action in INTERNAL_JOB_ACTIONS:
+        allowed = {'jobId'}
+    else:
+        allowed = {'projectId'}
+        if action in ('remove-project-item', 'retry-project-item'):
+            allowed.add('jobId')
+        if action in ('start-project', 'retry-project-item', 'retry-project-failed'):
+            allowed.add('reasoningEffort')
+    if body.keys() - allowed - {'action'}:
+        raise pipeline.QuoteError('BOM 操作包含未知参数。', 400)
+    limit = body.get('limit', 20)
+    if type(limit) is not int:
+        raise pipeline.QuoteError('列表数量必须为整数。', 400)
+    limit = max(1, min(50, limit))
+    store = get_store()
+    job_id, project_id = body.get('jobId'), body.get('projectId')
+    if action == 'list-jobs':
+        return {'jobs': store.list_bom_jobs(user_id, limit)}
+    if action == 'list-projects':
+        return {'projects': store.list_bom_projects(user_id, limit)}
+    if action in INTERNAL_JOB_ACTIONS or action in ('remove-project-item', 'retry-project-item'):
+        if not isinstance(job_id, str) or not job_id.strip():
+            raise pipeline.QuoteError('请指定 BOM 任务或子图。', 400)
+    if action in INTERNAL_JOB_ACTIONS:
+        if action == 'delete-job':
+            status = store.delete_bom_job(user_id, job_id)
+            if status == 409:
+                raise pipeline.QuoteError('请先取消正在进行的任务后再删除。', 409)
+            return {'deleted': True} if status == 200 else (NOT_FOUND, 404)
+        job = (store.get_bom_job if action == 'get-job' else store.cancel_bom_job)(user_id, job_id)
+        return job if job is not None else (NOT_FOUND, 404)
+    if not isinstance(project_id, str) or not project_id.strip():
+        raise pipeline.QuoteError('请指定 BOM 项目。', 400)
+    if action == 'get-project':
+        return store.get_bom_project(user_id, project_id)
+    if action == 'remove-project-item':
+        return store.remove_bom_project_item(user_id, project_id, job_id)
+    if action == 'cancel-project':
+        return store.cancel_bom_project(user_id, project_id)
+    if action == 'delete-project':
+        return store.delete_bom_project(user_id, project_id)
+    effort = body.get('reasoningEffort')
+    if 'reasoningEffort' in body and effort not in pipeline.REASONING_EFFORTS:
+        raise pipeline.QuoteError('无效的推理强度。', 400)
+    return store.start_bom_project(
+        user_id, project_id, retry=action != 'start-project',
+        job_id=job_id if action == 'retry-project-item' else None, effort=effort,
+    ), 202
+
+
+@app.post('/api/internal/bom', provide_automatic_options=False)
+def internal_bom():
+    try:
+        if request.query_string:
+            raise pipeline.QuoteError('BOM 接口仅支持无查询参数的 POST。', 400)
+        user_id = read_internal_caller()
+        if request.mimetype == 'multipart/form-data':
+            return internal_bom_upload(user_id)
+        body = request.get_json(silent=True) if request.is_json else None
+        if not isinstance(body, dict):
+            raise pipeline.QuoteError('请提交图纸表单或有效的 JSON 操作。', 400)
+        return internal_bom_action(user_id, body)
+    except pipeline.QuoteError as error:
+        return {'error': str(error)}, error.status
+    except RequestEntityTooLarge:
+        raise
+    except Exception as error:
+        app.logger.error('Internal BOM request failed (%s)', type(error).__name__)
+        return {'error': BOM_FAILURE_ERROR}, 500

@@ -357,7 +357,7 @@ def error_identifiers(payload):
 def log_upstream_failure(channel, status, error_type, started):
     # Upstream identifiers may echo a credential even when they match the ASCII format.
     keys = (channel.api_key, os.getenv('AI_QUOTE_GEMINI_API_KEY', '').strip(),
-            os.getenv('AI_QUOTE_GPT_API_KEY', '').strip())
+            os.getenv('AI_QUOTE_GPT_API_KEY', '').strip(), os.getenv('AI_QUOTE_INTERNAL_TOKEN', '').strip())
     error_type = 'unknown' if any(key and key.casefold() in error_type.casefold() for key in keys) else error_type
     model = 'redacted' if any(key and key.casefold() in channel.model.casefold() for key in keys) else channel.model
     logger.warning('AI quote upstream failed (channel=%s model=%s status=%s error_type=%s elapsed=%.1fs)',
