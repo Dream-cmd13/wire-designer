@@ -2,6 +2,7 @@
 import hmac
 import os
 import re
+import time
 from pathlib import Path
 from threading import Lock
 from uuid import uuid4
@@ -19,6 +20,9 @@ store_lock = Lock()
 WORKBOOK_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 NOT_FOUND = {'error': '未找到该拆图任务。'}
 LOGIN_EXPIRED = {'error': '登录已失效，请重新登录。'}
+SUPABASE_AUTH_TIMEOUT = 15
+SUPABASE_AUTH_RETRY_ATTEMPTS = 3
+SUPABASE_AUTH_RETRY_BACKOFF = 0.25
 
 
 def get_store():
@@ -46,23 +50,31 @@ def read_actor(authorization, include_settings=False):
     if not url or not public_key:
         return None, None, ({'error': '请先配置报价服务的 Supabase 连接。'}, 503)
     headers = {'apikey': public_key, 'Authorization': authorization}
-    with httpx.Client(base_url=url, headers=headers, timeout=10) as client:
-        actor = client.get('/auth/v1/user')
-        if actor.status_code in (401, 403):
-            return None, None, (LOGIN_EXPIRED, 401)
-        actor.raise_for_status()
-        user_id = actor.json()['id']
-        if not isinstance(user_id, str) or not user_id.strip():
-            return None, None, (LOGIN_EXPIRED, 401)
-        role = client.post('/rest/v1/rpc/current_app_role', json={})
-        if role.status_code in (401, 403):
-            return None, None, (LOGIN_EXPIRED, 401)
-        role.raise_for_status()
-        if role.json() not in ('engineer', 'admin'):
-            return None, None, ({'error': '仅管理员和工程师可以拆图报价。'}, 403)
-        if not include_settings:
-            return user_id, None, None
-        return user_id, read_settings(client), None
+    attempts = max(1, int(SUPABASE_AUTH_RETRY_ATTEMPTS))
+    for attempt in range(attempts):
+        try:
+            with httpx.Client(base_url=url, headers=headers, timeout=SUPABASE_AUTH_TIMEOUT) as client:
+                actor = client.get('/auth/v1/user')
+                if actor.status_code in (401, 403):
+                    return None, None, (LOGIN_EXPIRED, 401)
+                actor.raise_for_status()
+                user_id = actor.json()['id']
+                if not isinstance(user_id, str) or not user_id.strip():
+                    return None, None, (LOGIN_EXPIRED, 401)
+                role = client.post('/rest/v1/rpc/current_app_role', json={})
+                if role.status_code in (401, 403):
+                    return None, None, (LOGIN_EXPIRED, 401)
+                role.raise_for_status()
+                if role.json() not in ('engineer', 'admin'):
+                    return None, None, ({'error': '仅管理员和工程师可以拆图报价。'}, 403)
+                if not include_settings:
+                    return user_id, None, None
+                return user_id, read_settings(client), None
+        except httpx.TransportError:
+            if attempt + 1 >= attempts:
+                raise
+            if SUPABASE_AUTH_RETRY_BACKOFF > 0:
+                time.sleep(SUPABASE_AUTH_RETRY_BACKOFF * (attempt + 1))
 
 
 def read_settings(client):
@@ -372,7 +384,8 @@ def user_bom(upload, action, body):
             raise pipeline.QuoteError('BOM 接口仅支持无查询参数的 POST。', 400)
         try:
             user_id, _, error = read_actor(request.headers.get('Authorization', ''), include_settings=False)
-        except (httpx.HTTPError, ValueError, TypeError, KeyError):
+        except (httpx.HTTPError, ValueError, TypeError, KeyError) as error:
+            app.logger.warning('User BOM auth verification failed (%s)', type(error).__name__)
             raise pipeline.QuoteError('暂时无法验证登录权限，请稍后再试。', 503) from None
         if error:
             return error

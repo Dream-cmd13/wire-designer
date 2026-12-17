@@ -12,7 +12,7 @@ import httpx
 from PIL import Image
 from werkzeug.datastructures import MultiDict
 
-from . import bom_extract, pipeline
+from . import app as app_module, bom_extract, pipeline
 from .app import app, reset_store
 from .jobs import JobStore
 
@@ -496,3 +496,27 @@ class LoginBomApiTest(BomApiTest):
             },
         )
         self.assertEqual(summary['aggregatedBom'][0]['style'], 'warn')
+
+
+class ReadActorRetryTest(TestCase):
+    def test_read_actor_retries_transient_transport_error(self):
+        calls = {'count': 0}
+
+        def handler(request):
+            if request.url.path == '/auth/v1/user':
+                calls['count'] += 1
+                if calls['count'] == 1:
+                    raise httpx.RemoteProtocolError('TLS EOF')
+                return httpx.Response(200, json={'id': 'user-admin'})
+            if request.url.path == '/rest/v1/rpc/current_app_role':
+                return httpx.Response(200, json='admin')
+            raise AssertionError(f'unexpected path {request.url.path}')
+
+        real_client = httpx.Client
+        with patch.dict(os.environ, SUPABASE_URL='https://example.invalid', SUPABASE_PUBLISHABLE_KEY='pub'), \
+                patch.object(app_module, 'SUPABASE_AUTH_RETRY_BACKOFF', 0), \
+                patch('httpx.Client', side_effect=lambda **kwargs: real_client(
+                    transport=httpx.MockTransport(handler), **kwargs)):
+            user_id, settings, error = app_module.read_actor('Bearer tok-1', include_settings=False)
+        self.assertEqual((user_id, settings, error), ('user-admin', None, None))
+        self.assertEqual(calls['count'], 2)
