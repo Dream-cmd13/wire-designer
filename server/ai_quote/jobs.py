@@ -526,13 +526,14 @@ class JobStore:
             return self.get_project(user_id, project_id, kind=kind)
 
     def check_quota(self, connection, user_id, kind='quote'):
+        internal_bom = kind == 'bom' and user_id.startswith('internal:')
         total, own = connection.execute("""
             SELECT COUNT(*), COUNT(CASE WHEN user_id = ? THEN 1 END) FROM (
-                SELECT user_id FROM ai_quote_jobs WHERE project_id IS NULL AND job_kind = ? AND status IN ('queued','running')
-                UNION ALL SELECT user_id FROM ai_quote_projects WHERE job_kind = ? AND status IN ('queued','running')
-            )
-        """, (user_id, kind, kind)).fetchone()
-        if kind == 'bom':
+                SELECT user_id, job_kind FROM ai_quote_jobs WHERE project_id IS NULL AND status IN ('queued','running')
+                UNION ALL SELECT user_id, job_kind FROM ai_quote_projects WHERE status IN ('queued','running')
+            ) WHERE (job_kind = 'bom' AND user_id GLOB 'internal:*') = ?
+        """, (user_id, internal_bom)).fetchone()
+        if internal_bom:
             if total + self.internal_reserved >= self.internal_active_limit:
                 raise pipeline.QuoteError('内部 BOM 任务队列已满，请稍后再提交。', 429)
             return
@@ -1078,7 +1079,7 @@ class JobStore:
     def reserve(self, user_id, kind='quote'):
         with self.admission_lock, self.connection() as connection:
             self.check_quota(connection, user_id, kind)
-            if kind == 'bom':
+            if kind == 'bom' and user_id.startswith('internal:'):
                 self.internal_reserved += 1
             else:
                 self.reserved[user_id] += 1
@@ -1146,7 +1147,7 @@ class JobStore:
                            critic_channel=critic_channel, kind='bom')
 
     def release_reservation(self, user_id, kind='quote'):
-        if kind == 'bom':
+        if kind == 'bom' and user_id.startswith('internal:'):
             self.internal_reserved -= 1
             return
         self.reserved[user_id] -= 1
@@ -1284,6 +1285,8 @@ class JobStore:
             shutil.rmtree(folder, ignore_errors=True)
             if kind == 'quote':
                 self.prune(user_id)
+            elif not user_id.startswith('internal:'):
+                self.prune(user_id, kind='bom')
             if not future.cancelled() and (error := future.exception()) is not None:
                 logger.error('AI quote worker failed (%s)', type(error).__name__)
         except Exception as error:
@@ -1451,15 +1454,15 @@ class JobStore:
             self.remove_workbook(row)
         return 200
 
-    def prune(self, user_id):
+    def prune(self, user_id, *, kind='quote'):
         with self.connection() as connection:
             rows = connection.execute("""
-                SELECT id FROM ai_quote_jobs WHERE user_id = ? AND job_kind = 'quote' AND project_id IS NULL
+                SELECT id FROM ai_quote_jobs WHERE user_id = ? AND job_kind = ? AND project_id IS NULL
                 AND status NOT IN ('queued', 'running')
                 ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 50
-            """, (user_id,)).fetchall()
+            """, (user_id, kind)).fetchall()
         for row in rows:
-            self.delete(user_id, row['id'])
+            self.delete(user_id, row['id'], kind=kind)
 
     def remove_workbook(self, row):
         path = self.workbook_path(row['workbook_name'], row['id'])

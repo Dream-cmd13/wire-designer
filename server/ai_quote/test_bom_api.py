@@ -32,7 +32,7 @@ class BomApiTest(TestCase):
                         f'AI_QUOTE_{key}_MODEL': f'{key.lower()}-test',
                         f'AI_QUOTE_{key}_API_KEY': 'fixture-key'})
         self.enterContext(patch.dict(os.environ, env))
-        self.enterContext(patch('server.ai_quote.app.read_actor', side_effect=AssertionError('read_actor called')))
+        self.read_actor_mock = self.enterContext(patch('server.ai_quote.app.read_actor', side_effect=AssertionError('read_actor called')))
         self.enterContext(patch('server.ai_quote.app.authenticated_client', side_effect=AssertionError('DB called')))
         self.enterContext(patch('server.ai_quote.jobs.web_search.search_materials', side_effect=AssertionError('search called')))
         self.enterContext(patch('server.ai_quote.pipeline.build_quote', side_effect=AssertionError('Excel called')))
@@ -361,3 +361,93 @@ class BomApiTest(TestCase):
         line, = recorded.output
         self.assertNotIn(TOKEN.casefold(), line.casefold())
         self.assertIn('error_type=unknown', line)
+
+
+class LoginBomApiTest(BomApiTest):
+    """登录态纯 BOM 请求必须复用用户鉴权，但不读取报价参数。"""
+
+    ROUTE = '/api/ai-quote'
+
+    def setUp(self):
+        super().setUp()
+        self.user_id = 'user-engineer'
+        self.login_headers = {'Authorization': 'Bearer session-token'}
+        self.settings_reads = 0
+
+        def read_actor(_authorization, include_settings=False):
+            self.settings_reads += int(include_settings)
+            return self.user_id, None, None
+
+        self.read_actor_mock.side_effect = read_actor
+
+    def login_upload(self, **fields):
+        return self.client.post(self.ROUTE, data={'drawings': self.drawing(), 'channel': 'bom', **fields},
+                                headers=self.login_headers)
+
+    def login_action(self, action, **body):
+        return self.client.post(self.ROUTE, json={'action': 'bom-' + action, **body}, headers=self.login_headers)
+
+    def test_login_single_bom_uses_auth_and_skips_pricing_settings(self):
+        response = self.login_upload(analysisDepth='fast')
+        self.assertEqual(response.status_code, 202, response.json)
+        self.wait()
+        detail = self.login_action('get-job', jobId=response.json['id'])
+        self.assertEqual(detail.status_code, 200, detail.json)
+        self.assertEqual(detail.json['result']['bomItems'][0]['category'], '线材')
+        self.assertEqual(self.settings_reads, 0)
+
+    def test_login_project_supports_full_bom_lifecycle(self):
+        created = self.login_action('create-project', name='登录整套', quantityMode='set', setQuantity=1,
+                                    notes='', modelKey='auto', criticModelKey='auto',
+                                    reasoningEffort='high', analysisDepth='fast')
+        self.assertEqual(created.status_code, 201, created.json)
+        project_id = created.json['id']
+        uploaded = self.login_upload(projectId=project_id, clientItemId='client-1', partNo='X01', title='主图',
+                                     qtyPerSet='1', quantity='1', included='true')
+        self.assertEqual(uploaded.status_code, 201, uploaded.json)
+        started = self.login_action('start-project', projectId=project_id)
+        self.assertEqual(started.status_code, 202, started.json)
+        self.wait()
+        project = self.login_action('get-project', projectId=project_id)
+        self.assertEqual(project.status_code, 200, project.json)
+        self.assertEqual(project.json['status'], 'completed')
+        self.assertEqual(project.json['summary']['aggregatedBom'][0]['partNos'], ['X01'])
+        self.assertEqual(self.settings_reads, 0)
+
+    def test_login_bom_isolated_from_quote_and_internal_jobs(self):
+        bom = self.login_upload(analysisDepth='fast')
+        self.assertEqual(bom.status_code, 202, bom.json)
+        self.wait()
+        internal = self.upload(analysisDepth='fast')
+        self.assertEqual(internal.status_code, 202, internal.json)
+        self.wait()
+        with self.store.connection() as connection:
+            connection.execute("""
+                INSERT INTO ai_quote_jobs (
+                    id, user_id, title, file_names_json, page_count, notes, quantity, mode,
+                    model_key, model_label, reasoning_effort, analysis_depth, critic_model_key,
+                    status, stage, created_at, updated_at, job_kind
+                ) VALUES (
+                    'quote-job-1', 'user-engineer', '报价任务', '["a.png"]', 1, '', 100, 'estimate',
+                    'gemini', 'Gemini (gemini-test)', 'high', 'fast', 'same',
+                    'completed', 'completed', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'quote'
+                )
+            """)
+        login_jobs = self.login_action('list-jobs')
+        self.assertEqual(login_jobs.status_code, 200)
+        self.assertEqual([item['id'] for item in login_jobs.json['jobs']], [bom.json['id']])
+        internal_jobs = self.action('list-jobs')
+        self.assertEqual(internal_jobs.status_code, 200)
+        self.assertEqual([item['id'] for item in internal_jobs.json['jobs']], [internal.json['id']])
+        self.assertEqual([item['id'] for item in self.store.list('user-engineer', 20)], ['quote-job-1'])
+        self.assertEqual(self.login_action('get-job', jobId=internal.json['id']).status_code, 404)
+        self.assertEqual(self.login_action('get-job', jobId='quote-job-1').status_code, 404)
+
+    def test_login_bom_rejects_sales_and_query_parameters(self):
+        self.read_actor_mock.side_effect = lambda _authorization, include_settings=False: (
+            None, None, ({'error': '仅管理员和工程师可以拆图报价。'}, 403))
+        self.assertEqual(self.login_action('list-jobs').status_code, 403)
+        self.assertEqual(self.login_upload().status_code, 403)
+        self.read_actor_mock.side_effect = lambda _authorization, include_settings=False: ('user-engineer', None, None)
+        response = self.client.post(self.ROUTE + '?extra=1', json={'action': 'bom-list-jobs'}, headers=self.login_headers)
+        self.assertEqual(response.status_code, 400)

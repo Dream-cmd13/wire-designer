@@ -14,6 +14,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   ListFilter,
+  ListChecks,
   PenTool,
   Redo2,
   Undo2,
@@ -51,6 +52,7 @@ const sidebarItems: SidebarItem[] = [
     access: 'projects',
   },
   { label: appRoutes['ai-quote'].title, path: appRoutes['ai-quote'].path, icon: ScanLine, access: 'pricing' },
+  { label: appRoutes['ai-bom'].title, path: appRoutes['ai-bom'].path, icon: ListChecks, access: 'pricing' },
   {
     label: '物料库',
     path: appRoutes.materials.path,
@@ -226,6 +228,7 @@ export function AdminShell({
   const showQuoteToggle = route.section === 'quote-requests' && (currentUser?.role === 'sales' || currentUser?.role === 'admin');
   const contextLabel = route.section === 'quote-requests' ? undefined
     : route.id === 'ai-quote' ? '图纸识别 · 工艺核算 · 工程复核'
+    : route.id === 'ai-bom' ? '图纸识别 · 深度复核 · 纯 BOM 输出'
     : route.id === 'selection' ? '接插件 · 参数、图纸与价格'
     : route.id === 'drawing-workbench'
     ? '独立制图 · 新建后导出'

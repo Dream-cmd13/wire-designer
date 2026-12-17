@@ -204,6 +204,13 @@ def quote():
         and job_id is None and resource is None and download is None
     )
     project_upload = request.method == 'POST' and request.mimetype == 'multipart/form-data' and 'projectId' in request.form
+    user_bom_upload = (request.method == 'POST' and request.mimetype == 'multipart/form-data'
+                       and 'bom' in request.form.getlist('channel'))
+    is_user_bom_action = action in USER_BOM_ACTIONS or (
+        isinstance(body.get('action'), str) and body['action'] in USER_BOM_ACTIONS
+    )
+    if is_user_bom_action or user_bom_upload:
+        return user_bom(user_bom_upload, action, body)
     is_project_action = action in PROJECT_ACTIONS
     if (is_project_action or project_upload) and (request.method != 'POST' or request.query_string):
         return {'error': '项目操作仅支持无查询参数的 POST。'}, 400
@@ -356,6 +363,26 @@ INTERNAL_JOB_ACTIONS = {'list-jobs', 'get-job', 'cancel-job', 'delete-job'}
 INTERNAL_PROJECT_ACTIONS = PROJECT_ACTIONS - {
     'rebuild-project-workbook', 'revise-project-prices', 'download-project',
 }
+USER_BOM_ACTIONS = {f'bom-{action}' for action in INTERNAL_JOB_ACTIONS | INTERNAL_PROJECT_ACTIONS}
+
+
+def user_bom(upload, action, body):
+    try:
+        if request.method != 'POST' or request.query_string:
+            raise pipeline.QuoteError('BOM 接口仅支持无查询参数的 POST。', 400)
+        user_id, _, error = read_actor(request.headers.get('Authorization', ''), include_settings=False)
+        if error:
+            return error
+        if upload:
+            return internal_bom_upload(user_id, allow_channel_field=True)
+        return internal_bom_action(user_id, {**body, 'action': action.removeprefix('bom-')})
+    except pipeline.QuoteError as error:
+        return {'error': str(error)}, error.status
+    except RequestEntityTooLarge:
+        raise
+    except Exception as error:
+        app.logger.error('User BOM request failed (%s)', type(error).__name__)
+        return {'error': BOM_FAILURE_ERROR}, 500
 
 
 def read_internal_caller():
@@ -371,10 +398,12 @@ def read_internal_caller():
     return f'internal:{caller_id}'
 
 
-def internal_bom_upload(user_id):
+def internal_bom_upload(user_id, *, allow_channel_field=False):
     form = request.form
     project_upload = 'projectId' in form
     fields = {'notes'}
+    if allow_channel_field:
+        fields.add('channel')
     if project_upload:
         fields.update(('projectId', 'clientItemId', 'itemOrder', 'partNo', 'title', 'qtyPerSet', 'quantity', 'included'))
     else:

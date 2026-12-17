@@ -45,6 +45,7 @@ const ModelViewerPage = lazy(() => import('@/pages/ModelViewerPage').then((modul
 const RequestQuotePage = lazy(() => import('@/pages/RequestQuotePage'));
 const ConnectorPreview = lazy(() => import('@/plugins/connectorPreview/ConnectorPreview'));
 const AiQuotePage = lazy(() => import('@/pages/AiQuotePage'));
+const AiBomPage = lazy(() => import('@/pages/AiBomPage'));
 const QuoteRequestsPage = lazy(() => import('@/pages/QuoteRequestsPage'));
 const AutoQuotePage = lazy(() => import('@/pages/AutoQuotePage').then((module) => ({ default: module.AutoQuotePage })));
 
@@ -691,6 +692,9 @@ export default function App() {
 
     if (route.id === 'ai-quote' && currentUser && !restricted) {
       return <AiQuotePage key={currentUser.id} userId={currentUser.id} />;
+    }
+    if (route.id === 'ai-bom' && currentUser && !restricted) {
+      return <AiBomPage key={currentUser.id} userId={currentUser.id} />;
     }
 
     if (route.id === 'auto-quote') {

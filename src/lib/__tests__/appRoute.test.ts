@@ -77,11 +77,11 @@ describe('app routes', () => {
   });
 });
 
-describe('AI drawing quote access boundary', () => {
-  it('requires an authenticated internal pricing role', () => {
-    const route = getRouteByPath('/ai-quote');
-    expect(route).toBe(appRoutes['ai-quote']);
-    expect(route.section).toBe('ai-quote');
+describe('AI drawing analysis access boundary', () => {
+  it.each(['ai-quote', 'ai-bom'] as const)('%s requires an authenticated internal role', (id) => {
+    const route = getRouteByPath(`/${id}`);
+    expect(route).toBe(appRoutes[id]);
+    expect(route.section).toBe(id);
     expect(requiresAuth(route)).toBe(true);
     expect(shouldKeepRouteAfterLogin(route)).toBe(true);
     expect(resolveRoleRoute(route, 'sales')).toBe(appRoutes['auto-quote']);

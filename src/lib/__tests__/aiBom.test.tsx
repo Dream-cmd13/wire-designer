@@ -1,0 +1,306 @@
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import {
+  buildProjectAggregatedBomCsv,
+  buildProjectBomJsonPayload,
+  buildSingleBomCsv,
+  buildSingleBomJsonPayload,
+  escapeCsvCell,
+  type AiBomJobDetail,
+  type AiBomProject,
+  type AiBomResult,
+} from '@/lib/aiBom';
+import AiBomPage from '@/pages/AiBomPage';
+
+vi.mock('@/lib/supabaseClient', () => ({
+  supabase: {
+    auth: {
+      getSession: async () => ({
+        data: { session: { user: { id: 'eng-1' }, access_token: 'session-token' } },
+      }),
+    },
+  },
+}));
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+const sampleResult: AiBomResult = {
+  title: '主控线束-版本A',
+  lengthMm: 1200,
+  manualReview: true,
+  notes: '请核对端子品牌',
+  modelLabel: 'Gemini (gemini-test)',
+  criticModelLabel: 'GPT (gpt-test)',
+  reasoningEffort: 'high',
+  analysisDepth: 'deep',
+  bomItems: [
+    {
+      category: '线材',
+      spec: '=UL1007 24AWG, "红"',
+      brand: '未指定',
+      colorOrCode: 'RD',
+      unit: 'M',
+      netQty: 1.2,
+      cutQty: 1.23,
+      customerSupplied: false,
+      note: 'P1 线表推导\n含余量',
+      drawingQty: '按需',
+      sourceTag: '图纸BOM',
+      style: 'normal',
+      isMainMaterial: true,
+      auditStatus: 'pass',
+      auditSeverity: null,
+    },
+    {
+      category: '端子',
+      spec: 'VE0508',
+      brand: 'MOLEX',
+      colorOrCode: '50079',
+      unit: 'PCS',
+      netQty: 2,
+      cutQty: 2,
+      customerSupplied: true,
+      note: '客供来料',
+      drawingQty: '2PCS',
+      sourceTag: '客供',
+      style: 'muted',
+      isMainMaterial: true,
+      auditStatus: 'needs_review',
+      auditSeverity: 'warning',
+    },
+  ],
+  techRequirements: ['100% 导通测试', '符合 RoHS'],
+  questions: ['请确认第 2 项端子是否允许替代'],
+  auditFindings: [
+    {
+      severity: 'warning',
+      targetType: 'material',
+      targetIndex: 1,
+      category: '端子匹配',
+      issue: '24AWG 配 VE0508 偏松',
+      evidence: '第 1 页线表标注 24AWG',
+      suggestion: '建议改为 VE0308',
+      suggestedQty: null,
+    },
+  ],
+  audit: {
+    status: 'completed',
+    overallVerdict: 'needs_review',
+    summary: '初版 BOM 完整，但端子规格存在告警需人工确认。',
+  },
+};
+
+const sampleJob: AiBomJobDetail = {
+  id: 'bom-job-1',
+  title: '主控线束-版本A',
+  pageCount: 2,
+  fileNames: ['主控线束.pdf'],
+  modelKey: 'gemini',
+  modelLabel: 'Gemini (gemini-test)',
+  criticModelKey: 'gpt',
+  criticModelLabel: 'GPT (gpt-test)',
+  analysisDepth: 'deep',
+  reasoningEffort: 'high',
+  status: 'completed',
+  stage: 'completed',
+  failedStage: null,
+  notes: '请核对端子品牌',
+  error: null,
+  result: sampleResult,
+  createdAt: '2026-12-17T04:00:00.000Z',
+  startedAt: '2026-12-17T04:00:01.000Z',
+  finishedAt: '2026-12-17T04:00:35.000Z',
+  updatedAt: '2026-12-17T04:00:35.000Z',
+};
+
+const sampleProject: AiBomProject = {
+  id: 'bom-proj-1',
+  name: '控制柜整套线束',
+  quantityMode: 'set',
+  setQuantity: 10,
+  notes: '全套按原厂规格',
+  modelKey: 'gemini',
+  modelLabel: 'Gemini (gemini-test)',
+  criticModelKey: 'gpt',
+  criticModelLabel: 'GPT (gpt-test)',
+  analysisDepth: 'deep',
+  reasoningEffort: 'high',
+  status: 'completed',
+  stage: 'completed',
+  error: null,
+  itemCount: 2,
+  completedCount: 2,
+  failedCount: 0,
+  createdAt: '2026-12-17T04:10:00.000Z',
+  startedAt: '2026-12-17T04:10:02.000Z',
+  finishedAt: '2026-12-17T04:11:00.000Z',
+  updatedAt: '2026-12-17T04:11:00.000Z',
+  items: [
+    {
+      ...sampleJob,
+      id: 'child-1',
+      projectId: 'bom-proj-1',
+      clientItemId: 'c1',
+      itemKey: 'P01',
+      itemOrder: 1,
+      partNo: 'H01',
+      title: '电源主线',
+      qtyPerSet: 2,
+      quantity: 20,
+      included: true,
+    },
+  ],
+  aggregatedBom: [
+    {
+      materialCode: 'M01',
+      materialKey: '["ul1007 24awg","m",false]',
+      category: '线材',
+      spec: 'UL1007 24AWG 红',
+      brand: '未指定',
+      colorOrCode: 'RD',
+      unit: 'M',
+      customerSupplied: false,
+      sourceTag: '图纸BOM',
+      style: 'normal',
+      setNetQty: 2.4,
+      setCutQty: 2.46,
+      orderNetQty: 24,
+      orderCutQty: 24.6,
+      itemCount: 1,
+      jobIds: ['child-1'],
+      partNos: ['H01'],
+      breakdown: [
+        { jobId: 'child-1', itemKey: 'P01', partNo: 'H01', qtyPerSet: 2, quantity: 20, netQty: 1.2, cutQty: 1.23 },
+      ],
+    },
+  ],
+  summary: {
+    aggregatedBom: [],
+    questions: ['P01 H01：请确认第 2 项端子是否允许替代'],
+    auditFindings: [],
+    overallVerdict: 'needs_review',
+    manualReview: true,
+    itemCount: 2,
+    completedCount: 2,
+    failedCount: 0,
+    includedCount: 2,
+    materialCount: 1,
+  },
+};
+sampleProject.summary!.aggregatedBom = sampleProject.aggregatedBom;
+
+describe('aiBom 导出与契约工具', () => {
+  it('escapeCsvCell 防止公式注入且保留纯数字与 RFC 4180 转义', () => {
+    expect(escapeCsvCell('=SUM(A1)')).toBe("'=SUM(A1)");
+    expect(escapeCsvCell('+cmd')).toBe("'+cmd");
+    expect(escapeCsvCell('@evil')).toBe("'@evil");
+    expect(escapeCsvCell('-cmd')).toBe("'-cmd");
+    expect(escapeCsvCell('-12.5')).toBe('-12.5');
+    expect(escapeCsvCell(1.23)).toBe('1.23');
+    expect(escapeCsvCell('A, "B"\nC')).toBe('"A, ""B""\nC"');
+  });
+
+  it('buildSingleBomCsv 与 buildProjectAggregatedBomCsv 输出 UTF-8 BOM 且无价格/工价列', () => {
+    const singleCsv = buildSingleBomCsv(sampleResult);
+    expect(singleCsv.startsWith('\uFEFF序号,类别,规格型号,品牌,颜色/料号,单位,单件净用量,含余量用量')).toBe(true);
+    expect(singleCsv).toContain('"\'=UL1007 24AWG, ""红"""');
+    expect(singleCsv).toContain('客供,是,需复核');
+    expect(singleCsv).not.toContain('单价');
+
+    const projectCsv = buildProjectAggregatedBomCsv(sampleProject);
+    expect(projectCsv.startsWith('\uFEFF物料编码,类别,规格型号,品牌,颜色/料号,单位,单套净用量,单套含余量用量,订单净用量,订单含余量用量')).toBe(true);
+    expect(projectCsv).toContain('M01,线材,UL1007 24AWG 红,未指定,RD,M,2.4,2.46,24,24.6,否,图纸BOM,1,H01');
+  });
+
+  it('JSON 导出契约仅包含纯 BOM 字段，不含报价或工价', () => {
+    const single = buildSingleBomJsonPayload(sampleJob);
+    expect(single.bomItems).toHaveLength(2);
+    expect('labor' in single).toBe(false);
+    expect('totals' in single).toBe(false);
+
+    const project = buildProjectBomJsonPayload(sampleProject);
+    expect(project.aggregatedBom).toHaveLength(1);
+    expect(project.overallVerdict).toBe('needs_review');
+    expect(project.items[0]?.result?.bomItems).toHaveLength(2);
+  });
+});
+
+describe('AiBomPage 页面交互', () => {
+  it('提交单图纯 BOM 并支持复制 JSON 与导出 CSV', async () => {
+    const writeText = vi.fn(async (text: string) => {
+      void text;
+    });
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    const createObjectURL = vi.fn(() => 'blob:mock-csv');
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal('URL', Object.assign(URL, { createObjectURL, revokeObjectURL }));
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+
+    const fetchMock = vi.fn(async (url: string, init: RequestInit) => {
+      expect(url).toBe('/api/ai-quote');
+      expect(init.method).toBe('POST');
+      if (init.body instanceof FormData) {
+        expect(init.body.get('channel')).toBe('bom');
+        expect(init.body.get('analysisDepth')).toBe('deep');
+        expect(init.body.get('criticModelKey')).toBe('auto');
+        expect(init.body.get('notes')).toBe('请核对端子品牌');
+        return Response.json(sampleJob, { status: 202 });
+      }
+      const parsed = JSON.parse(String(init.body)) as { action: string };
+      if (parsed.action === 'bom-list-jobs') return Response.json({ jobs: [] });
+      if (parsed.action === 'bom-list-projects') return Response.json({ projects: [] });
+      throw new Error(`Unexpected action: ${parsed.action}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<AiBomPage userId="eng-1" />);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(fileInput, { target: { files: [new File(['png'], '主控线束.png', { type: 'image/png' })] } });
+    expect(await screen.findByText('主控线束.png')).toBeTruthy();
+    fireEvent.change(screen.getByPlaceholderText(/例如：客户指定压接端子/), { target: { value: '请核对端子品牌' } });
+    fireEvent.click(screen.getByRole('button', { name: '开始纯 BOM 拆解' }));
+
+    expect(await screen.findByRole('heading', { name: '主控线束-版本A' })).toBeTruthy();
+    expect(screen.getByText('24AWG 配 VE0508 偏松')).toBeTruthy();
+    expect(screen.getByText('VE0508')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: '复制 JSON' }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    expect(JSON.parse(writeText.mock.calls[0][0] as string).title).toBe('主控线束-版本A');
+
+    fireEvent.click(screen.getByRole('button', { name: '导出 CSV' }));
+    expect(createObjectURL).toHaveBeenCalledTimes(1);
+    expect(clickSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('加载整套项目汇总 BOM 并展开子图 breakdown', async () => {
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      const parsed = JSON.parse(String(init.body)) as { action: string; projectId?: string };
+      if (parsed.action === 'bom-list-jobs') return Response.json({ jobs: [] });
+      if (parsed.action === 'bom-list-projects') return Response.json({ projects: [sampleProject] });
+      if (parsed.action === 'bom-get-project' && parsed.projectId === 'bom-proj-1') {
+        return Response.json(sampleProject);
+      }
+      throw new Error(`Unexpected action: ${parsed.action}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<AiBomPage userId="eng-1" />);
+    fireEvent.click(await screen.findByRole('button', { name: /整套项目（1）/ }));
+    fireEvent.click(await screen.findByText('控制柜整套线束'));
+
+    expect(await screen.findByText('M01')).toBeTruthy();
+    expect(screen.getByText('UL1007 24AWG 红')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: '展开 UL1007 24AWG 红 子图来源' }));
+    expect(await screen.findByText('P01 · H01')).toBeTruthy();
+    expect(screen.getByText(/净 1.2 \/ 含余量 1.23/)).toBeTruthy();
+  });
+});
