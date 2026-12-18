@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 render_lock = Lock()
 _fail_probe = local()
 ACTIVE = ('queued', 'running')
+PROJECT_STAGGER_SECONDS = 0.35
 RESTART_ERROR = '服务重启导致任务中断，请重新提交。'
 FAILURE_ERROR = '报价生成或校验失败，请联系管理员检查服务。'
 BOM_FAILURE_ERROR = 'BOM 解析或校验失败，请联系管理员检查服务。'
@@ -311,7 +312,7 @@ class JobStore:
     def schedule(self, user, kind, row, selected=None):
         project = selected is not None
         ctx = obs.capture_context()
-        snapshot = obs.Context(self.sink, request_id=ctx.request_id or obs.new_id(),
+        snapshot = obs.Context(self.sink, work=self.work, request_id=ctx.request_id or obs.new_id(),
                                entry='internal' if user.startswith('internal:') else 'login',
                                actor=obs.safe(lambda: obs.actor(self.salt, user)), stage='queued', job_kind=kind,
                                job_id=None if project else row['id'], project_id=row['id'] if project else None)
@@ -334,6 +335,18 @@ class JobStore:
             child = replace(ctx, job_id=row['id'], stage='researching' if audit else 'queued')
             return self.worker(child, fn)(item)
         return invoke
+
+    def map_queued(self, pool, items, fn, event):
+        queued = [row for row in items if row['status'] == 'queued']
+        worker = self.item_worker(fn)
+
+        def invoke(idx, row):
+            if 0 < idx < self.project_concurrency:
+                event.wait(idx * PROJECT_STAGGER_SECONDS)
+            pipeline.check_cancelled(event)
+            return worker(row)
+
+        return pool.map(invoke, range(len(queued)), queued)
 
     def terminal(self, *args, **kwargs):
         obs.safe(lambda: self.work.finish(*args, **kwargs))
@@ -899,7 +912,7 @@ class JobStore:
                     return None
 
             with ThreadPoolExecutor(max_workers=self.project_concurrency) as pool:
-                for extracted in pool.map(self.item_worker(extract_item), [row for row in items if row['status'] == 'queued']):
+                for extracted in self.map_queued(pool, items, extract_item, event):
                     if extracted:
                         prepared[extracted[0]['id']] = extracted
                 if not self.project_stage(user_id, project_id, 'researching'):
@@ -975,7 +988,7 @@ class JobStore:
                 self.refresh_project_counts(project_id, kind='bom')
 
             with ThreadPoolExecutor(max_workers=self.project_concurrency) as pool:
-                list(pool.map(self.item_worker(run_item), [row for row in items if row['status'] == 'queued']))
+                list(self.map_queued(pool, items, run_item, event))
             pipeline.check_cancelled(event)
             with self.job_lock(project_id), self.connection() as connection:
                 begin_write(connection)

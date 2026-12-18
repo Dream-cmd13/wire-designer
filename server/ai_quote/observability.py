@@ -92,6 +92,13 @@ CODES = set("""unexpected unknown actor_unavailable sink_failure config_invalid 
 WORK = 'channel depth effort path page_count roi_count cache_hit critic_executed audit_status verdict manual_review bom_items finding_counts applied_count rejected_count c_grade_ratio'
 PROJECT = 'item_count selected_count completed_count failed_count included_count cancelled_count critic_count critic_failures cache_hits fast_paths'
 MODEL = 'channel schema_name effort'
+TOKENS = ('input_tokens output_tokens cache_read_input_tokens cache_creation_input_tokens '
+          'cached_tokens reasoning_tokens')
+TOKEN_KEYS = TOKENS.split()
+ATTEMPT_KEYS = TOKEN_KEYS + ['usage_attempts', 'missing_usage_attempts', 'connect_timeouts']
+USAGE_KEYS = set(ATTEMPT_KEYS) | {'calls', 'attempts', 'model_elapsed_ms', 'queue_wait_ms', 'backoff_ms'}
+LEDGERS = ('usage', 'gemini_usage', 'gpt_usage')
+TERMINAL = ' usage gemini_usage gpt_usage usage_partial'
 SPEC = {
     'service_boot': 'pid runtime phase gpt_configured gemini_configured search_configured auth_configured internal_configured',
     'service_init': 'storage_mode worker_count project_concurrency inflight_limit user_limit global_limit internal_limit | wal recovered_jobs recovered_projects recovery_counts',
@@ -127,11 +134,11 @@ SPEC = {
     'stage_changed': 'scope stage_ms | previous_stage',
     'transition_lost': 'scope reason',
     'state_unknown': 'scope',
-    'job_finished': 'scope status origin | failed_stage timings_ms cancel_request_id ' + WORK,
-    'project_finished': 'scope status origin | failed_stage timings_ms cancel_request_id ' + PROJECT,
-    'upstream_attempt': MODEL + ' attempt phase sent | queue_wait_ms inflight inflight_limit image_count roi_count prompt_chars payload_bytes headers_ms first_event_ms http_status mapped_status stop_reason input_tokens output_tokens retry_after_s body_issue',
+    'job_finished': 'scope status origin | failed_stage timings_ms cancel_request_id ' + WORK + TERMINAL,
+    'project_finished': 'scope status origin | failed_stage timings_ms cancel_request_id ' + PROJECT + TERMINAL,
+    'upstream_attempt': MODEL + ' attempt phase sent | queue_wait_ms inflight inflight_limit image_count roi_count prompt_chars payload_bytes headers_ms first_event_ms http_status mapped_status stop_reason retry_after_s body_issue ' + TOKENS,
     'upstream_retry': MODEL + ' attempt reason retry_after_kind | retry_after_s backoff_s remaining_s',
-    'upstream_call': MODEL + ' attempts sent_count total_queue_wait_ms final_outcome recovered | cancel_phase',
+    'upstream_call': MODEL + ' attempts sent_count total_queue_wait_ms final_outcome recovered | cancel_phase backoff_ms ' + ' '.join(ATTEMPT_KEYS),
     'schema_validation_failed': 'schema_name reason | error_count field_errors',
     'schema_adjusted': 'schema_name reason',
 }
@@ -190,10 +197,11 @@ EVENT_ENUM = {
         'cleanup_event': 'pending pages workbooks orphan temporary backup publish delete prune restore',
     },
 }
-BOOL = set("""truncated recovered sent cache_hit critic_executed manual_review graphic_risk future_cancelled
+BOOL = set("""usage_partial truncated recovered sent cache_hit critic_executed manual_review graphic_risk future_cancelled
     signal_set direct_attempted research missing_context wal gpt_configured gemini_configured
     search_configured auth_configured internal_configured""".split())
-NESTED = {'timings_ms': set('queue extract rules search audit build publish total'.split()),
+NESTED = {**dict.fromkeys(LEDGERS, USAGE_KEYS),
+          'timings_ms': set('queue extract rules search audit build publish total'.split()),
           'finding_counts': {'info', 'warning', 'blocker'}, 'recovery_counts': STATUSES}
 FIELDS = set('key endpoint model api_key auth category spec brand colorOrCode unit netQty cutQty unitPrice customerSupplied note drawingQty sourceTag style name points desc title lengthMm bomItems laborItems questions techRequirements manualReview materialIndex verified priceRange sourcePlatform sourceUrl unitConversionNote rejectReason severity targetType targetIndex issue evidence suggestion suggestedPrice suggestedQty patches overallVerdict summary findings marketPrices originalIndex priceEdited rate rateEdited unitEdited expectedRevision quantity materials labor previousIndex jobId projectId op evidenceId reason proposals riskReasons coverage bindings items report initial version applied rejected [] other'.split())
 TYPES = set("""missing extra_forbidden value_error literal_error string_type bool_type int_type float_type
@@ -247,6 +255,7 @@ stream_error strict_schema strip_json_fence submit submit_bom_job submit_job sub
 table_evidence too_large transition try_direct_bom unique_object unsafe upload_bom_project_item
 upload_project_item upload_project_item_locked user_bom valid_slot validate validate_response wait_for_idle
 warn wire_features wires_match workbook_path write_page_context write_rates
+usage attempt_usage begin_call record_call add_call map_queued invoke
 _execute_model _request_model validate_response render_locked observed _validate_response _render_pages
 """.split())
 
@@ -409,6 +418,7 @@ class Context:
     revision_reason: str = None
     current_revision: int = None
     rules_ms: int = 0
+    work: object = None
 
 
 _context = contextvars.ContextVar('ai_quote_observation', default=Context())
@@ -471,12 +481,13 @@ def encode(event, ctx, outcome, error_code, level, elapsed_ms, fields):
         (row if key in OPTIONAL else data)[key] = value
     if not validate(row):
         raise ValueError
-    for _ in range(2):
+    for trim in (('where', 'field_errors', 'reason_codes', 'reject_codes'), LEDGERS[1:], ()):
         raw = (json.dumps(row, separators=(',', ':'), allow_nan=False) + '\n').encode()
         if len(raw) <= MAX_LINE:
             return raw
-        for key in ('where', 'field_errors', 'reason_codes', 'reject_codes'):
-            data.pop(key, None)
+        for key in trim:
+            if data.pop(key, None) is not None and key in LEDGERS:
+                data['usage_partial'] = True
         data['truncated'] = True
     raise ValueError
 
@@ -945,6 +956,31 @@ def result_fields(result, path):
                 c_grade_ratio=evidence.get('cGradeCostRatio'))
 
 
+def attempt_usage(metrics, outcome, code):
+    """Use identical accounting for live attempts and historical v1 events."""
+    connected = code == 'model_connect_timeout'
+    values = dict(connect_timeouts=int(connected))
+    if 'input_tokens' in metrics or 'output_tokens' in metrics:
+        values.update(usage_attempts=1)
+        values.update((k, metrics[k]) for k in TOKEN_KEYS if k in metrics)
+    elif not connected and (outcome == 'ok' or metrics.get('phase') in ('headers', 'stream', 'body', 'decode')
+                            or 'http_status' in metrics):
+        values['missing_usage_attempts'] = 1
+    return values
+
+
+def begin_call():
+    ctx = capture_context()
+    if ctx.work and ctx.job_id:
+        ctx.work.begin_call(ctx.job_id, ctx.request_id)
+
+
+def record_call(channel, summary):
+    ctx = capture_context()
+    if ctx.work and ctx.job_id:
+        ctx.work.add_call(ctx.job_id, channel, summary, parent=ctx.project_id, request_id=ctx.request_id)
+
+
 class Work:
     """Per-store scheduling ledger. Only immutable Context instances cross executor boundaries."""
     def __init__(self):
@@ -963,7 +999,7 @@ class Work:
         start = clock()
         with self.lock:
             self.active[key] = dict(ctx=ctx, scope=scope, start=start, changed=start, stage='queued',
-                                    times={}, data=data)
+                                    times={}, data=data, pending=0)
         emit('work_queued', scope=scope, context=ctx)
 
     def started(self, key):
@@ -1002,6 +1038,32 @@ class Work:
                 item['data'].update(fields, roi_count=ctx.roi_count)
                 item['times']['rules'] = ctx.rules_ms
 
+    def begin_call(self, key, request_id):
+        with self.lock:
+            item = self.active.get(key)
+            if item and item['ctx'].request_id == request_id:
+                item['pending'] += 1
+
+    def add_call(self, key, channel, summary, *, parent=None, request_id=None):
+        values = {k: v for k, v in summary.items() if k in USAGE_KEYS and integer(v)}
+        values.update(calls=1, model_elapsed_ms=summary.get('elapsed_ms', 0))
+        with self.lock:
+            item = self.active.get(key)
+            if not item:
+                project = self.active.get(parent)
+                if project and (request_id is None or project['ctx'].request_id == request_id):
+                    project['data']['usage_partial'] = True
+                return
+            if request_id is not None and item['ctx'].request_id != request_id:
+                return
+            item['pending'] = max(0, item['pending'] - 1)
+            data = item['data']
+            data.setdefault('usage', Counter()).update(values)
+            if channel in CHANNELS:
+                data.setdefault(channel + '_usage', Counter()).update(values)
+            if values.get('missing_usage_attempts'):
+                data['usage_partial'] = True
+
     def forget(self, key):
         with self.lock:
             self.active.pop(key, None)
@@ -1010,19 +1072,35 @@ class Work:
                cancel=None, error=None, failed_stage=None, **data):
         ctx = capture_context()
         with self.lock:
-            item = self.active.pop(key, None)
+            item = self.active.get(key)
+            if item and ctx.work is self and ctx.request_id != item['ctx'].request_id:
+                return
             if item:
+                self.active.pop(key)
                 ctx = item['ctx']
                 data = {**item['data'], **data}
                 data['timings_ms'] = dict(item['times'], total=ms(item['start']))
-                if parent in self.active:
+                if item['pending'] or (project and any(
+                        child['ctx'].project_id == key and child['ctx'].request_id == ctx.request_id
+                        for child in self.active.values())):
+                    data['usage_partial'] = True
+                if 'usage' in data:
+                    data.setdefault('usage_partial', False)
+                if parent in self.active and self.active[parent]['ctx'].request_id == ctx.request_id:
                     totals = self.active[parent]['data']
+                    for field in LEDGERS:
+                        if field in data:
+                            totals.setdefault(field, Counter()).update(data[field])
+                    if data.get('usage_partial'):
+                        totals['usage_partial'] = True
                     totals['critic_count'] += int(bool(data.get('critic_executed')))
                     totals['critic_failures'] += int(data.get('audit_status') == 'failed')
                     totals['cache_hits'] += int(bool(data.get('cache_hit')))
                     totals['fast_paths'] += int(data.get('path') == 'direct')
-            elif cancel or origin != 'run':
+            elif origin != 'run':
                 ctx = replace(ctx, request_id=None)
+            else:
+                return
         outcome = {'completed': 'ok', 'cancelled': 'cancelled', 'partial_failed': 'degraded'}.get(status, 'failed')
         if outcome == 'degraded':
             code = code or 'project_partial'

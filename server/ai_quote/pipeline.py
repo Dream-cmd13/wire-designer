@@ -46,9 +46,10 @@ MAX_PAGES = 6
 REASONING_EFFORTS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
 DEFAULT_REASONING_EFFORT = 'high'
 DEFAULT_MAX_OUTPUT_TOKENS = 24000
-MODEL_TIMEOUT = httpx.Timeout(connect=30.0, read=180.0, write=60.0, pool=30.0)
+MODEL_TIMEOUT = httpx.Timeout(connect=15.0, read=180.0, write=60.0, pool=30.0)
 MODEL_TOTAL_TIMEOUT_SECONDS = 480.0
 MODEL_MAX_RETRIES = 1
+MODEL_CONNECT_MAX_RETRIES = 3
 MODEL_RETRY_BACKOFF_SECONDS = 1.5
 RETRYABLE_HTTP_STATUSES = (408, 429, 502, 503, 504, 524)
 MAX_STREAM_TEXT_CHARS = 2 * 1024 * 1024
@@ -352,16 +353,24 @@ def observe_response(metrics, response, sent_at):
         metrics['payload_bytes'] = int(length)
 
 
-def usage(metrics, message):
-    if not isinstance(message, dict):
+def usage(metrics, payload):
+    if not isinstance(payload, dict):
         return
-    tokens = message.get('usage')
-    if isinstance(tokens, dict):
-        for key in ('input_tokens', 'output_tokens'):
+    for message in (payload.get('response'), payload.get('message'), payload):
+        if not isinstance(message, dict):
+            continue
+        if 'stop_reason' in message or 'status' in message:
+            metrics['stop_reason'] = message.get('stop_reason') or message.get('status')
+        tokens = message.get('usage')
+        if not isinstance(tokens, dict):
+            continue
+        for key in ('input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'):
             if obs.integer(tokens.get(key)):
                 metrics[key] = tokens[key]
-    if 'stop_reason' in message or 'status' in message:
-        metrics['stop_reason'] = message.get('stop_reason') or message.get('status')
+        for source, key in (('input_tokens_details', 'cached_tokens'), ('output_tokens_details', 'reasoning_tokens')):
+            detail = tokens.get(source)
+            if isinstance(detail, dict) and obs.integer(detail.get(key)):
+                metrics[key] = detail[key]
 
 
 def retry_after_seconds(header, metrics=None):
@@ -385,9 +394,11 @@ def retry_after_seconds(header, metrics=None):
 def call_model_json(channel, reasoning_effort, instructions, user_text, images, schema, schema_name,
                     max_tokens=DEFAULT_MAX_OUTPUT_TOKENS, cancel_event=None):
     start = obs.clock()
-    final = dict(attempts=0, sent_count=0, total_queue_wait_ms=0)
+    final = dict(attempts=0, sent_count=0, total_queue_wait_ms=0, backoff_ms=0,
+                 usage_attempts=0, missing_usage_attempts=0, connect_timeouts=0)
     common = dict(channel=channel.key, effort=reasoning_effort, schema_name=schema_name)
     with obs.bind_context(call_id=obs.capture_context().call_id or obs.new_id(), schema_name=schema_name):
+        obs.safe(obs.begin_call)
         outcome, code = 'failed', 'model_prepare'
         try:
             result = _execute_model(channel, reasoning_effort, instructions, user_text, images, schema,
@@ -404,7 +415,10 @@ def call_model_json(channel, reasoning_effort, instructions, user_text, images, 
         finally:
             if outcome != 'cancelled':
                 final.pop('cancel_phase', None)
-            obs.emit('upstream_call', outcome, error_code=code, start=start, final_outcome=outcome,
+            elapsed = obs.ms(start)
+            obs.safe(lambda: obs.record_call(channel.key, dict(final, elapsed_ms=elapsed,
+                                                               queue_wait_ms=final['total_queue_wait_ms'])))
+            obs.emit('upstream_call', outcome, error_code=code, elapsed_ms=elapsed, final_outcome=outcome,
                      recovered=outcome == 'ok' and final['attempts'] > 1, **common, **final)
 
 
@@ -440,7 +454,8 @@ def _execute_model(channel, reasoning_effort, instructions, user_text, images, s
             'text': {'format': {'type': 'json_schema', 'name': schema_name, 'strict': True, 'schema': strict_schema(schema)}},
         }
     deadline = time.monotonic() + MODEL_TOTAL_TIMEOUT_SECONDS
-    for attempt in range(MODEL_MAX_RETRIES + 1):
+    connect_retries = normal_retries = 0
+    for attempt in range(1 + MODEL_MAX_RETRIES + MODEL_CONNECT_MAX_RETRIES):
         start = obs.clock()
         metrics = dict(attempt=attempt+1, sent=False, phase='prepare',
                        roi_count=obs.capture_context().roi_count, image_count=obs.safe(lambda: len(images)),
@@ -551,6 +566,8 @@ def _execute_model(channel, reasoning_effort, instructions, user_text, images, s
                 metrics['queue_wait_ms'] = obs.ms(queued)
             final['total_queue_wait_ms'] += metrics.get('queue_wait_ms', 0)
             final['sent_count'] += int(metrics['sent'])
+            for key, value in obs.attempt_usage(metrics, outcome, code).items():
+                final[key] = final.get(key, 0) + value
             obs.emit('upstream_attempt', outcome, start=start, error_code=code, error=cause,
                      mapped_status=getattr(locals().get('failure'), 'status', None) if cause else None,
                      **common, **metrics)
@@ -559,12 +576,17 @@ def _execute_model(channel, reasoning_effort, instructions, user_text, images, s
         decision = 'cancelled'
         try:
             check_cancelled(cancel_event)
-            if not retryable or attempt == MODEL_MAX_RETRIES:
+            connect = isinstance(cause, httpx.ConnectTimeout)
+            exhausted = (connect_retries >= MODEL_CONNECT_MAX_RETRIES if connect
+                         else normal_retries >= MODEL_MAX_RETRIES)
+            if not retryable or exhausted:
                 decision = 'non_retryable' if not retryable else 'max_retries'
                 raise failure from None
             delay = MODEL_RETRY_BACKOFF_SECONDS
-            if upstream_status == 429:
-                base = delay * 2**attempt
+            if connect:
+                delay = delay * 2**connect_retries + random.uniform(0.0, 1.0)
+            elif upstream_status == 429:
+                base = delay * 2**normal_retries
                 delay = max(retry_after, base) + random.uniform(0, min(.5, base/4))
                 if delay > 15:
                     decision = 'delay_limit'
@@ -583,10 +605,18 @@ def _execute_model(channel, reasoning_effort, instructions, user_text, images, s
             obs.emit('upstream_retry', 'cancelled' if decision == 'cancelled' else 'degraded',
                      reason=decision, error_code=code, **retry, **common)
         final['cancel_phase'] = 'backoff'
-        if cancel_event is None:
-            time.sleep(delay)
+        if connect:
+            connect_retries += 1
         else:
-            cancel_event.wait(delay)
+            normal_retries += 1
+        waiting = obs.clock()
+        try:
+            if cancel_event is None:
+                time.sleep(delay)
+            else:
+                cancel_event.wait(delay)
+        finally:
+            final['backoff_ms'] += obs.ms(waiting)
         check_cancelled(cancel_event)
 
 
@@ -666,7 +696,10 @@ async def http_status_error(response, channel, started, deadline, cancel_event, 
         prefix.clear()
     check_deadline(deadline)
     try:
-        identifiers = error_identifiers(json.loads(prefix))
+        payload = json.loads(prefix)
+        if metrics is not None:
+            obs.safe(lambda: usage(metrics, payload))
+        identifiers = error_identifiers(payload)
     except (ValueError, RecursionError):
         identifiers = []
     status = response.status_code
@@ -764,7 +797,7 @@ async def read_model_stream(response, channel, started, deadline, cancel_event=N
         if metrics is not None:
             if 'first_event_ms' not in metrics:
                 metrics['first_event_ms'] = obs.ms(sent_at)
-            obs.safe(lambda: usage(metrics, event.get('response') or event.get('message') or event))
+            obs.safe(lambda: usage(metrics, event))
         if not isinstance(event, dict):
             raise ValueError
         event_type = event.get('type')

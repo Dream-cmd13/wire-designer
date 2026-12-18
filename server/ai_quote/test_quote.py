@@ -6,7 +6,8 @@ import os
 import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import BoundedSemaphore, Event
+from concurrent.futures import ThreadPoolExecutor
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
@@ -1283,6 +1284,86 @@ class QuoteTest(TestCase):
             with self.subTest(key=key):
                 self.assertEqual(self.complete(modelKey=key).status_code, 400)
         self.model.assert_not_called()
+
+    def test_connect_retry_limits_and_independent_delays(self):
+        self.assertEqual(pipeline.MODEL_TIMEOUT.as_dict(),
+                         dict(connect=15.0, read=180.0, write=60.0, pool=30.0))
+        channel = pipeline.load_channel('gpt')
+        args = (channel, 'high', 'i', 't', [], {}, 'harness')
+        for faults, delays, recover in (
+                (['connect'] * 2, [1.75, 3.25], True),
+                (['connect'] * 4, [1.75, 3.25, 6.25], False),
+                (['connect', 'connect', 'read', 'read'], [1.75, 3.25, 1.5], False),
+                (['connect', 'connect', 429], [1.75, 3.25, 1.75], True),
+                ([503, 'connect', 'connect', 'connect'], [1.5, 1.75, 3.25, 6.25], True)):
+            with (self.subTest(faults=faults), self.assertLogs(pipeline.logger, 'WARNING'),
+                  patch.object(pipeline, 'MODEL_RETRY_BACKOFF_SECONDS', 1.5),
+                  patch.object(pipeline.random, 'uniform', return_value=.25),
+                  patch.object(pipeline.time, 'sleep') as sleep):
+                self.model.reset_mock()
+                responses = [httpx.ConnectTimeout('') if x == 'connect' else
+                             httpx.ReadTimeout('') if x == 'read' else httpx.Response(x) for x in faults]
+                self.model.side_effect = [*responses, sse(self.model_events('gpt'))]
+                if recover:
+                    self.assertEqual(json.loads(pipeline.call_model_json(*args)), self.result)
+                else:
+                    with self.assertRaises(pipeline.QuoteError) as failure:
+                        pipeline.call_model_json(*args)
+                    self.assertEqual(failure.exception.status, 504)
+                self.assertEqual(self.model.call_count, len(delays) + 1)
+                self.assertEqual([call.args[0] for call in sleep.call_args_list], delays)
+
+    def test_connect_backoff_and_stagger_cancel_without_permit(self):
+        permit = BoundedSemaphore(1)
+        signal, waiting = Event(), Event()
+        cancel = Mock(wraps=signal)
+
+        def wait(delay):
+            waiting.set()
+            return signal.wait(5)
+
+        cancel.wait.side_effect = wait
+        self.model.side_effect = [httpx.ConnectTimeout('')]
+        self.store.project_concurrency = 4
+        rows = [dict(id=str(i), status='queued') for i in range(2)]
+        with (patch.object(pipeline, 'UPSTREAM', permit), self.assertLogs(pipeline.logger, 'WARNING'),
+              patch.object(pipeline, 'MODEL_RETRY_BACKOFF_SECONDS', 60),
+              ThreadPoolExecutor(2) as pool):
+            future = pool.submit(pipeline.call_model_json, pipeline.load_channel('gpt'), 'high',
+                                 'i', 't', [], {}, 'harness', cancel_event=cancel)
+            for phase in ('backoff', 'stagger'):
+                if phase == 'stagger':
+                    waiting.clear()
+                    signal.clear()
+                    worker = Mock()
+                    results = self.store.map_queued(pool, rows, worker, cancel)
+                    next(results)
+                try:
+                    self.assertTrue(waiting.wait(2))
+                    self.assertTrue(permit.acquire(blocking=False))
+                    permit.release()
+                finally:
+                    signal.set()
+                with self.assertRaises(pipeline.JobCancelled):
+                    future.result(timeout=2) if phase == 'backoff' else next(results)
+            worker.assert_called_once_with(rows[0])
+            self.model.assert_called_once()
+
+    def test_stagger_only_first_queued_batch(self):
+        rows = [dict(id=str(i), status='queued') for i in range(6)]
+        rows[1]['status'] = 'completed'
+        self.store.project_concurrency = 4
+        cancel = Mock(wraps=Event())
+        cancel.wait.return_value = False
+        with ThreadPoolExecutor(4) as pool:
+            result = list(self.store.map_queued(pool, rows, lambda row: row['id'], cancel))
+            self.assertEqual(result, ['0', '2', '3', '4', '5'])
+            self.assertEqual(sorted(round(c.args[0], 2) for c in cancel.wait.call_args_list), [.35, .7, 1.05])
+            cancel.wait.reset_mock()
+            list(self.store.map_queued(pool, rows[:1], lambda row: row, cancel))
+            self.store.project_concurrency = 1
+            list(self.store.map_queued(pool, rows, lambda row: row, cancel))
+            cancel.wait.assert_not_called()
 
     def test_transient_network_failures_retry_and_invalid_payload_does_not(self):
         for key in ('gemini', 'gpt'):

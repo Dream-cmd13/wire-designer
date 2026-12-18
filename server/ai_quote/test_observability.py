@@ -300,6 +300,8 @@ class ConcurrencyAndCancelTest(BaseObsTest):
         reset_store(store)
 
         def fake_model(channel, effort, instructions, text, images, schema, *, schema_name, cancel_event):
+            ctx = obs.capture_context()
+            obs.record_call(channel.key, dict(input_tokens=11 if ctx.project_id == p1 else 31))
             time.sleep(0.02)
             return json.dumps(valid_bom_payload() if schema_name == 'harness_bom' else valid_bom_audit())
 
@@ -335,6 +337,12 @@ class ConcurrencyAndCancelTest(BaseObsTest):
         finished_projects = self.read_events(event='project_finished')
         self.assertEqual({e['project_id'] for e in finished_projects}, {p1, p2})
         self.assertNotEqual(finished_projects[0]['actor'], finished_projects[1]['actor'])
+        for project in finished_projects:
+            pid = project['project_id']
+            usage = project['data']['usage']
+            self.assertEqual(usage['input_tokens'], usage['calls'] * (11 if pid == p1 else 31))
+            self.assertEqual(usage['calls'], sum(by_job[j]['data'].get('usage', {}).get('calls', 0)
+                                                for j in items[pid]))
 
     def test_upstream_semaphore_inflight_cap_and_cleanup_on_cancel_and_timeout(self):
         sink = obs.acquire(self.root, True)
@@ -545,6 +553,124 @@ class ModelAndSchemaTest(BaseObsTest):
         self.assertTrue(pyd)
         self.assertNotIn('secretDynamicKey', json.dumps(pyd))
         self.assertTrue(self.read_events(event='critic_degraded'))
+
+
+class UsageLedgerTest(BaseObsTest):
+    def setUp(self):
+        super().setUp()
+        self.sink = obs.acquire(self.root, True)
+        self.addCleanup(obs.release, self.sink)
+        self.work = obs.Work()
+        self.enterContext(patch.object(pipeline, 'MODEL_RETRY_BACKOFF_SECONDS', 0))
+        self.enterContext(patch.object(pipeline.random, 'uniform', return_value=0))
+
+    def queue(self, project, job):
+        ctx = obs.Context(self.sink, request_id=obs.new_id(), project_id=project, work=self.work)
+        self.work.queue(ctx, 'project', dict(id=project, item_count=1), 1)
+        with obs.bind_context(ctx, job_id=job) as child:
+            self.work.queue(child, 'item', dict(id=job, page_count=1, model_key='gemini',
+                                                reasoning_effort='high', analysis_depth='deep'))
+            return child
+
+    def call(self, channel, *responses):
+        sequence = iter(responses)
+
+        def transport(request):
+            response = next(sequence)
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+        with patch.object(httpx, 'AsyncClient', side_effect=lambda **kw: REAL_ASYNC_CLIENT(
+                transport=httpx.MockTransport(transport), **kw)):
+            return pipeline.call_model_json(pipeline.load_channel(channel), 'high', 'i', 't', [], {}, 'harness')
+
+    def test_stream_and_json_usage_across_retries_and_terminals(self):
+        project, job = 'a' * 32, 'b' * 32
+        ctx = self.queue(project, job)
+        gemini = gemini_events({})
+        gemini[0]['message']['usage'].update(cache_read_input_tokens=23, cache_creation_input_tokens=9)
+        gemini[2]['usage'].update(input_tokens=-1, cache_read_input_tokens=True)
+        gpt = gpt_events({})
+        gpt[0]['response']['usage'].update(input_tokens_details=dict(cached_tokens=60),
+                                           output_tokens_details=dict(reasoning_tokens=8))
+        headers = {'content-type': 'text/event-stream'}
+        with obs.bind_context(ctx), self.assertLogs(pipeline.logger, 'WARNING'):
+            self.call('gemini', httpx.ConnectTimeout(''), httpx.Response(200, headers=headers,
+                      content=sse_bytes(gemini[:1])), httpx.Response(200, headers=headers, content=sse_bytes(gemini)))
+            self.call('gpt', httpx.Response(503), httpx.Response(200, headers=headers, content=sse_bytes(gpt)))
+            self.call('gpt', httpx.Response(200, json=gpt[0]['response']))
+            self.work.finish(job, 'completed', parent=project)
+            self.work.finish(project, 'completed', project=True)
+        self.sink.flush()
+        attempts = self.read_events(event='upstream_attempt')
+        self.assertEqual(len(attempts), 6)
+        self.assertEqual(attempts[2]['data']['output_tokens'], 30)
+        calls = self.read_events(event='upstream_call')
+        self.assertEqual(len(calls), 3)
+        first = calls[0]['data']
+        self.assertEqual((first['input_tokens'], first['output_tokens'], first['cache_read_input_tokens'],
+                          first['cache_creation_input_tokens']), (160, 40, 46, 18))
+        self.assertEqual((first['usage_attempts'], first['missing_usage_attempts'], first['connect_timeouts']),
+                         (2, 0, 1))
+        self.assertEqual(calls[1]['data']['missing_usage_attempts'], 1)
+        for row in calls[1:]:
+            self.assertEqual((row['data']['cached_tokens'], row['data']['reasoning_tokens']), (60, 8))
+        for event in ('job_finished', 'project_finished'):
+            terminal, = self.read_events(event=event)
+            data = terminal['data']
+            self.assertTrue(data['usage_partial'])
+            self.assertEqual(data['usage'], dict(calls=3, attempts=6, usage_attempts=4, missing_usage_attempts=1,
+                connect_timeouts=1, input_tokens=400, output_tokens=130, cache_creation_input_tokens=18,
+                cache_read_input_tokens=46, cached_tokens=120, reasoning_tokens=16,
+                model_elapsed_ms=sum(c['elapsed_ms'] for c in calls),
+                queue_wait_ms=sum(c['data']['total_queue_wait_ms'] for c in calls),
+                backoff_ms=sum(c['data']['backoff_ms'] for c in calls)))
+            self.assertEqual(data['gemini_usage']['calls'], 1)
+            self.assertEqual(data['gpt_usage']['calls'], 2)
+
+    def test_cancel_late_calls_and_retry_isolation(self):
+        pid, jid = '1' * 32, '2' * 32
+        old = self.queue(pid, jid)
+        with obs.bind_context(old):
+            obs.begin_call()
+        self.work.finish(jid, 'cancelled', parent=pid, cancel=obs.new_id())
+        self.work.finish(jid, 'cancelled', parent=pid, cancel=obs.new_id())
+        self.work.finish(pid, 'cancelled', project=True)
+        self.work.finish(pid, 'cancelled', project=True)
+        retry = self.queue(pid, jid)
+        with obs.bind_context(old):
+            obs.record_call('gemini', dict(input_tokens=999))
+            self.work.finish(jid, 'failed', parent=pid)
+        with obs.bind_context(retry):
+            obs.record_call('gpt', dict(input_tokens=7))
+            self.work.finish(jid, 'completed', parent=pid)
+            self.work.finish(pid, 'completed', project=True)
+        self.sink.flush()
+        for event in ('job_finished', 'project_finished'):
+            cancelled, completed = self.read_events(event=event)
+            self.assertTrue(cancelled['data']['usage_partial'])
+            self.assertNotIn('usage', cancelled['data'])
+            self.assertFalse(completed['data']['usage_partial'])
+            self.assertEqual(completed['data']['usage']['input_tokens'], 7)
+            self.assertNotIn('gemini_usage', completed['data'])
+
+    def test_terminal_whitelist_and_line_limit(self):
+        usage = dict.fromkeys(obs.USAGE_KEYS, 2**63 - 1)
+        fields = dict(scope='project', origin='run', status='completed', usage=usage, gemini_usage=usage,
+                      gpt_usage=usage, usage_partial=False, timings_ms=dict.fromkeys(obs.NESTED['timings_ms'], 10))
+        ctx = obs.Context(self.sink, project_id='a' * 32, request_id=obs.new_id(), job_kind='bom')
+        raw = obs.encode('project_finished', ctx, 'ok', None, 'INFO', 10, fields)
+        self.assertLessEqual(len(raw), 4096)
+        row = json.loads(raw)
+        self.assertTrue(obs.validate(row))
+        self.assertEqual(row['data']['usage'], usage)
+        for invalid in ({'price': 3}, {'input_tokens': False}, {'calls': -1}, {'cached_tokens': TOKEN}):
+            fields['usage'] = invalid
+            self.assertFalse(obs.validate(dict(row, data=fields)))
+            clean = obs.encode('project_finished', ctx, 'ok', None, 'INFO', 10, fields)
+            self.assertNotIn('usage', json.loads(clean)['data'])
+            self.assertNotIn(TOKEN.encode(), clean)
 
 
 class PipelineAndStorageTest(BaseObsTest):
@@ -790,6 +916,113 @@ class DiagCliTest(BaseObsTest):
         bad_arg = self.run_diag('trace', '--request', 'BAD_SECRET_ARG_VALUE')
         self.assertEqual(bad_arg.returncode, 2)
         self.assertNotIn('BAD_SECRET_ARG_VALUE', bad_arg.stdout + bad_arg.stderr)
+
+    def test_usage_window_project_snapshots_and_trace_before_truncation(self):
+        pid, jid = 'a' * 32, 'b' * 32
+        old, new = '1' * 16, '2' * 16
+        path = self.root / 'logs' / 'events.jsonl'
+        path.parent.mkdir(exist_ok=True)
+        model = dict(channel='gpt', schema_name='harness_bom', effort='high')
+        with path.open('wb') as stream:
+            def write(event, elapsed=None, outcome='ok', code=None, **fields):
+                stream.write(obs.encode(event, ctx, outcome, code, 'INFO', elapsed, fields))
+
+            ctx = obs.Context(project_id=pid, request_id=old, job_kind='bom', job_id=jid)
+            write('upstream_attempt', 15, 'failed', 'model_connect_timeout', attempt=1, sent=True,
+                  phase='connect', **model)
+            write('upstream_attempt', 26, attempt=2, sent=True, phase='stream', input_tokens=80, output_tokens=25,
+                  first_event_ms=10, queue_wait_ms=8, **model)
+            write('upstream_call', 50, attempts=2, sent_count=2, total_queue_wait_ms=9, recovered=True,
+                  final_outcome='ok', **model)
+            write('job_finished', status='completed', scope='item', origin='run')
+            ctx = obs.Context(project_id=pid, request_id=old)
+            write('project_finished', status='partial_failed', scope='project', origin='run',
+                  timings_ms=dict(total=77))
+            ctx = obs.Context(project_id=pid, request_id=new, job_kind='bom', job_id=jid)
+            write('upstream_attempt', 20, 'failed', 'model_http_503', attempt=1, sent=True, phase='headers', **model)
+            write('upstream_attempt', 30, attempt=2, sent=True, phase='stream', input_tokens=30, output_tokens=10,
+                  cached_tokens=8, reasoning_tokens=4, first_event_ms=18, **model)
+            write('upstream_call', 70, attempts=2, sent_count=2, total_queue_wait_ms=3, recovered=True,
+                  final_outcome='ok', backoff_ms=17, input_tokens=30, output_tokens=10, **model)
+            write('job_finished', status='failed', scope='item', origin='run', usage=dict(input_tokens=30))
+            ctx = obs.Context(project_id=pid, request_id=new)
+            write('project_finished', status='failed', scope='project', origin='run', timings_ms=dict(total=81),
+                  usage=dict(input_tokens=95, model_elapsed_ms=100), gpt_usage=dict(input_tokens=95))
+            for _ in range(210):
+                write('work_started', outcome=None, scope='item', queue_ms=1)
+
+        with patch.dict(os.environ):
+            os.environ.pop('AI_QUOTE_DIAG_PRICING_JSON', None)
+            summary = json.loads(self.run_diag('summary').stdout)['result']
+        self.assertEqual(summary['estimated_cost'], dict(enabled=False, amount=None, currency=None,
+                                                        pricing_version=None, by_channel={}, partial=False))
+        model = summary['models']['gpt/harness_bom']
+        self.assertEqual((model['attempts'], model['calls'], model['input_tokens'], model['output_tokens'],
+                          model['usage_attempts'], model['missing_usage_attempts'], model['connect_timeouts']),
+                         (4, 2, 110, 35, 2, 1, 1))
+        self.assertEqual((model['call_elapsed_ms'], model['queue_wait_ms'], model['backoff_ms']), (120, 12, 17))
+        timing = summary['timings_ms']['upstream_attempt/first_event']
+        self.assertEqual((timing['sum_ms'], timing['mean_ms'], timing['min_ms'], timing['max_ms']), (28, 14, 10, 18))
+        self.assertEqual(summary['totals']['project_wall_ms_sum'], 158)
+        recent, previous = summary['projects']
+        self.assertEqual((recent['request_id'], recent['from_terminal'], recent['usage']['input_tokens']),
+                         (new, True, 95))
+        self.assertEqual((previous['request_id'], previous['from_terminal'], previous['usage']['input_tokens'],
+                          previous['model_elapsed_ms'], previous['usage_partial']), (old, False, 80, 50, True))
+        trace = json.loads(self.run_diag('trace', '--project', pid).stdout)['result']
+        self.assertEqual(len(trace['events']), 200)
+        totals = trace['totals']
+        self.assertEqual(totals['events_matched'], 220)
+        self.assertEqual(totals['usage'], summary['totals']['usage'])
+        self.assertEqual((totals['by_channel']['gpt']['input_tokens'], totals['completed_jobs'],
+                          totals['failed_jobs'], totals['wall_ms'], totals['backoff_ms']), (110, 1, 1, 158, 17))
+        self.assertTrue(totals['usage_partial'])
+        signals = json.loads(self.run_diag('health').stdout)['result']['signals']
+        self.assertEqual((signals['connect_timeouts'], signals['missing_usage_attempts']), (1, 1))
+
+    def test_pricing_exclusive_units_and_fail_closed(self):
+        usage = diag.Usage()
+        usage.channels['gpt'].update(attempts=1, input_tokens=100, output_tokens=30, cached_tokens=20,
+                                     reasoning_tokens=5)
+        prices = dict(input_tokens=2, output_tokens=4, cached_tokens=1, reasoning_tokens=6)
+        config = dict(currency='USD', pricing_version='2026-12-18', by_channel=dict(gpt=prices))
+        path = self.root / 'diag-pricing.json'
+        with patch.dict(os.environ):
+            os.environ.pop('AI_QUOTE_DIAG_PRICING_JSON', None)
+            path.write_text(json.dumps(config), encoding='utf-8')
+            result = diag.estimated_cost(self.root, usage.result())
+            self.assertTrue(result['enabled'])
+            self.assertFalse(result['partial'])
+            self.assertAlmostEqual(result['amount'], 310 / 1_000_000)
+            usage.channels['gemini'].update(attempts=1, input_tokens=10, cache_read_input_tokens=20,
+                                            cache_creation_input_tokens=30)
+            result = diag.estimated_cost(self.root, usage.result())
+            self.assertTrue(result['partial'])
+            self.assertIsNone(result['by_channel']['gemini'])
+            config['by_channel']['gemini'] = dict(input_tokens=2, output_tokens=3, cache_read_input_tokens=1,
+                                                  cache_creation_input_tokens=5)
+            os.environ['AI_QUOTE_DIAG_PRICING_JSON'] = json.dumps(config)
+            usage.total['missing_usage_attempts'] = 1
+            result = diag.estimated_cost(self.root, usage.result())
+            self.assertAlmostEqual(result['amount'], 500 / 1_000_000)
+            self.assertTrue(result['partial'])
+            os.environ.pop('AI_QUOTE_DIAG_PRICING_JSON')
+            for raw in ('{' + TOKEN, json.dumps(config) + ' ' * 16384, json.dumps(dict(config, secret=TOKEN)),
+                        json.dumps(dict(config, pricing_version=TOKEN)), json.dumps(config).replace('2,', '-2,')):
+                path.write_text(raw, encoding='utf-8')
+                result = diag.estimated_cost(self.root, usage.result())
+                self.assertFalse(result['enabled'])
+                self.assertNotIn(TOKEN, json.dumps(result))
+
+    def test_project_limit_and_reused_project_id(self):
+        report = diag.Report(diag.arguments(['summary']))
+        for i in range(35):
+            ctx = obs.Context(project_id='f' * 32, request_id=f'{i:016x}')
+            row = json.loads(obs.encode('project_finished', ctx, 'ok', None, 'INFO', i,
+                                        dict(scope='project', status='completed', origin='run')))
+            report.summary(row, row['event'], row['data'])
+        projects = report.result()['projects']
+        self.assertEqual([p['wall_ms'] for p in projects], list(range(34, 4, -1)))
 
     def test_cli_byte_limit_truncates_cleanly(self):
         logs_dir = self.root / 'big-logs'

@@ -79,7 +79,21 @@ def ratio(num, den):
     return dict(numerator=num, denominator=den, rate=num/den if den else None)
 
 
-def distribution(hist):
+class Timing:
+    def __init__(self):
+        self.hist = Counter()
+        self.total = self.maximum = 0
+        self.minimum = None
+
+    def add(self, value):
+        self.hist[bisect_left(BUCKETS, value)] += 1
+        self.total += value
+        self.minimum = value if self.minimum is None else min(self.minimum, value)
+        self.maximum = max(self.maximum, value)
+
+
+def distribution(timing):
+    hist = timing.hist
     count = sum(hist.values())
 
     def percentile(p):
@@ -91,12 +105,147 @@ def distribution(hist):
         return None
 
     return dict(samples=count, approximate=True, p50=percentile(.5), p95=percentile(.95),
-                overflow=hist[len(BUCKETS)])
+                overflow=hist[len(BUCKETS)], sum_ms=timing.total, mean_ms=timing.total // count,
+                min_ms=timing.minimum, max_ms=timing.maximum)
 
 
 def links(row):
     return {k: value for k in ('job_id', 'project_id', 'request_id', 'call_id', 'cancel_request_id')
             if (value := row.get(k, row['data'].get(k)))}
+
+
+def usage_counts():
+    return Counter(dict.fromkeys(sorted(obs.USAGE_KEYS), 0))
+
+
+class Usage:
+    """Attempts own tokens. Calls own elapsed time, queue wait and backoff."""
+    def __init__(self):
+        self.total = usage_counts()
+        self.channels = {name: usage_counts() for name in sorted(obs.CHANNELS)}
+        self.expected = 0
+        self.partial = False
+
+    def add(self, row):
+        data = row['data']
+        if row['event'] == 'upstream_attempt':
+            delta = obs.attempt_usage(data, row['outcome'], row.get('error_code'))
+            delta['attempts'] = 1
+        elif row['event'] == 'upstream_call':
+            delta = dict(calls=1, model_elapsed_ms=row.get('elapsed_ms', 0),
+                         queue_wait_ms=data['total_queue_wait_ms'], backoff_ms=data.get('backoff_ms', 0))
+            self.expected += data['attempts']
+        else:
+            self.partial |= data.get('usage_partial', False)
+            return
+        self.total.update(delta)
+        channel = data['channel']
+        if channel not in self.channels:
+            self.channels[channel] = usage_counts()
+        self.channels[channel].update(delta)
+        return delta
+
+    def result(self):
+        return dict(usage=self.total, by_channel=self.channels,
+                    model_elapsed_ms=self.total['model_elapsed_ms'], queue_wait_ms=self.total['queue_wait_ms'],
+                    backoff_ms=self.total['backoff_ms'], connect_timeouts=self.total['connect_timeouts'],
+                    usage_partial=bool(self.partial or self.total['missing_usage_attempts']
+                                       or self.expected != self.total['attempts']))
+
+
+def wall_ms(row):
+    return row['data'].get('timings_ms', {}).get('total', row.get('elapsed_ms'))
+
+
+class Project:
+    def __init__(self):
+        self.latest = ()
+        self.queued = False
+        self.terminal = None
+        self.usage = Usage()
+
+    def add(self, row, order):
+        self.latest = max(order, self.latest)
+        if row['event'] == 'project_finished':
+            self.terminal = row
+        elif row['event'] == 'work_queued' and row['data']['scope'] == 'project':
+            self.queued = True
+        self.usage.add(row)
+
+    def result(self, incomplete):
+        row = self.terminal
+        data = row['data']
+        if 'usage' in data:
+            total = data['usage']
+            channels = {k: data[k + '_usage'] for k in sorted(obs.CHANNELS) if k + '_usage' in data}
+            result = dict(usage=total, by_channel=channels, usage_partial=bool(
+                data.get('usage_partial') or total.get('missing_usage_attempts')))
+            for key in ('model_elapsed_ms', 'queue_wait_ms', 'backoff_ms', 'connect_timeouts'):
+                result[key] = total.get(key, 0)
+        else:
+            result = self.usage.result()
+            result['usage_partial'] |= incomplete or not self.queued
+        return dict(**links(row), ts=row['ts'], job_kind=row.get('job_kind'), status=data['status'],
+                    completed_count=data.get('completed_count'), failed_count=data.get('failed_count'),
+                    wall_ms=wall_ms(row), from_terminal='usage' in data, **result)
+
+
+PRICE_LIMIT = 16 * 1024
+
+
+def read_pricing(root):
+    raw = os.getenv('AI_QUOTE_DIAG_PRICING_JSON')
+    if raw is None:
+        path = root / 'diag-pricing.json'
+        obs.check_parents(path)
+        info = obs.check_path(path, private=False)
+        if info.st_size > PRICE_LIMIT:
+            return
+        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+        with os.fdopen(os.open(path, flags), 'rb') as stream:
+            if not os.path.samestat(info, os.fstat(stream.fileno())):
+                return
+            raw = stream.read(PRICE_LIMIT + 1).decode('utf-8')
+    if len(raw) > PRICE_LIMIT or len(raw.encode('utf-8')) > PRICE_LIMIT:
+        return
+    config = json.loads(raw, object_pairs_hook=distinct, parse_constant=invalid)
+    if (not isinstance(config, dict) or config.keys() != {'currency', 'pricing_version', 'by_channel'}
+            or not re.fullmatch('[A-Z]{3}', config['currency'])
+            or not re.fullmatch(r'v?[0-9]{1,8}(?:[.-][0-9]{1,4}){0,3}', config['pricing_version'])):
+        return
+    channels = config['by_channel']
+    if not isinstance(channels, dict) or not channels or not channels.keys() <= obs.CHANNELS:
+        return
+    for prices in channels.values():
+        if (not isinstance(prices, dict)
+                or not {'input_tokens', 'output_tokens'} <= prices.keys() <= set(obs.TOKEN_KEYS)
+                or not all(type(v) in (int, float) and 0 <= v <= 10**12 for v in prices.values())):
+            return
+    return config
+
+
+def estimated_cost(root, totals):
+    config = obs.safe(lambda: read_pricing(root))
+    if not config:
+        return dict(enabled=False, currency=None, pricing_version=None, amount=None, by_channel={}, partial=False)
+    amounts = {}
+    partial = totals['usage_partial']
+    for channel, usage in totals['by_channel'].items():
+        if not usage['attempts'] and not usage['calls']:
+            continue
+        prices = config['by_channel'].get(channel, {})
+        # GPT cached and reasoning tokens are subsets. Gemini cache reads/writes are additive.
+        units = {k: usage[k] for k in obs.TOKEN_KEYS}
+        units['input_tokens'] -= units['cached_tokens']
+        units['output_tokens'] -= units['reasoning_tokens']
+        if not prices or any(n < 0 or (n and k not in prices) for k, n in units.items()):
+            partial = True
+            amounts[channel] = None
+        else:
+            amounts[channel] = sum(units[k] * price for k, price in prices.items()) / 1_000_000
+    known = [value for value in amounts.values() if value is not None]
+    return dict(enabled=True, currency=config['currency'], pricing_version=config['pricing_version'],
+                amount=sum(known) if known or not partial else None, by_channel=amounts, partial=partial)
 
 
 class Report:
@@ -105,7 +254,12 @@ class Report:
         self.trace = []
         self.groups = {}
         self.total = self.other = 0
-        self.hist = defaultdict(Counter)
+        self.hist = defaultdict(Timing)
+        self.usage = Usage()
+        self.projects = {}
+        self.walls = Counter()
+        self.first = self.last = None
+        self.jobs = Counter()
         self.counts = defaultdict(Counter)
         self.models = defaultdict(Counter)
         self.rates = Counter()
@@ -151,6 +305,13 @@ class Report:
             if self.args.identifier == row.get(key) or (key == 'request_id' and
                                                        self.args.identifier == data.get('cancel_request_id')):
                 self.total += 1
+                self.usage.add(row)
+                self.first = min(self.first or ts, ts)
+                self.last = max(self.last or ts, ts)
+                if event == 'job_finished':
+                    self.jobs[data['status']] += 1
+                if event in ('job_finished', 'project_finished') and wall_ms(row) is not None:
+                    self.walls[event] += wall_ms(row)
                 heapq.heappush(self.trace, (ts, row['boot_id'], row['seq'], self.total, row))
                 if len(self.trace) > self.args.limit:
                     heapq.heappop(self.trace)
@@ -177,7 +338,24 @@ class Report:
         if order >= group.get('_order', ()):
             group.update(last_ts=ts, ids=links(row), _order=order)
 
+    def collect_project(self, row):
+        key = row['project_id'], row.get('request_id')
+        order = row['ts'], row['boot_id'], row['seq']
+        if key not in self.projects:
+            if len(self.projects) >= 30:
+                oldest = min(self.projects, key=lambda k: self.projects[k].latest)
+                if order <= self.projects[oldest].latest:
+                    return
+                del self.projects[oldest]
+            self.projects[key] = Project()
+        self.projects[key].add(row, order)
+
     def summary(self, row, event, data):
+        if event == 'project_finished':
+            self.walls[event] += wall_ms(row) or 0
+        if row.get('project_id') and event in ('work_queued', 'upstream_attempt', 'upstream_call',
+                                                'job_finished', 'project_finished'):
+            self.collect_project(row)
         code, kind = row.get('error_code'), row.get('job_kind', 'other')
         if event == 'http_request':
             self.counts['http'][f"{data['action']}/{data['http_status']}"] += 1
@@ -193,14 +371,18 @@ class Report:
                 self.rates['skipped'] += int(not data['critic_executed'])
         elif event in ('upstream_attempt', 'upstream_call'):
             model = self.models[data['channel']+'/'+data['schema_name']]
+            if not model:
+                model.update(dict.fromkeys([*obs.ATTEMPT_KEYS, 'call_elapsed_ms', 'queue_wait_ms', 'backoff_ms'], 0))
+            delta = self.usage.add(row)
+            if 'model_elapsed_ms' in delta:
+                delta['call_elapsed_ms'] = delta.pop('model_elapsed_ms')
+            model.update(delta)
             if event == 'upstream_attempt':
-                model['attempts'] += 1
                 model['sent'] += int(data['sent'])
                 model['failed_attempts'] += int(row['outcome'] == 'failed')
                 if code in ('model_http_429', 'model_sse_rate_limit'):
                     model[code] += 1
             else:
-                model['calls'] += 1
                 model['failed_calls'] += int(row['outcome'] == 'failed')
                 model['recovered'] += int(data['recovered'])
                 if data['sent_count'] >= 2:
@@ -215,12 +397,18 @@ class Report:
         if event == 'quota_rejected' or code == 'search_http_429' or data.get('upstream_status') == 429:
             self.counts['limits'][code or event] += 1
         for key, value in [('elapsed', row.get('elapsed_ms')), ('queue', data.get('queue_ms')),
+                           ('first_event', data.get('first_event_ms')),
                            ('queue_wait', data.get('queue_wait_ms')), ('headers', data.get('headers_ms')),
                            (row.get('stage', 'stage'), data.get('stage_ms')), *data.get('timings_ms', {}).items()]:
             if value is not None:
-                self.hist[event+'/'+key][bisect_left(BUCKETS, value)] += 1
+                self.hist[event+'/'+key].add(value)
 
     def inspect(self, row, event, data):
+        if event == 'upstream_attempt':
+            counts = obs.attempt_usage(data, row['outcome'], row.get('error_code'))
+            for key in ('connect_timeouts', 'missing_usage_attempts'):
+                if counts.get(key):
+                    self.health[key] += counts[key]
         if event in ('service_boot', 'service_init'):
             if event not in self.latest or row['ts'] > self.latest[event]['ts']:
                 self.latest[event] = dict(ts=row['ts'], boot_id=row['boot_id'], data=data)
@@ -237,10 +425,20 @@ class Report:
 
     def result(self):
         args = self.args
+        incomplete = bool(set(self.coverage['reasons']) - {'window_incomplete', 'limit'})
         if args.command == 'trace':
+            totals = self.usage.result()
+            span = ((datetime.fromisoformat(self.last) - datetime.fromisoformat(self.first))
+                    // timedelta(milliseconds=1) if self.first else None)
+            wall = self.walls.get('project_finished', span)
+            if args.key != 'project' and sum(self.jobs.values()) == 1 and 'project_finished' not in self.walls:
+                wall = self.walls.get('job_finished', span)
+            totals.update(events_matched=self.total, wall_ms=wall, completed_jobs=self.jobs['completed'],
+                          failed_jobs=self.jobs['failed'])
+            totals['usage_partial'] |= incomplete
             if self.total > args.limit:
                 self.gap('limit', True)
-            return dict(status='matched' if self.total else 'no_match', total=self.total,
+            return dict(status='matched' if self.total else 'no_match', total=self.total, totals=totals,
                         truncated=self.total > args.limit, events=[x[-1] for x in sorted(self.trace)])
         if args.command == 'errors':
             groups = sorted(self.groups.items(), key=lambda x: (-x[1]['count'], x[0]))
@@ -253,7 +451,13 @@ class Report:
             rates = {name: ratio(self.rates[a], self.rates[b]) for name, a, b in (
                 ('recovery', 'recovered', 'retried'), ('cache', 'hit', 'lookup'),
                 ('direct', 'direct', 'attempted'), ('smart_skip', 'skipped', 'smart'))}
-            return dict(counts=self.counts, models=self.models, rates=rates,
+            totals = self.usage.result()
+            totals['usage_partial'] |= incomplete
+            totals['project_wall_ms_sum'] = self.walls['project_finished']
+            recent = sorted(self.projects.values(), key=lambda p: p.latest, reverse=True)
+            projects = [p.result(self.coverage['partial']) for p in recent if p.terminal]
+            return dict(counts=self.counts, models=self.models, rates=rates, totals=totals, projects=projects,
+                        estimated_cost=estimated_cost(args.root, totals),
                         timings_ms={k: distribution(v) for k, v in self.hist.items()})
         last = self.coverage['last_ts']
         age = int((datetime.fromisoformat(args.window['end'])-datetime.fromisoformat(last)).total_seconds()) if last else None
