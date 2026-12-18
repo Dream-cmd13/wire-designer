@@ -288,6 +288,7 @@ class RequestAndPrivacyTest(BaseObsTest):
             self.assertNotIn(canary, all_text)
             self.assertNotIn(canary.casefold(), all_text.casefold())
         self.assertTrue(self.read_events(event='unhandled_error'))
+        self.assertEqual(self.read_events(event='transition_lost'), [])
         unhandled = self.read_events(event='unhandled_error')[-1]
         self.assertEqual(unhandled['data']['exc_type'], 'RuntimeError')
         self.assertTrue(unhandled['data'].get('where'))
@@ -474,11 +475,27 @@ class ModelAndSchemaTest(BaseObsTest):
                 pipeline.call_model_json(ch, 'low', 'i', 't', [], schema, schema_name='harness_bom')
             self.assertEqual(err.exception.status, 429)
 
+        # 5) SSE 200 gateway 504 timeout before any output -> retries once and recovers
+        seq_sse = iter([
+            httpx.Response(200, headers={'content-type': 'text/event-stream'},
+                           content=sse_bytes([{'type': 'error', 'error': {
+                               'type': 'api_error', 'message': 'status_code=504, 等待首个响应超时'}}])),
+            httpx.Response(200, headers={'content-type': 'text/event-stream'},
+                           content=sse_bytes(gpt_events(valid_bom_payload()))),
+        ])
+        with obs.bind_context(obs.Context(sink, entry='internal', job_kind='bom', request_id=obs.new_id())), \
+             patch.object(pipeline, 'MODEL_RETRY_BACKOFF_SECONDS', 0), \
+             patch('server.ai_quote.pipeline.httpx.AsyncClient',
+                   side_effect=lambda **kw: REAL_ASYNC_CLIENT(transport=httpx.MockTransport(lambda _r: next(seq_sse)), **kw)):
+            out_sse = pipeline.call_model_json(ch, 'low', 'i', 't', [], schema, schema_name='harness_bom')
+            self.assertTrue(out_sse)
+
         sink.flush()
         calls = self.read_events(event='upstream_call')
-        self.assertTrue(any(c['data']['recovered'] is True and c['data']['sent_count'] == 2 for c in calls))
+        self.assertEqual(sum(1 for c in calls if c['data']['recovered'] is True and c['data']['sent_count'] == 2), 2)
         retries = self.read_events(event='upstream_retry')
-        self.assertTrue(any(r['data']['reason'] == 'retry' for r in retries))
+        self.assertTrue(any(r['data']['reason'] == 'retry' and r['error_code'] == 'model_sse_timeout' for r in retries))
+        self.assertTrue(any(r['data']['reason'] == 'retry' and r['error_code'] == 'model_http_429' for r in retries))
         self.assertTrue(any(r['data']['reason'] == 'delay_limit' and r['data']['retry_after_kind'] == 'seconds' for r in retries))
         self.assertTrue(any(r['data']['retry_after_kind'] == 'overflow' for r in retries))
         self.assertTrue(any(r['error_code'] == 'model_sse_rate_limit' and r['data']['reason'] == 'non_retryable' for r in retries))
@@ -670,8 +687,10 @@ class OpsRotationNoiseTest(BaseObsTest):
             now = obs.clock()
             for _ in range(1000):
                 obs.http_end('public', 'POST', 200, 32, now)
-            # Slow poll (>=500ms) must emit individual http_request
-            obs.http_end('public', 'POST', 200, 32, now - 0.6)
+            # Poll under 2000ms (e.g. 1200ms overseas auth RTT) still aggregates
+            obs.http_end('public', 'POST', 200, 32, now - 1.2)
+            # Slow poll (>=2000ms) must emit individual http_request
+            obs.http_end('public', 'POST', 200, 32, now - 2.2)
             # Failed poll must emit individual http_request
             obs.http_end('public', 'POST', 500, 32, now)
         sink.summaries(force=True)
@@ -679,7 +698,7 @@ class OpsRotationNoiseTest(BaseObsTest):
 
         polls = self.read_events(event='poll_summary')
         self.assertEqual(len(polls), 1)
-        self.assertEqual(polls[0]['data']['count'], 1000)
+        self.assertEqual(polls[0]['data']['count'], 1001)
         reqs = self.read_events(event='http_request')
         self.assertEqual(len(reqs), 2)
         self.assertEqual({r['data']['http_status'] for r in reqs}, {200, 500})

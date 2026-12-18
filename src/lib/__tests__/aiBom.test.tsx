@@ -788,6 +788,38 @@ describe('AiBomPage 页面交互', () => {
     expect(screen.getByText('6252141200463')).toBeTruthy();
     expect(screen.queryByText('6252141200461')).toBeNull();
   });
+
+  it('项目汇总折叠态阻断提示会显示物料序号以区分同图多行同类规则', async () => {
+    const projectWithBlockers: AiBomProject = {
+      ...sampleProject,
+      id: 'bom-proj-blockers',
+      name: '同图多行并线阻断',
+      summary: {
+        ...sampleProject.summary!,
+        overallVerdict: 'high_risk',
+        auditFindings: [
+          {
+            origin: 'rule', ruleId: 'parallel', severity: 'blocker', targetType: 'material', targetIndex: 2,
+            category: '工程校验', issue: '并线根数及逐根用量未落实，禁止按单根计算。',
+            evidence: '1C*2', suggestion: '请核对原图', suggestedQty: null,
+            jobId: 'child-1', partNo: '6252141200467', itemKey: 'P08',
+          },
+          {
+            origin: 'rule', ruleId: 'parallel', severity: 'blocker', targetType: 'material', targetIndex: 3,
+            category: '工程校验', issue: '并线根数及逐根用量未落实，禁止按单根计算。',
+            evidence: '1C*2', suggestion: '请核对原图', suggestedQty: null,
+            jobId: 'child-1', partNo: '6252141200467', itemKey: 'P08',
+          },
+        ],
+      },
+    };
+    stubProjectHistory(projectWithBlockers);
+    render(<AiBomPage userId="eng-1" />);
+    fireEvent.click(await screen.findByRole('button', { name: /整套项目（1）/ }));
+    fireEvent.click(await screen.findByText('同图多行并线阻断'));
+    expect(await screen.findByText('物料 #3')).toBeTruthy();
+    expect(screen.getByText('物料 #4')).toBeTruthy();
+  });
 });
 
 

@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Literal
-from threading import Condition, Event, Lock
+from threading import Condition, Event, Lock, local
 from uuid import uuid4
 
 from pydantic import Field, ValidationError
@@ -26,6 +26,7 @@ from . import bom_extract, bom_cache, pipeline, web_search, bom_rules, pdf_extra
 
 logger = logging.getLogger(__name__)
 render_lock = Lock()
+_fail_probe = local()
 ACTIVE = ('queued', 'running')
 RESTART_ERROR = '服务重启导致任务中断，请重新提交。'
 FAILURE_ERROR = '报价生成或校验失败，请联系管理员检查服务。'
@@ -1481,7 +1482,8 @@ class JobStore:
             """, (*values, now(), row['id'], row['user_id'], current, row['job_kind'])).rowcount == 1
         scope = 'item' if row['project_id'] else 'single'
         if not changed:
-            obs.emit('transition_lost', 'unknown', error_code='transition_lost', scope=scope, reason='unknown')
+            if not getattr(_fail_probe, 'active', False):
+                obs.emit('transition_lost', 'unknown', error_code='transition_lost', scope=scope, reason='unknown')
             if 'completed' in assignments:
                 obs.emit('cancel_event', 'skipped', source='late_result')
             return False
@@ -1498,12 +1500,21 @@ class JobStore:
         return True
 
     def fail(self, row, message, failed_stage=None):
-        for status in ACTIVE:
-            if self.transition(row, status,
-                               "status = 'failed', stage = 'failed', error = ?, finished_at = ?, failed_stage = ?",
-                               (message, now(), failed_stage)):
-                logger.warning('AI quote job failed (stage=%s)', obs.legacy(failed_stage, obs.STAGES))
-                break
+        _fail_probe.active = True
+        updated = False
+        try:
+            for status in ACTIVE:
+                if self.transition(row, status,
+                                   "status = 'failed', stage = 'failed', error = ?, finished_at = ?, failed_stage = ?",
+                                   (message, now(), failed_stage)):
+                    logger.warning('AI quote job failed (stage=%s)', obs.legacy(failed_stage, obs.STAGES))
+                    updated = True
+                    break
+        finally:
+            _fail_probe.active = False
+        if not updated:
+            scope = 'item' if row['project_id'] else 'single'
+            obs.emit('transition_lost', 'unknown', error_code='transition_lost', scope=scope, reason='unknown')
 
     def run(self, row, pages, channel, settings, catalog_prices, extended_rates, critic_channel, historical_prices,
             cancel_event):

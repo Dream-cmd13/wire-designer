@@ -77,9 +77,10 @@ class StreamFailure(Exception):
 class QuoteError(Exception):
     """Only messages written by this service may be shown in the UI."""
 
-    def __init__(self, message, status=422):
+    def __init__(self, message, status=422, retryable=False):
         super().__init__(message)
         self.status = status
+        self.retryable = retryable
 
 
 @dataclass(frozen=True)
@@ -535,7 +536,7 @@ def _execute_model(channel, reasoning_effort, instructions, user_text, images, s
                 code = f'model_http_{upstream_status}'
                 if code not in obs.CODES:
                     code = 'model_http'
-            failure, retryable = error, upstream_status in RETRYABLE_HTTP_STATUSES
+            failure, retryable = error, (upstream_status in RETRYABLE_HTTP_STATUSES or error.retryable)
         except StreamFailure as error:
             cause, code = error, error.reason
             log_upstream_failure(channel, 200, error.reason, attempt_started)
@@ -681,8 +682,30 @@ async def http_status_error(response, channel, started, deadline, cancel_event, 
     return QuoteError('分析服务请求失败，请稍后重试或联系管理员。', 502)
 
 
-def stream_error(event, response, channel, started):
+SSE_GATEWAY_TIMEOUT = re.compile(r'\bstatus_code\s*=\s*(?:408|504|524)\b|等待首个响应超时|gateway\s+timeout', re.I)
+SSE_GATEWAY_5XX = re.compile(r'\bstatus_code\s*=\s*(?:502|503)\b|bad\s+gateway|service\s+unavailable', re.I)
+SSE_CLIENT_4XX = re.compile(r'\bstatus_code\s*=\s*4\d\d\b', re.I)
+SSE_RETRYABLE_TYPES = {'api_error', 'upstream_error', 'gateway_timeout', 'bad_gateway', 'service_unavailable'}
+
+
+def _sse_error_message(event):
+    if not isinstance(event, dict):
+        return ''
+    response = event.get('response')
+    nested = response.get('error') if isinstance(response, dict) else None
+    parts = [
+        value for source in (event.get('error'), nested, event)
+        if isinstance(source, dict)
+        if isinstance(value := source.get('message'), str)
+    ]
+    return ' '.join(parts)
+
+
+def stream_error(event, response, channel, started, *, has_output=False):
     identifiers = error_identifiers(event)
+    # Inspect raw upstream message in memory only (never logged or returned) to classify gateway 504/5xx wrapped in SSE 200.
+    raw_msg = _sse_error_message(event)
+    gateway_timeout = not has_output and bool(SSE_GATEWAY_TIMEOUT.search(raw_msg))
     for marker, message, status in (
         ('timeout', MODEL_TIMEOUT_MESSAGE, 504),
         ('rate_limit', MODEL_RATE_LIMIT_MESSAGE, 429),
@@ -690,9 +713,18 @@ def stream_error(event, response, channel, started):
         for identifier in identifiers:
             if marker in identifier.lower():
                 log_upstream_failure(channel, response.status_code, identifier, started)
-                return QuoteError(message, status)
+                return QuoteError(message, status, retryable=(status == 504 and gateway_timeout))
+    lower_ids = {identifier.lower() for identifier in identifiers}
+    if gateway_timeout:
+        log_upstream_failure(channel, response.status_code, identifiers[0] if identifiers else 'unknown', started)
+        return QuoteError(MODEL_TIMEOUT_MESSAGE, 504, retryable=True)
+    retryable = (
+        not has_output
+        and not SSE_CLIENT_4XX.search(raw_msg)
+        and (bool(SSE_GATEWAY_5XX.search(raw_msg)) or bool(lower_ids & SSE_RETRYABLE_TYPES))
+    )
     log_upstream_failure(channel, response.status_code, identifiers[0] if identifiers else 'unknown', started)
-    return QuoteError(MODEL_UPSTREAM_ERROR_MESSAGE, 502)
+    return QuoteError(MODEL_UPSTREAM_ERROR_MESSAGE, 502, retryable=retryable)
 
 
 async def iter_stream_events(response, deadline, cancel_event=None):
@@ -737,7 +769,7 @@ async def read_model_stream(response, channel, started, deadline, cancel_event=N
             raise ValueError
         event_type = event.get('type')
         if event_type == 'error' or (channel.key == 'gpt' and event_type == 'response.failed'):
-            raise stream_error(event, response, channel, started)
+            raise stream_error(event, response, channel, started, has_output=bool(text or output))
         if channel.key == 'gpt':
             if event_type == 'response.incomplete':
                 if metrics is not None:

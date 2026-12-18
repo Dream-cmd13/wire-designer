@@ -308,13 +308,18 @@ const AuditAndQuestions = memo(function AuditAndQuestions({
       {!expanded && blockerFindings.length > 0 && (
         <ul className="divide-y divide-red-100 border-t border-red-200/70 bg-red-50/50 px-3">
           {(compact ? blockerFindings.slice(0, 2) : blockerFindings).map((finding, index) => (
-            <li key={`blocker-${finding.category}-${index}`} className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 py-1.5 text-xs/5">
+            <li key={`blocker-${finding.category}-${finding.targetIndex ?? 'd'}-${index}`} className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 py-1.5 text-xs/5">
               <div className="flex flex-wrap items-baseline gap-x-1.5">
                 <span className={`rounded px-1.5 py-0.5 font-semibold ${FINDING_BADGE.blocker}`}>阻断</span>
                 <span className="font-semibold text-slate-900">{finding.origin === 'rule' && '规则提示 · '}{finding.category}</span>
                 {finding.partNo && (
                   <span className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-600">
                     {finding.itemKey ? `${finding.itemKey} · ` : ''}{finding.partNo}
+                  </span>
+                )}
+                {finding.targetType === 'material' && finding.targetIndex !== null && (
+                  <span className="rounded bg-white/80 px-1.5 py-0.5 text-slate-600">
+                    物料 #{finding.targetIndex + 1}
                   </span>
                 )}
               </div>

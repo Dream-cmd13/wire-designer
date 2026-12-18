@@ -871,10 +871,13 @@ def install_server_handler(provider):
         logger.propagate = False
 
 
+POLL_FAST_MS = 2000
+
+
 def http_end(route, method, status, size, start):
     ctx = capture_context()
     duration = ms(start)
-    if ctx.action in POLL and status == 200 and duration < 500 and not ctx.degraded and ctx.sink:
+    if ctx.action in POLL and status == 200 and duration < POLL_FAST_MS and not ctx.degraded and ctx.sink:
         try:
             ctx.sink.poll(ctx, duration)
             return
