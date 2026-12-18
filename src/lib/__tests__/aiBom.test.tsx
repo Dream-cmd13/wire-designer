@@ -820,6 +820,66 @@ describe('AiBomPage 页面交互', () => {
     expect(await screen.findByText('物料 #3')).toBeTruthy();
     expect(screen.getByText('物料 #4')).toBeTruthy();
   });
+
+  it('整套项目支持折叠策略摘要、子图队列筛选以及上传态精准进度按钮文案', async () => {
+    const uploadDeferred = deferredResponse();
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      if (init.body instanceof FormData) {
+        return uploadDeferred.promise;
+      }
+      const parsed = JSON.parse(String(init.body)) as { action: string };
+      if (parsed.action === 'bom-list-jobs') return Response.json({ jobs: [] });
+      if (parsed.action === 'bom-list-projects') return Response.json({ projects: [] });
+      if (parsed.action === 'bom-create-project') {
+        return Response.json({ ...sampleProject, id: 'proj-upload-1', status: 'draft', stage: 'draft', items: [] });
+      }
+      throw new Error(`Unexpected action: ${parsed.action}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<AiBomPage userId="eng-1" />);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+    const entries = Object.fromEntries(
+      Array.from({ length: 6 }, (_, i) => [
+        `625214120046${i}+子图名称${i + 1}.pdf`,
+        strToU8(`pdf-${i}`),
+      ]),
+    );
+    const archive = new File([zipSync(entries)], '2D图纸-测试.zip');
+    fireEvent.drop(screen.getByRole('group', { name: '单图纯 BOM 拖放区' }), {
+      dataTransfer: { files: [archive] },
+    });
+
+    // 策略与公共说明默认折叠，展开填写后收起显示「已填公共说明」
+    expect(await screen.findByLabelText('子图 P01 图号')).toBeTruthy();
+    expect(screen.queryByPlaceholderText(/所有连接器统一按原厂品牌提取/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /解析策略与公共说明/ }));
+    fireEvent.change(screen.getByPlaceholderText(/所有连接器统一按原厂品牌提取/), {
+      target: { value: '全部采用原厂连接器' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /解析策略与公共说明/ }));
+    expect(screen.getByText('已填公共说明')).toBeTruthy();
+
+    // 超过 6 张子图支持快速筛选与清除
+    const filterInput = screen.getByRole('textbox', { name: '筛选子图队列' });
+    fireEvent.change(filterInput, { target: { value: '6252141200465' } });
+    expect(screen.queryByLabelText('子图 P01 图号')).toBeNull();
+    expect(screen.getByLabelText('子图 P06 图号')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '清除子图筛选' }));
+    expect(screen.getByLabelText('子图 P01 图号')).toBeTruthy();
+
+    // 提交上传中，主按钮显示真实上传进度而非误导性的「继续上传并启动」
+    fireEvent.click(screen.getByRole('button', { name: '提交整套拆解（6 张子图）' }));
+    expect(await screen.findByRole('button', { name: /正在上传（1\/6）/ })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '继续上传并启动' })).toBeNull();
+
+    // 清理挂起的请求，避免测试泄漏
+    await act(async () => {
+      uploadDeferred.reject(new Error('模拟中断'));
+    });
+    expect(await screen.findByRole('button', { name: '继续上传并启动' })).toBeTruthy();
+  });
 });
 
 
