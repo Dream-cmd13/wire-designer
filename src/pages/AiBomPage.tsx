@@ -1109,10 +1109,14 @@ function BomWorkspace({ userId }: { userId: string }) {
 
   function discardRevision() {
     if (!draft) return true;
-    if (!saving && !window.confirm('放弃未保存的 BOM 修订？')) return false;
+    if (!saving) {
+      setRevisionError('当前有未保存的 BOM 修订，请先保存或点击「取消」放弃修改后再切换。');
+      return false;
+    }
     ++selectionSeqRef.current;
     setSaving(false);
     setDraft(null);
+    setRevisionError('');
     return true;
   }
 
@@ -1176,7 +1180,7 @@ function BomWorkspace({ userId }: { userId: string }) {
   function revisionPanel(job: AiBomJobDetail | AiBomProjectItem) {
     if (!draft || draft.jobId !== job.id) return null;
     return <RevisionEditor key={job.id + '-' + draft.expectedRevision} draft={draft} change={setDraft}
-      save={saveRevision} cancel={() => setDraft(null)} saving={saving} error={revisionError}
+      save={saveRevision} cancel={() => { setDraft(null); setRevisionError(''); }} saving={saving} error={revisionError}
       reload={() => void beginRevision(job, true)} />;
   }
 
