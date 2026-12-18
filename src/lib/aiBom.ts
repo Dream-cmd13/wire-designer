@@ -63,7 +63,9 @@ export interface AiBomResult {
   routing?: {
     requestedDepth: AiBomDepth;
     requestedEffort: AiQuoteReasoningEffort;
-    extractionEffort: AiQuoteReasoningEffort;
+    extractionEffort: AiQuoteReasoningEffort | null;
+    fastPath?: boolean;
+    cacheHit?: boolean;
     criticEffort: AiQuoteReasoningEffort | null;
     criticExecuted: boolean;
     escalationReasons: string[];
@@ -96,6 +98,7 @@ export interface AiBomModelOptions {
 }
 
 export interface AiBomJobSummary extends Omit<AiBomModelOptions, 'criticModelKey'> {
+  revisionCount?: number;
   id: string;
   title: string;
   pageCount: number;
@@ -178,6 +181,7 @@ export interface AiBomProjectSummary {
 }
 
 export interface AiBomProjectHistory extends Omit<AiBomProjectOptions, 'notes' | 'criticModelKey'> {
+  revisionCount?: number;
   id: string;
   status: ProjectStatus;
   stage: string;
@@ -225,7 +229,7 @@ async function requestBom<T>(userId: string, data: FormData | Record<string, unk
     throw new Error('连接 BOM 服务失败，请稍后再试。', { cause: error });
   }
   const body = await response.json().catch(() => null);
-  if (!response.ok) throw new Error(body?.error || 'BOM 服务暂不可用。');
+  if (!response.ok) throw Object.assign(new Error(body?.error || 'BOM 服务暂不可用。'), { status: response.status });
   if (!body || !validate(body[key])) throw new Error('BOM 服务响应无效，请稍后再试。');
   return body;
 }
@@ -262,7 +266,8 @@ export const getAiBomProject = (userId: string, projectId: string, signal?: Abor
   requestBom<AiBomProject>(userId, { action: 'bom-get-project', projectId }, 'id', stringId, signal);
 
 type ProjectAction =
-  | { action: 'bom-start-project' | 'bom-cancel-project' | 'bom-retry-project-failed' }
+  | { action: 'bom-start-project'; bypassCache?: boolean }
+  | { action: 'bom-cancel-project' | 'bom-retry-project-failed' }
   | { action: 'bom-remove-project-item' | 'bom-retry-project-item'; jobId: string };
 
 export const runAiBomProjectAction = (userId: string, projectId: string, operation: ProjectAction, signal?: AbortSignal) =>
@@ -283,6 +288,38 @@ const strings = (values?: string[]) => values?.filter(value => typeof value === 
 const findingPayload = (row: AiBomAuditFinding) => fields(row, 'origin', 'ruleId', 'location', 'severity',
   'targetType', 'targetIndex', 'category', 'issue', 'evidence', 'suggestion', 'suggestedQty');
 
+export type AiBomRevisionRow = Pick<AiBomMaterialItem, 'category' | 'spec' | 'brand' | 'colorOrCode' | 'unit'
+  | 'netQty' | 'cutQty' | 'customerSupplied' | 'note' | 'drawingQty' | 'sourceTag'> & { previousIndex: number | null };
+
+export type AiBomRevision = Pick<AiBomResult, 'title' | 'lengthMm' | 'questions' | 'techRequirements'> & {
+  jobId: string;
+  expectedRevision: number;
+  bomItems: AiBomRevisionRow[];
+};
+
+export function reviseAiBomJob(userId: string, draft: AiBomRevision & { projectId: string }): Promise<AiBomProject>;
+export function reviseAiBomJob(userId: string, draft: AiBomRevision & { projectId?: never }): Promise<AiBomJobDetail>;
+export async function reviseAiBomJob(userId: string, draft: AiBomRevision & { projectId?: string }) {
+  const { jobId, projectId, expectedRevision } = draft;
+  const payload = {
+    action: 'bom-revise-job', jobId, projectId, expectedRevision,
+    ...fields(draft, 'title', 'lengthMm'),
+    questions: strings(draft.questions), techRequirements: strings(draft.techRequirements),
+    bomItems: draft.bomItems.map(row => fields(row, 'previousIndex', 'category', 'spec', 'brand',
+      'colorOrCode', 'unit', 'netQty', 'cutQty', 'customerSupplied', 'note', 'drawingQty', 'sourceTag')),
+  };
+  if (projectId !== undefined) {
+    const project = await requestBom<AiBomProject>(userId, payload, 'id', id => id === projectId);
+    const item = project.items?.find(row => row.id === jobId && row.projectId === projectId);
+    if (item?.result && item.revisionCount === expectedRevision + 1 && project.summary
+      && Array.isArray(project.aggregatedBom) && Number.isInteger(project.revisionCount)) return project;
+  } else {
+    const detail = await requestBom<AiBomJobDetail>(userId, payload, 'id', id => id === jobId);
+    if (detail.result && detail.revisionCount === expectedRevision + 1 && !('projectId' in detail)) return detail;
+  }
+  throw new Error('修订响应版本或任务不匹配，请重新加载。');
+}
+
 function bomResultPayload(result: AiBomResult) {
   const { routing, audit } = result;
   return {
@@ -295,7 +332,7 @@ function bomResultPayload(result: AiBomResult) {
     auditFindings: result.auditFindings.map(findingPayload),
     audit: fields(audit, 'status', 'overallVerdict', 'summary'),
     routing: routing && {
-      ...fields(routing, 'requestedDepth', 'requestedEffort', 'extractionEffort', 'criticEffort', 'criticExecuted'),
+      ...fields(routing, 'requestedDepth', 'requestedEffort', 'extractionEffort', 'criticEffort', 'criticExecuted', 'fastPath', 'cacheHit'),
       escalationReasons: strings(routing.escalationReasons), pageQuality: strings(routing.pageQuality),
     },
     appliedPatches: result.appliedPatches?.map(change => ({
@@ -306,15 +343,15 @@ function bomResultPayload(result: AiBomResult) {
   };
 }
 
-export function buildSingleBomJsonPayload(job: Pick<AiBomJobDetail, 'result'>) {
+export function buildSingleBomJsonPayload(job: Pick<AiBomJobDetail, 'result' | 'revisionCount'>) {
   if (!job.result) throw new Error('该图纸暂无 BOM 结果。');
-  return bomResultPayload(job.result);
+  return { ...fields(job, 'revisionCount'), ...bomResultPayload(job.result) };
 }
 
 export function buildProjectBomJsonPayload(project: AiBomProject) {
   const { summary } = project;
   return {
-    ...fields(project, 'id', 'name', 'quantityMode', 'setQuantity', 'notes', 'status', 'analysisDepth', 'reasoningEffort'),
+    ...fields(project, 'id', 'revisionCount', 'name', 'quantityMode', 'setQuantity', 'notes', 'status', 'analysisDepth', 'reasoningEffort'),
     ...(summary && fields(summary, 'criticCount', 'criticFailureCount', 'itemCount', 'completedCount',
       'includedCount', 'failedCount', 'materialCount', 'overallVerdict', 'manualReview')),
     aggregatedBom: project.aggregatedBom.map(row => ({
@@ -326,7 +363,7 @@ export function buildProjectBomJsonPayload(project: AiBomProject) {
         'netQty', 'cutQty', 'colorOrCode', 'auditStatus', 'sourceIndex', 'originalSpec')),
     })),
     items: project.items.map(item => ({
-      ...fields(item, 'id', 'projectId', 'clientItemId', 'itemKey', 'itemOrder', 'partNo', 'title', 'notes',
+      ...fields(item, 'id', 'revisionCount', 'projectId', 'clientItemId', 'itemKey', 'itemOrder', 'partNo', 'title', 'notes',
         'qtyPerSet', 'quantity', 'included', 'status', 'stage', 'failedStage', 'pageCount', 'modelKey', 'modelLabel',
         'criticModelKey', 'criticModelLabel', 'analysisDepth', 'reasoningEffort', 'createdAt', 'updatedAt',
         'startedAt', 'finishedAt', 'error'),

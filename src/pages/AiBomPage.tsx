@@ -53,6 +53,9 @@ import {
   getAiBomProject,
   listAiBomJobs,
   listAiBomProjects,
+  reviseAiBomJob,
+  type AiBomRevision,
+  type AiBomRevisionRow,
   runAiBomProjectAction,
   submitAiBomJob,
   uploadAiBomProjectItem,
@@ -188,15 +191,18 @@ function materialRowClass(item: AiBomMaterialItem) {
   return 'bg-white';
 }
 
-export function BomReviewStatus({ result }: { result: AiBomResult }) {
+export function BomReviewStatus({ result, version }: { result: AiBomResult; version?: number }) {
   const { routing, appliedPatches, rejectedPatches, audit } = result;
-  const label = audit.status === 'auto_passed' ? '规则直通，未调用反方'
+  const label = version ? '人工修订，已执行本地规则，未重新调用反方'
+    : routing?.cacheHit ? '复用历史分析，本次未调用模型'
+    : routing?.fastPath ? '受控纯表解析，未调用模型'
+    : audit.status === 'auto_passed' ? '规则直通，未调用反方'
     : audit.status === 'failed' ? '复核失败'
     : audit.status === 'skipped' ? '快速档未复核'
     : result.analysisDepth === 'smart' ? '已升级复核' : '反方复核完成';
   return <div className="space-y-1 rounded-lg bg-slate-50 px-3 py-2 text-xs leading-5 text-slate-700">
-    <strong>{label}</strong>
-    {routing ? <> · 提取 {routing.extractionEffort}
+    <strong>{label}</strong>{version != null && <> · 版本 {version}</>}
+    {routing ? <>{routing.extractionEffort && <> · 提取 {routing.extractionEffort}</>}
       {routing.criticExecuted && <> · 反方 {result.criticModelLabel} / {routing.criticEffort}</>}
       {routing.escalationReasons.length > 0 && <p>{routing.escalationReasons.join('、')}</p>}
     </> : ' · 路由无记录'}
@@ -801,7 +807,123 @@ function getHistoryDock() {
   return window.matchMedia?.(historyDockQuery).matches ?? true;
 }
 
+type DraftRow = Omit<AiBomRevisionRow, 'netQty' | 'cutQty'> & { key: number; netQty: string; cutQty: string };
+type RevisionDraft = {
+  jobId: string; projectId?: string; expectedRevision: number; title: string;
+  length: string; questions: string; requirements: string; rows: DraftRow[];
+};
+const rowFields = [
+  ['category', '类别'], ['spec', '规格'], ['brand', '品牌'], ['colorOrCode', '颜色或料号'],
+  ['netQty', '净量'], ['cutQty', '含余量'], ['drawingQty', '图纸原标注'], ['note', '备注'],
+] as const;
+
+function makeDraft(job: AiBomJobDetail | AiBomProjectItem): RevisionDraft {
+  if (!job.result || job.revisionCount == null) throw new Error('请重新加载任务以获取版本。');
+  const result = job.result;
+  const automatic = new Set(result.auditFindings.filter(f => f.severity === 'blocker').map(f =>
+    '【' + (f.origin === 'rule' ? '规则' : '反方') + '阻断·' + f.category + '】' + f.issue
+      + (f.suggestion ? '（建议：' + f.suggestion + '）' : '')));
+  return {
+    jobId: job.id, projectId: 'projectId' in job ? job.projectId : undefined, expectedRevision: job.revisionCount,
+    title: result.title, length: result.lengthMm?.toString() ?? '',
+    questions: result.questions.filter(q => !automatic.has(q)).join('\n'),
+    requirements: result.techRequirements.join('\n'),
+    rows: result.bomItems.map((item, index) => ({
+      key: index, previousIndex: index, category: item.category, spec: item.spec, brand: item.brand,
+      colorOrCode: item.colorOrCode, unit: item.unit, netQty: String(item.netQty), cutQty: String(item.cutQty),
+      sourceTag: item.sourceTag, customerSupplied: item.customerSupplied, note: item.note, drawingQty: item.drawingQty,
+    })),
+  };
+}
+
+function rowError(row: DraftRow) {
+  if (rowFields.some(([key]) => !row[key].trim() || row[key].trim().length > 800)) return '请填写各列，每项最多 800 字';
+  const net = Number(row.netQty), cut = Number(row.cutQty);
+  if (![row.netQty, row.cutQty].every(v => /^\d+(?:\.\d+)?$/.test(v)) || net > cut || cut > 100000)
+    return '净量和含余量须为 0 至 100000 的数字，净量不得超过含余量';
+  if (['PCS', 'SET'].includes(row.unit) && (!Number.isInteger(net) || !Number.isInteger(cut))) return '件、套用量须为整数';
+  if ((row.sourceTag === '备选') !== (cut === 0) || (row.customerSupplied && !net)) return '备选两列须为零，客供须有净量，计量行须有含余量';
+  return '';
+}
+
+function RevisionEditor({ draft, change, save, cancel, reload, saving, error }: {
+  draft: RevisionDraft; change: (value: RevisionDraft) => void; save: (value: AiBomRevision) => void;
+  cancel: () => void; reload: () => void; saving: boolean; error: string;
+}) {
+  const nextKey = useRef(Math.max(100, ...draft.rows.map(row => row.key + 1)));
+  const input = 'mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1.5 text-sm text-slate-900';
+  const lines = (value: string) => value.split('\n').map(x => x.trim()).filter(Boolean);
+  const questions = lines(draft.questions), techRequirements = lines(draft.requirements);
+  const errors = draft.rows.map(rowError);
+  const invalid = !draft.title.trim() || draft.title.trim().length > 800 ? '请填写标题，最多 800 字'
+    : draft.length && (!/^[1-9]\d*$/.test(draft.length) || Number(draft.length) > 1000000) ? '长度须为 1 到 1000000 的整数或留空'
+    : [questions, techRequirements].some(list => list.length > 50 || list.some(x => x.length > 800)) ? '每组最多 50 条，每条最多 800 字'
+    : !draft.rows.some(row => Number(row.cutQty) > 0) ? '至少保留一项实际计量的物料' : '';
+  function update(key: number, patch: Partial<DraftRow>) {
+    change({ ...draft, rows: draft.rows.map(row => row.key === key ? { ...row, ...patch } : row) });
+  }
+  function add() {
+    change({ ...draft, rows: [...draft.rows, {
+      previousIndex: null, key: nextKey.current++, category: '', brand: '未指定', colorOrCode: '未指定',
+      spec: '', netQty: '', cutQty: '', unit: 'PCS', customerSupplied: false, sourceTag: '图纸BOM',
+      drawingQty: '图纸未列', note: '人工补充',
+    }] });
+  }
+  return <fieldset disabled={saving} className="space-y-3 rounded-lg border border-blue-200 bg-blue-50/40 p-3 text-xs text-slate-700">
+    <legend className="px-2 text-sm font-semibold">修订 BOM · 版本 {draft.expectedRevision}</legend>
+    <div className="grid gap-3 sm:grid-cols-2">
+      {([['title', '标题'], ['length', '成品长度 (mm)']] as const).map(([key, name]) =>
+        <label key={key}>{name}<input className={input} value={draft[key]} onChange={e => change({ ...draft, [key]: e.target.value })} /></label>)}
+      {([['questions', '疑点'], ['requirements', '技术要求']] as const).map(([key, name]) =>
+        <label key={key}>{name}（每行一条）<textarea className={input} value={draft[key]} onChange={e => change({ ...draft, [key]: e.target.value })} /></label>)}
+    </div>
+    {draft.rows.map((row, i) => <div key={row.key} className="rounded-lg border border-slate-200 bg-white p-3">
+      <div className="flex items-center justify-between"><strong>第 {i+1} 行</strong>
+        <button type="button" className={compactBtn} onClick={() => change({ ...draft, rows: draft.rows.filter(r => r.key !== row.key) })}>删除行</button>
+      </div>
+      <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
+        {rowFields.map(([key, name]) => <label key={key}>{name}
+          <input className={input} value={row[key]} onChange={e => update(row.key, { [key]: e.target.value })} />
+        </label>)}
+        <label>单位<select className={input} value={row.unit} onChange={e => update(row.key, { unit: e.target.value as DraftRow['unit'] })}>
+          {['M','PCS','SET','G','ML'].map(unit => <option key={unit}>{unit}</option>)}
+        </select></label>
+        <label>来源<select className={input} value={row.sourceTag}
+          onChange={e => update(row.key, { sourceTag: e.target.value as DraftRow['sourceTag'], customerSupplied: e.target.value === '客供' })}>
+          {['图纸BOM','隐含辅料','客供','备选'].map(tag => <option key={tag}>{tag}</option>)}
+        </select></label>
+        <label className="self-center"><input type="checkbox" checked={row.customerSupplied}
+          onChange={e => update(row.key, { customerSupplied: e.target.checked, sourceTag: e.target.checked ? '客供' : '图纸BOM' })} /> 客供</label>
+      </div>
+      {errors[i] && <p role="alert" className="mt-2 text-red-700">{errors[i]}</p>}
+    </div>)}
+    <button type="button" disabled={draft.rows.length >= 100} className={secondaryBtn} onClick={add}>新增行</button>
+    {invalid && <p role="alert" className="text-red-700">{invalid}</p>}
+    {error && <div role="alert" className="text-red-700">{error} <button type="button" className={secondaryBtn} onClick={reload}>重新加载</button></div>}
+    <div className="flex gap-2">
+      <button type="button" className={primaryBtn} disabled={!!invalid || errors.some(Boolean) || saving} onClick={() => save({
+        jobId: draft.jobId, expectedRevision: draft.expectedRevision, title: draft.title.trim(),
+        lengthMm: draft.length ? Number(draft.length) : null, questions, techRequirements,
+        bomItems: draft.rows.map(row => ({ ...row, netQty: Number(row.netQty), cutQty: Number(row.cutQty) })),
+      })}>{saving ? '保存中…' : '保存并复验'}</button>
+      <button type="button" className={secondaryBtn} onClick={cancel}>取消</button>
+    </div>
+  </fieldset>;
+}
+
 export default function AiBomPage({ userId }: { userId: string }) {
+  return <BomWorkspace key={userId} userId={userId} />;
+}
+
+function BomWorkspace({ userId }: { userId: string }) {
+  const [draft, setDraft] = useState<RevisionDraft | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [revisionError, setRevisionError] = useState('');
+  const [bypassCache, setBypassCache] = useState(false);
+  const bypassControl = <label className="flex items-center gap-1.5 text-sm text-slate-700">
+    <input type="checkbox" checked={bypassCache} onChange={e => setBypassCache(e.target.checked)} />
+    强制重新识图
+  </label>;
   const [workspaceMode, setWorkspaceMode] = useState<'single' | 'project'>('single');
   const [historyTab, setHistoryTab] = useState<'single' | 'project'>('single');
   const historyDocked = useSyncExternalStore(subscribeToHistoryDock, getHistoryDock, () => true);
@@ -862,11 +984,13 @@ export default function AiBomPage({ userId }: { userId: string }) {
   const copyTimerRef = useRef<number | null>(null);
 
   const loadHistory = useCallback(async (signal?: AbortSignal) => {
+    const seq = selectionSeqRef.current;
     try {
       const [jobList, projectList] = await Promise.all([
         listAiBomJobs(userId, signal),
         listAiBomProjects(userId, signal),
       ]);
+      if (seq !== selectionSeqRef.current || signal?.aborted) return;
       setJobs(jobList);
       setProjects(projectList);
       setHistoryError('');
@@ -908,9 +1032,10 @@ export default function AiBomPage({ userId }: { userId: string }) {
     if (!activeJobId || !activeJobRunning) return;
     let disposed = false;
     const timer = window.setInterval(() => {
+      const seq = selectionSeqRef.current;
       void getAiBomJob(userId, activeJobId)
         .then(detail => {
-          if (disposed) return;
+          if (disposed || seq !== selectionSeqRef.current || detail.id !== activeJobId) return;
           setActiveJob(detail);
           setJobs(prev => prev.map(row => (row.id === detail.id ? detail : row)));
           if (!isActiveStatus(detail.status)) void loadHistory();
@@ -930,9 +1055,10 @@ export default function AiBomPage({ userId }: { userId: string }) {
     if (!activeProjectId || !activeProjectRunning) return;
     let disposed = false;
     const timer = window.setInterval(() => {
+      const seq = selectionSeqRef.current;
       void getAiBomProject(userId, activeProjectId)
         .then(detail => {
-          if (disposed) return;
+          if (disposed || seq !== selectionSeqRef.current || detail.id !== activeProjectId) return;
           setActiveProject(detail);
           setProjects(prev => prev.map(row => (row.id === detail.id ? detail : row)));
           if (!isActiveStatus(detail.status)) void loadHistory();
@@ -979,6 +1105,79 @@ export default function AiBomPage({ userId }: { userId: string }) {
     const next = typeof updater === 'function' ? updater(draftGroupsRef.current) : updater;
     draftGroupsRef.current = next;
     setDraftGroups(next);
+  }
+
+  function discardRevision() {
+    if (!draft) return true;
+    if (!saving && !window.confirm('放弃未保存的 BOM 修订？')) return false;
+    ++selectionSeqRef.current;
+    setSaving(false);
+    setDraft(null);
+    return true;
+  }
+
+  async function beginRevision(job: AiBomJobDetail | AiBomProjectItem, reload = false) {
+    const seq = ++selectionSeqRef.current;
+    setRevisionError('');
+    try {
+      let source = job;
+      if (reload || job.revisionCount == null) {
+        if ('projectId' in job) {
+          const latest = await getAiBomProject(userId, job.projectId);
+          if (seq !== selectionSeqRef.current) return;
+          const item = latest.items.find(row => row.id === job.id && row.projectId === job.projectId);
+          if (!item || latest.id !== job.projectId || !item.result) throw new Error('未找到该子图');
+          setActiveProject(latest);
+          source = item;
+        } else {
+          source = await getAiBomJob(userId, job.id);
+          if (seq !== selectionSeqRef.current) return;
+          if (source.id !== job.id) throw new Error('任务不匹配');
+          setActiveJob(source);
+        }
+      }
+      setDraft(makeDraft(source));
+    } catch (error) {
+      if (seq === selectionSeqRef.current) (reload ? setRevisionError : setActionError)(errorMessage(error));
+    }
+  }
+
+  async function saveRevision(value: AiBomRevision) {
+    if (!draft || saving || draft.jobId !== value.jobId) return;
+    const seq = ++selectionSeqRef.current;
+    setSaving(true);
+    setRevisionError('');
+    try {
+      if (draft.projectId) {
+        const project = await reviseAiBomJob(userId, { ...value, projectId: draft.projectId });
+        if (selectionSeqRef.current !== seq) return;
+        if (activeProject?.revisionCount != null && (project.revisionCount ?? -1) <= activeProject.revisionCount) {
+          throw new Error('项目版本未更新，请重新加载。');
+        }
+        setActiveProject(project);
+        setProjects(prev => prev.map(row => row.id === project.id ? project : row));
+        setChildFilter('all');
+      } else {
+        const job = await reviseAiBomJob(userId, value);
+        if (selectionSeqRef.current !== seq) return;
+        setActiveJob(job);
+        setJobs(prev => prev.map(row => row.id === job.id ? job : row));
+      }
+      setDraft(null);
+      setCopiedId(null);
+    } catch (error) {
+      if (selectionSeqRef.current === seq) setRevisionError(error instanceof Error && 'status' in error && error.status === 409
+        ? '版本冲突，草稿已保留。重新加载将放弃当前修改。' : errorMessage(error));
+    } finally {
+      if (selectionSeqRef.current === seq) setSaving(false);
+    }
+  }
+
+  function revisionPanel(job: AiBomJobDetail | AiBomProjectItem) {
+    if (!draft || draft.jobId !== job.id) return null;
+    return <RevisionEditor key={job.id + '-' + draft.expectedRevision} draft={draft} change={setDraft}
+      save={saveRevision} cancel={() => setDraft(null)} saving={saving} error={revisionError}
+      reload={() => void beginRevision(job, true)} />;
   }
 
   function switchWorkspaceMode(mode: 'single' | 'project') {
@@ -1154,6 +1353,8 @@ export default function AiBomPage({ userId }: { userId: string }) {
   async function handleSingleSubmit(event: FormEvent) {
     event.preventDefault();
     if (!singleFiles.length || singleSubmitting || importing) return;
+    if (draft) return;
+    const seq = ++selectionSeqRef.current;
     setSingleSubmitting(true);
     setSingleError('');
     setActionError('');
@@ -1165,8 +1366,9 @@ export default function AiBomPage({ userId }: { userId: string }) {
       form.set('analysisDepth', singleDepth);
       form.set('criticModelKey', singleCritic);
       form.set('reasoningEffort', singleEffort);
+      if (bypassCache) form.set('bypassCache', 'true');
       const created = await submitAiBomJob(userId, form);
-      setActiveJob(created);
+      if (selectionSeqRef.current === seq) setActiveJob(created);
       setJobs(prev => [created, ...prev.filter(row => row.id !== created.id)]);
       setSingleFiles([]);
       setSingleNotes('');
@@ -1181,6 +1383,8 @@ export default function AiBomPage({ userId }: { userId: string }) {
   async function handleProjectSubmit(event: FormEvent) {
     event.preventDefault();
     if (!draftGroups.length || projectBusy || importing || draftGroups.length > MAX_PROJECT_DRAWINGS) return;
+    if (draft) return;
+    const seq = ++selectionSeqRef.current;
     const trimmedName = projectOptions.name.trim() || `纯BOM项目_${new Date().toISOString().slice(0, 10)}`;
     setProjectBusy(true);
     setProjectError('');
@@ -1204,8 +1408,8 @@ export default function AiBomPage({ userId }: { userId: string }) {
         await uploadAiBomProjectItem(userId, form);
       }
       setProjectProgress('正在启动整套纯 BOM 并发拆解…');
-      const started = await runAiBomProjectAction(userId, projectId, { action: 'bom-start-project' });
-      setActiveProject(started);
+      const started = await runAiBomProjectAction(userId, projectId, { action: 'bom-start-project', ...(bypassCache && { bypassCache }) });
+      if (seq === selectionSeqRef.current) setActiveProject(started);
       setProjectViewTab(started.aggregatedBom.length > 0 ? 'summary' : 'items');
       setChildFilter('all');
       setExpandedChildIds(new Set());
@@ -1249,6 +1453,7 @@ export default function AiBomPage({ userId }: { userId: string }) {
   }
 
   async function handleSelectJob(jobId: string) {
+    if (!discardRevision()) return;
     const seq = ++selectionSeqRef.current;
     setPendingSelection({ mode: 'single', id: jobId });
     setHistorySelectionError('');
@@ -1269,6 +1474,7 @@ export default function AiBomPage({ userId }: { userId: string }) {
   }
 
   async function handleSelectProject(projectId: string) {
+    if (!discardRevision()) return;
     const seq = ++selectionSeqRef.current;
     setPendingSelection({ mode: 'project', id: projectId });
     setHistorySelectionError('');
@@ -1295,7 +1501,9 @@ export default function AiBomPage({ userId }: { userId: string }) {
   async function handleCancelJob(jobId: string) {
     setActionError('');
     try {
+      const seq = ++selectionSeqRef.current;
       const updated = await cancelAiBomJob(userId, jobId);
+      if (seq !== selectionSeqRef.current) return;
       setActiveJob(updated);
       setJobs(prev => prev.map(row => (row.id === updated.id ? updated : row)));
     } catch (error) {
@@ -1304,11 +1512,12 @@ export default function AiBomPage({ userId }: { userId: string }) {
   }
 
   async function handleDeleteJob(jobId: string) {
+    if (!discardRevision()) return;
     setActionError('');
     try {
       await deleteAiBomJob(userId, jobId);
       setJobs(prev => prev.filter(row => row.id !== jobId));
-      if (activeJob?.id === jobId) setActiveJob(null);
+      setActiveJob(current => current?.id === jobId ? null : current);
     } catch (error) {
       setActionError(errorMessage(error));
     }
@@ -1322,7 +1531,11 @@ export default function AiBomPage({ userId }: { userId: string }) {
   ) {
     setActionError('');
     try {
-      const updated = await runAiBomProjectAction(userId, projectId, operation);
+      if (!discardRevision()) return;
+      const seq = ++selectionSeqRef.current;
+      const updated = await runAiBomProjectAction(userId, projectId, operation.action === 'bom-start-project' && bypassCache
+        ? { ...operation, bypassCache } : operation);
+      if (seq !== selectionSeqRef.current) return;
       setActiveProject(updated);
       setProjects(prev => prev.map(row => (row.id === updated.id ? updated : row)));
     } catch (error) {
@@ -1331,6 +1544,7 @@ export default function AiBomPage({ userId }: { userId: string }) {
   }
 
   async function handleDeleteProject(projectId: string) {
+    if (!discardRevision()) return;
     setActionError('');
     try {
       await deleteAiBomProject(userId, projectId);
@@ -1630,7 +1844,7 @@ export default function AiBomPage({ userId }: { userId: string }) {
                 role="tab"
                 aria-selected={workspaceMode === 'single'}
                 disabled={importing}
-                onClick={() => switchWorkspaceMode('single')}
+                onClick={() => { if (discardRevision()) switchWorkspaceMode('single'); }}
                 className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1.5 font-medium transition-colors focus-visible:outline-2 focus-visible:outline-blue-500 disabled:opacity-60 ${
                   workspaceMode === 'single' ? 'bg-blue-50 text-blue-800' : 'text-slate-600 hover:text-slate-900'
                 }`}
@@ -1648,7 +1862,7 @@ export default function AiBomPage({ userId }: { userId: string }) {
                 role="tab"
                 aria-selected={workspaceMode === 'project'}
                 disabled={importing}
-                onClick={() => switchWorkspaceMode('project')}
+                onClick={() => { if (discardRevision()) switchWorkspaceMode('project'); }}
                 className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1.5 font-medium transition-colors focus-visible:outline-2 focus-visible:outline-blue-500 disabled:opacity-60 ${
                   workspaceMode === 'project' ? 'bg-blue-50 text-blue-800' : 'text-slate-600 hover:text-slate-900'
                 }`}
@@ -1919,7 +2133,8 @@ export default function AiBomPage({ userId }: { userId: string }) {
                 </div>
 
                 <div className="flex items-center justify-end gap-2">
-                  <button type="submit" disabled={!singleFiles.length || singleSubmitting || importing} className={primaryBtn}>
+                  {bypassControl}
+                  <button type="submit" disabled={!!draft || !singleFiles.length || singleSubmitting || importing} className={primaryBtn}>
                     {singleSubmitting && <LoaderCircle className="h-4 w-4 animate-spin" />}
                     开始纯 BOM 拆解
                   </button>
@@ -1943,7 +2158,8 @@ export default function AiBomPage({ userId }: { userId: string }) {
                         )}
                       </div>
                       <p className="mt-1 text-xs text-slate-500">
-                        模型：{activeJob.modelLabel}
+                        配置模型：{activeJob.modelLabel}
+                        {activeJob.result?.routing?.fastPath && ' · 受控纯表解析'}
                         {activeJob.criticModelLabel ? ` · 复核：${activeJob.criticModelLabel}` : ''}
                         {activeJob.result?.lengthMm ? ` · 成品长度：${activeJob.result.lengthMm} mm` : ''}
                         {activeJob.result ? ` · 共 ${activeJob.result.bomItems.length} 项物料` : ''}
@@ -1958,7 +2174,9 @@ export default function AiBomPage({ userId }: { userId: string }) {
                       )}
                       {activeJob.result && (
                         <>
-                          <button
+                          <button type="button" className={secondaryBtn} disabled={!!draft || !!pendingSelection}
+                            onClick={() => void beginRevision(activeJob)}>修订 BOM</button>
+                          <button disabled={!!draft}
                             type="button"
                             onClick={() => void handleCopyJson(`job-${activeJob.id}`, buildSingleBomJsonPayload(activeJob))}
                             className={secondaryBtn}
@@ -1966,8 +2184,8 @@ export default function AiBomPage({ userId }: { userId: string }) {
                             {copiedId === `job-${activeJob.id}` ? <Check className="h-4 w-4 text-emerald-600" /> : <Copy className="h-4 w-4" />}
                             {copiedId === `job-${activeJob.id}` ? '已复制 JSON' : '复制 JSON'}
                           </button>
-                          <button type="button" className={secondaryBtn} onClick={() => downloadBomJson(activeJob.title, buildSingleBomJsonPayload(activeJob))}>下载 JSON</button>
-                          <button
+                          <button disabled={!!draft} type="button" className={secondaryBtn} onClick={() => downloadBomJson(activeJob.title, buildSingleBomJsonPayload(activeJob))}>下载 JSON</button>
+                          <button disabled={!!draft}
                             type="button"
                             onClick={() => handleExportSingleCsv(activeJob.title, activeJob.result!)}
                             className={primaryBtn}
@@ -1995,7 +2213,8 @@ export default function AiBomPage({ userId }: { userId: string }) {
 
                   {activeJob.result && (
                     <div className="space-y-4">
-                      <BomReviewStatus result={activeJob.result} />
+                      {revisionPanel(activeJob)}
+                      <BomReviewStatus result={activeJob.result} version={activeJob.revisionCount} />
                       <AuditAndQuestions
                         summary={activeJob.result.audit.summary}
                         questions={activeJob.result.questions}
@@ -2512,9 +2731,10 @@ export default function AiBomPage({ userId }: { userId: string }) {
                           放弃草稿
                         </button>
                       )}
+                      {bypassControl}
                       <button
                         type="submit"
-                        disabled={!draftGroups.length || projectBusy || importing || isOverProjectLimit}
+                        disabled={!!draft || !draftGroups.length || projectBusy || importing || isOverProjectLimit}
                         className={primaryBtn}
                       >
                         {projectBusy && <LoaderCircle className="h-4 w-4 animate-spin" />}
@@ -2526,7 +2746,15 @@ export default function AiBomPage({ userId }: { userId: string }) {
               )}
 
               {/* 整套项目结果展示 */}
-              {activeProject && (() => {
+              {activeProject && renderProject(activeProject)}
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+
+  function renderProject(activeProject: AiBomProject) {
                 const runningItemsCount = activeProject.items.filter(item => item.status === 'running').length;
                 const queuedItemsCount = activeProject.items.filter(item => item.status === 'queued').length;
                 const completedItemsCount = activeProject.items.filter(item => item.status === 'completed').length;
@@ -2590,6 +2818,7 @@ export default function AiBomPage({ userId }: { userId: string }) {
                       </div>
 
                       <div className="flex flex-wrap items-center gap-1.5">
+                        {activeProject.status === 'draft' && activeProject.items.length > 0 && !projectFormExpanded && bypassControl}
                         {activeProject.status === 'draft' && activeProject.items.length > 0 && (
                           <button
                             type="button"
@@ -2621,7 +2850,7 @@ export default function AiBomPage({ userId }: { userId: string }) {
                         )}
                         {activeProject.summary && (
                           <>
-                            <button
+                            <button disabled={!!draft}
                               type="button"
                               onClick={() => void handleCopyJson(`project-${activeProject.id}`, buildProjectBomJsonPayload(activeProject))}
                               className={secondaryBtn}
@@ -2629,8 +2858,8 @@ export default function AiBomPage({ userId }: { userId: string }) {
                               {copiedId === `project-${activeProject.id}` ? <Check className="h-4 w-4 text-emerald-600" /> : <Copy className="h-4 w-4" />}
                               {copiedId === `project-${activeProject.id}` ? '已复制整套 JSON' : '复制整套 JSON'}
                             </button>
-                            <button type="button" className={secondaryBtn} onClick={() => downloadBomJson(activeProject.name, buildProjectBomJsonPayload(activeProject))}>下载 JSON</button>
-                            <button type="button" onClick={() => handleExportProjectCsv(activeProject)} className={primaryBtn}>
+                            <button disabled={!!draft} type="button" className={secondaryBtn} onClick={() => downloadBomJson(activeProject.name, buildProjectBomJsonPayload(activeProject))}>下载 JSON</button>
+                            <button disabled={!!draft} type="button" onClick={() => handleExportProjectCsv(activeProject)} className={primaryBtn}>
                               <Download className="h-4 w-4" />
                               导出汇总 CSV
                             </button>
@@ -2686,7 +2915,7 @@ export default function AiBomPage({ userId }: { userId: string }) {
 
                     {activeProject.summary && (
                       <AuditAndQuestions
-                        key={activeProject.id}
+                        key={activeProject.id + '-' + activeProject.revisionCount}
                         summary={null}
                         questions={activeProject.summary.questions}
                         findings={activeProject.summary.auditFindings}
@@ -2738,7 +2967,7 @@ export default function AiBomPage({ userId }: { userId: string }) {
 
                     <div hidden={projectViewTab !== 'summary'}>
                       <AggregatedBomTable
-                        key={activeProject.id}
+                        key={activeProject.id + '-' + activeProject.revisionCount}
                         rows={activeProject.aggregatedBom}
                         setMode={activeProject.quantityMode === 'set'}
                         running={isActiveStatus(activeProject.status)}
@@ -2863,7 +3092,10 @@ export default function AiBomPage({ userId }: { userId: string }) {
                                     )}
                                     {item.result && (
                                       <>
-                                        <button
+                                        {expanded && ['completed', 'partial_failed'].includes(activeProject.status) &&
+                                          <button type="button" className={compactBtn} disabled={!!draft || !!pendingSelection}
+                                            onClick={() => void beginRevision(item)}>修订 BOM</button>}
+                                        <button disabled={!!draft}
                                           type="button"
                                           onClick={() => void handleCopyJson(`child-${item.id}`, buildSingleBomJsonPayload(item))}
                                           className={compactBtn}
@@ -2871,8 +3103,8 @@ export default function AiBomPage({ userId }: { userId: string }) {
                                           {copiedId === `child-${item.id}` ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
                                           {copiedId === `child-${item.id}` ? '已复制' : '复制 JSON'}
                                         </button>
-                                        <button type="button" className={compactBtn} onClick={() => downloadBomJson(item.title, buildSingleBomJsonPayload(item))}>下载 JSON</button>
-                                        <button
+                                        <button disabled={!!draft} type="button" className={compactBtn} onClick={() => downloadBomJson(item.title, buildSingleBomJsonPayload(item))}>下载 JSON</button>
+                                        <button disabled={!!draft}
                                           type="button"
                                           onClick={() => handleExportSingleCsv(`${item.partNo}_${item.title}`, item.result!)}
                                           className={compactBtn}
@@ -2891,7 +3123,10 @@ export default function AiBomPage({ userId }: { userId: string }) {
 
                                 {expanded && item.result && (
                                   <div className="space-y-3 border-t border-slate-200 bg-white p-3.5">
-                                    <BomReviewStatus result={item.result} />
+                                    {!item.included && <p className="text-sm text-amber-700">该子图未计入项目汇总</p>}
+                                    {item.result.title !== item.title && <h4 className="font-semibold">{item.result.title}</h4>}
+                                    {revisionPanel(item)}
+                                    <BomReviewStatus result={item.result} version={item.revisionCount} />
                                     <AuditAndQuestions
                                       summary={item.result.audit.summary}
                                       questions={item.result.questions}
@@ -2921,11 +3156,5 @@ export default function AiBomPage({ userId }: { userId: string }) {
                     )}
                   </section>
                 );
-              })()}
-            </>
-          )}
-        </div>
-      </div>
-    </div>
-  );
+  }
 }

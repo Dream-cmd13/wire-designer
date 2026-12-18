@@ -20,7 +20,7 @@ from uuid import uuid4
 
 from pydantic import Field, ValidationError
 
-from . import bom_extract, pipeline, web_search, bom_rules, pdf_extract, material_identity
+from . import bom_extract, bom_cache, pipeline, web_search, bom_rules, pdf_extract, material_identity
 
 logger = logging.getLogger(__name__)
 render_lock = Lock()
@@ -64,7 +64,6 @@ def serialize(row, detail=False):
     result = {key: row[column] for key, column in fields.items()}
     if row['job_kind'] == 'bom':
         result.pop('mode')
-        result.pop('revisionCount')
         if not row['critic_model_label']:
             result['criticModelKey'] = None
         if row['project_id'] is None:
@@ -182,7 +181,7 @@ class JobStore:
             self.initialize()
 
         self.worker_count = configured_int('AI_QUOTE_MAX_CONCURRENT_JOBS', 4, 8)
-        self.project_concurrency = configured_int('AI_QUOTE_PROJECT_MAX_CONCURRENCY', 2, 3)
+        self.project_concurrency = configured_int('AI_QUOTE_PROJECT_MAX_CONCURRENCY', 2, 8)
         self.user_limit = configured_int('AI_QUOTE_MAX_USER_ACTIVE_JOBS', 2)
         self.active_limit = configured_int('AI_QUOTE_MAX_ACTIVE_JOBS', 8)
         self.internal_active_limit = configured_int('AI_QUOTE_INTERNAL_MAX_ACTIVE_JOBS', 4)
@@ -213,6 +212,18 @@ class JobStore:
             pass
         with self.connection() as connection:
             connection.execute('PRAGMA journal_mode=WAL')
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS ai_bom_result_cache (
+                    user_id TEXT NOT NULL, cache_key TEXT NOT NULL, source_job_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL, last_hit_at TEXT NOT NULL, PRIMARY KEY (user_id, cache_key)
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS ai_bom_revisions (
+                    user_id TEXT NOT NULL, job_id TEXT NOT NULL, revision INTEGER NOT NULL,
+                    previous_result_json TEXT NOT NULL, revised_at TEXT NOT NULL, PRIMARY KEY (user_id, job_id, revision)
+                )
+            """)
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS ai_quote_jobs (
                     id TEXT PRIMARY KEY, user_id TEXT NOT NULL, title TEXT NOT NULL,
@@ -397,7 +408,6 @@ class JobStore:
         view.update({key: row[column] for key, column in PROJECT_FIELDS.items()})
         if row['job_kind'] == 'bom':
             view.pop('mode')
-            view.pop('revisionCount')
             if not row['critic_model_label']:
                 view['criticModelKey'] = None
         else:
@@ -466,31 +476,43 @@ class JobStore:
         job_id = uuid4().hex
         target = self.pages / job_id
         moved = False
+
+        def check_upload(connection):
+            order = metadata[1]
+            project = self.project_row(connection, user_id, project_id, kind)
+            items = self.project_items(connection, project)
+            if existing := next((row for row in items if row['client_item_id'] == client_id), None):
+                return project, items, order, existing
+            if project['status'] != 'draft':
+                raise pipeline.QuoteError('仅草稿项目可以上传子图。', 409)
+            if len(items) >= 30:
+                raise pipeline.QuoteError('每个项目最多上传 30 张子图。', 400)
+            if order is None:
+                greatest = max((row['item_order'] for row in items), default=0)
+                if greatest >= 1000000:
+                    raise pipeline.QuoteError('请指定有效的子图顺序。', 400)
+                order = greatest + 1
+            if any(row['item_order'] == order for row in items):
+                raise pipeline.QuoteError('该子图顺序已被占用。', 409)
+            if not files:
+                raise pipeline.QuoteError('请上传至少一份子图文件。', 400)
+            return project, items, order, None
+
         try:
             with self.connection() as connection:
-                connection.execute('BEGIN IMMEDIATE')
-                project = self.project_row(connection, user_id, project_id, kind)
-                items = self.project_items(connection, project)
-                if existing := next((row for row in items if row['client_item_id'] == client_id), None):
+                *_, existing = check_upload(connection)
+                if existing:
                     return project_item(existing), 200
-                if project['status'] != 'draft':
-                    raise pipeline.QuoteError('仅草稿项目可以上传子图。', 409)
-                if len(items) >= 30:
-                    raise pipeline.QuoteError('每个项目最多上传 30 张子图。', 400)
-                if order is None:
-                    greatest = max((row['item_order'] for row in items), default=0)
-                    if greatest >= 1000000:
-                        raise pipeline.QuoteError('请指定有效的子图顺序。', 400)
-                    order = greatest + 1
-                if any(row['item_order'] == order for row in items):
-                    raise pipeline.QuoteError('该子图顺序已被占用。', 409)
-                if not files:
-                    raise pipeline.QuoteError('请上传至少一份子图文件。', 400)
-                with tempfile.TemporaryDirectory(prefix='ai_quote_', dir=self.pending) as folder:
-                    rendered = Path(folder) / 'rendered'
-                    rendered.mkdir()
-                    with render_lock:
-                        pages = pipeline.render_pages(files, rendered)
+            with tempfile.TemporaryDirectory(prefix='ai_quote_', dir=self.pending) as folder:
+                rendered = Path(folder) / 'rendered'
+                rendered.mkdir()
+                with render_lock:
+                    pages = pipeline.render_pages(files, rendered)
+                with self.connection() as connection:
+                    connection.execute('BEGIN IMMEDIATE')
+                    project, items, order, existing = check_upload(connection)
+                    if existing:
+                        return project_item(existing), 200
                     rendered.replace(target)
                     moved = True
                     timestamp = now()
@@ -520,6 +542,8 @@ class JobStore:
                     raise pipeline.QuoteError(BOM_PROJECT_NOT_FOUND if kind == 'bom' else PROJECT_NOT_FOUND, 404)
                 if project['status'] != 'draft':
                     raise pipeline.QuoteError('仅草稿项目可以移除子图。', 409)
+                if kind == 'bom':
+                    bom_cache.forget(connection, user_id, job_id)
                 connection.execute('DELETE FROM ai_quote_jobs WHERE id = ? AND project_id = ? AND user_id = ? AND job_kind = ?',
                                    (job_id, project_id, user_id, kind))
                 connection.execute('UPDATE ai_quote_projects SET item_count = item_count - 1, updated_at = ? WHERE id = ? AND job_kind = ?',
@@ -544,7 +568,7 @@ class JobStore:
         if total + self.reserved.total() >= self.active_limit:
             raise pipeline.QuoteError('拆图任务队列已满，请稍后再提交。', 429)
 
-    def start_project(self, user_id, project_id, snapshot=None, retry=False, job_id=None, effort=None, *, kind='quote'):
+    def start_project(self, user_id, project_id, snapshot=None, retry=False, job_id=None, effort=None, *, kind='quote', bypass_cache=False):
         bom = kind == 'bom'
         with self.job_lock(project_id):
             with self.connection() as connection:
@@ -577,7 +601,7 @@ class JobStore:
             settings_json = None
             if bom:
                 settings_json = project['settings_json']
-                worker, args = self.run_bom_project, (channel, critic)
+                worker, args = self.run_bom_project, (channel, critic, retry or bypass_cache)
             else:
                 settings, catalog, historical = snapshot()
                 if project['settings_json']:
@@ -738,7 +762,7 @@ class JobStore:
             logger.error('AI quote project processing failed (%s)', type(error).__name__)
             self.fail_project(user_id, project_id, FAILURE_ERROR)
 
-    def run_bom_project(self, user_id, project_id, channel, critic, event):
+    def run_bom_project(self, user_id, project_id, channel, critic, bypass_cache, event):
         try:
             if not self.project_stage(user_id, project_id, 'analyzing', kind='bom'):
                 return
@@ -746,10 +770,13 @@ class JobStore:
                 project = self.project_row(connection, user_id, project_id, 'bom')
                 items = self.project_items(connection, project)
             paths = self.project_paths(items)
+            options = json.loads(project['settings_json'] or '{}')
+            selection = options.get('modelKey'), options.get('criticModelKey')
 
             def run_item(row):
                 notes = '\n'.join(filter(None, (project['notes'], row['notes'])))
-                self.run_bom_job(row, paths[row['id']], channel, critic, event, notes=notes)
+                self.run_bom_job(row, paths[row['id']], channel, critic, event, notes=notes,
+                                 selection=selection, bypass_cache=bypass_cache)
                 self.refresh_project_counts(project_id, kind='bom')
 
             with ThreadPoolExecutor(max_workers=self.project_concurrency) as pool:
@@ -850,6 +877,9 @@ class JobStore:
                 if project['status'] in ACTIVE or self.project_worker_active(project_id):
                     raise pipeline.QuoteError('请等待项目停止后再删除。', 409)
                 rows = self.project_items(connection, project)
+                if kind == 'bom':
+                    for item in rows:
+                        bom_cache.forget(connection, user_id, item['id'])
                 connection.execute('DELETE FROM ai_quote_jobs WHERE project_id=? AND user_id=? AND job_kind=?',
                                    (project_id, user_id, kind))
                 connection.execute('DELETE FROM ai_quote_projects WHERE id=? AND user_id=? AND job_kind=?',
@@ -872,8 +902,9 @@ class JobStore:
     def remove_bom_project_item(self, user_id, project_id, job_id):
         return self.remove_project_item(user_id, project_id, job_id, kind='bom')
 
-    def start_bom_project(self, user_id, project_id, retry=False, job_id=None, effort=None):
-        return self.start_project(user_id, project_id, retry=retry, job_id=job_id, effort=effort, kind='bom')
+    def start_bom_project(self, user_id, project_id, retry=False, job_id=None, effort=None, *, bypass_cache=False):
+        return self.start_project(user_id, project_id, retry=retry, job_id=job_id, effort=effort, kind='bom',
+                                  bypass_cache=bypass_cache)
 
     def list_bom_projects(self, user_id, limit):
         return self.list_projects(user_id, limit, kind='bom')
@@ -1127,7 +1158,8 @@ class JobStore:
 
     def submit(self, user_id, files, model_key, channel, reasoning_effort, notes, quantity, mode, settings,
                catalog_prices=(), extended_rates=None, analysis_depth=pipeline.DEFAULT_ANALYSIS_DEPTH,
-               critic_model_key=pipeline.DEFAULT_CRITIC_MODEL_KEY, critic_channel=None, historical_prices=(), *, kind='quote'):
+               critic_model_key=pipeline.DEFAULT_CRITIC_MODEL_KEY, critic_channel=None, historical_prices=(), *, kind='quote',
+               selection=None, bypass_cache=False):
         critic_channel = (critic_channel or channel) if analysis_depth != 'fast' else None
         bom = kind == 'bom'
         self.reserve(user_id, kind)
@@ -1159,7 +1191,8 @@ class JobStore:
                 with self.futures_changed:
                     self.cancel_events[job_id] = cancel_event
                     if bom:
-                        future = self.executor.submit(self.run_bom_job, row, pages, channel, critic_channel, cancel_event)
+                        future = self.executor.submit(self.run_bom_job, row, pages, channel, critic_channel, cancel_event,
+                                                      selection=selection, bypass_cache=bypass_cache)
                     else:
                         future = self.executor.submit(self.run, row, pages, channel, settings, catalog_prices,
                                                       extended_rates, critic_channel, historical_prices, cancel_event)
@@ -1182,10 +1215,10 @@ class JobStore:
         return serialize(row, detail=True)
 
     def submit_bom_job(self, caller_user_id, files, notes, model_key, channel, reasoning_effort,
-                       analysis_depth, critic_model_key, critic_channel):
+                       analysis_depth, critic_model_key, critic_channel, *, selection=None, bypass_cache=False):
         return self.submit(caller_user_id, files, model_key, channel, reasoning_effort, notes, 1, 'bom', None,
                            analysis_depth=analysis_depth, critic_model_key=critic_model_key or 'auto',
-                           critic_channel=critic_channel, kind='bom')
+                           critic_channel=critic_channel, kind='bom', selection=selection, bypass_cache=bypass_cache)
 
     def release_reservation(self, user_id, kind='quote'):
         if kind == 'bom' and user_id.startswith('internal:'):
@@ -1283,14 +1316,16 @@ class JobStore:
                 self.remove_file(workbook)
                 shutil.rmtree(page_directory, ignore_errors=True)
 
-    def run_bom_job(self, row, pages, channel, critic, cancel_event, *, notes=None):
+    def run_bom_job(self, row, pages, channel, critic, cancel_event, *, notes=None, selection=None, bypass_cache=False):
         stage = 'analyzing'
         try:
             if not self.transition(row, 'queued', "status='running',stage='analyzing',started_at=?", (now(),)):
                 return
             pipeline.check_cancelled(cancel_event)
-            if not pages:
-                raise pipeline.QuoteError('找不到图纸原始图页。')
+            if not pages or len(pages) != row['page_count'] or any(
+                    page.is_symlink() or not page.is_file() or page.name != f'page-{i}.png'
+                    for i, page in enumerate(pages)):
+                raise pipeline.QuoteError('图纸原始图页不完整。')
             notes = row['notes'] if notes is None else notes
             effort = row['reasoning_effort']
             def on_audit():
@@ -1299,16 +1334,36 @@ class JobStore:
                     raise pipeline.JobCancelled
                 stage = 'auditing'
 
-            result = bom_extract.analyze(pages, notes, channel, critic, effort, row['analysis_depth'],
-                                         cancel_event, row['id'], on_audit)
+            context = pdf_extract.load_page_context(pages)
+            depth, user = row['analysis_depth'], row['user_id']
+            result = None if bypass_cache else bom_extract.try_direct_bom(
+                context, notes, effort, depth, cancel_event, row['id'])
+            key = bom_cache.cache_key(user, selection, channel, critic, depth, effort, notes, pages, context)
+            pipeline.check_cancelled(cancel_event)
+            if result is None:
+                result = bom_cache.lookup(self, user, key, bypass_cache, context, now())
+            pipeline.check_cancelled(cancel_event)
+            meta = dict(cacheKey=key, manual=False)
+            visual = result is None
+            if visual:
+                result = bom_extract.analyze(pages, notes, channel, critic, effort, depth,
+                                             cancel_event, row['id'], on_audit, private=meta)
+            bom_extract.assert_pure(result)
             if not self.transition(row, 'running', "stage='building'"):
                 return
             stage = 'building'
+            if key and visual:
+                meta['visualDigest'] = bom_cache.digest(result)
+            if row['project_id'] is None and context:
+                meta.update(contextVersion=1, context=context, contextDigest=bom_cache.digest(context))
             pipeline.check_cancelled(cancel_event)
-            self.transition(row, 'running', """status='completed',stage='completed',title=?,result_json=?,
-                            finished_at=?,critic_model_label=?""",
-                            (result['title'] if row['project_id'] is None else row['title'], json_data(result),
-                             now(), result['criticModelLabel']))
+            completed = self.transition(row, 'running', """status='completed',stage='completed',title=?,result_json=?,
+                                        finished_at=?,critic_model_label=?,meta_json=?""",
+                                        (result['title'] if row['project_id'] is None else row['title'], json_data(result),
+                                         now(), result['criticModelLabel'], json_data(meta)))
+            if completed and key and visual:
+                pipeline.check_cancelled(cancel_event)
+                bom_cache.publish(self, row, key, context, now(), cancel_event)
         except pipeline.JobCancelled:
             return
         except pipeline.QuoteError as error:
@@ -1370,6 +1425,74 @@ class JobStore:
         if future is not None:
             future.cancel()
         return serialize(row, detail=True)
+
+    def revise_bom_job(self, user_id, revision):
+        job_id, parent = revision.jobId, revision.projectId
+        conflict = '任务状态或版本已更新，请刷新后重新修订。'
+        with self.job_lock(parent or job_id), self.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            project = self.project_row(db, user_id, parent, 'bom') if parent else None
+            row = db.execute("""SELECT * FROM ai_quote_jobs WHERE id=? AND user_id=? AND job_kind='bom'
+                                AND project_id IS ?""", (job_id, user_id, parent)).fetchone()
+            if row is None:
+                raise pipeline.QuoteError(BOM_PROJECT_NOT_FOUND, 404)
+            if (row['status'] != 'completed' or not row['result_json']
+                    or row['revision_count'] != revision.expectedRevision
+                    or parent and (project['status'] not in ('completed', 'partial_failed')
+                                   or self.project_worker_active(parent))):
+                raise pipeline.QuoteError(conflict, 409)
+            previous = bom_extract.assert_pure(json.loads(row['result_json']))
+            try:
+                meta = json.loads(row['meta_json'] or '{}')
+                if not isinstance(meta, dict):
+                    meta = {}
+            except (ValueError, RecursionError):
+                meta = {}
+            context = []
+            notes = row['notes']
+            if parent:
+                notes = '\n'.join(filter(None, (project['notes'], notes)))
+                context = pdf_extract.load_page_context(self.project_paths([row])[job_id])
+            elif meta.get('contextVersion') == 1:
+                try:
+                    saved = meta['context']
+                    if (isinstance(saved, list) and len(saved) == row['page_count']
+                            and len(pdf_extract.encoded(saved).encode()) <= pdf_extract.LIMIT
+                            and bom_cache.digest(saved) == meta['contextDigest']):
+                        context = saved
+                except (ValueError, TypeError, KeyError, RecursionError):
+                    pass
+            if len(context) != row['page_count']:
+                context = []
+            result = bom_extract.revised_result(previous, revision, context, notes,
+                                                f'{job_id}:{revision.expectedRevision+1}',
+                                                meta.get('manual', previous['manualReview']))
+            timestamp = now()
+            db.execute('INSERT INTO ai_bom_revisions VALUES (?,?,?,?,?)',
+                       (user_id, job_id, revision.expectedRevision, row['result_json'], timestamp))
+            if isinstance(meta.get('cacheKey'), str):
+                bom_cache.invalidate(db, user_id, meta['cacheKey'])
+            else:
+                db.execute('DELETE FROM ai_bom_result_cache WHERE user_id=? AND source_job_id=?', (user_id, job_id))
+            updated = db.execute("""UPDATE ai_quote_jobs SET result_json=?,title=?,revision_count=revision_count+1,
+                                    updated_at=? WHERE id=? AND user_id=? AND job_kind='bom' AND project_id IS ?
+                                    AND status='completed' AND revision_count=?""",
+                                 (json_data(result), row['title'] if parent else result['title'], timestamp,
+                                  job_id, user_id, parent, revision.expectedRevision))
+            if updated.rowcount != 1:
+                raise pipeline.QuoteError(conflict, 409)
+            if parent:
+                self.store_bom_summary(db, project)
+                if db.execute("""UPDATE ai_quote_projects SET revision_count=revision_count+1,updated_at=?
+                                 WHERE id=? AND user_id=? AND job_kind='bom' AND revision_count=?""",
+                              (timestamp, parent, user_id, project['revision_count'])).rowcount != 1:
+                    raise pipeline.QuoteError(conflict, 409)
+                project = self.project_row(db, user_id, parent, 'bom')
+                response = self.project_view(project, self.project_items(db, project))
+            else:
+                response = serialize(db.execute('SELECT * FROM ai_quote_jobs WHERE id=?', (job_id,)).fetchone(), True)
+            bom_extract.assert_pure(response)
+        return response
 
     def list_bom_jobs(self, caller_user_id, limit):
         return self.list(caller_user_id, limit, kind='bom')
@@ -1487,6 +1610,8 @@ class JobStore:
                 return 409 if connection.execute("""
                     SELECT 1 FROM ai_quote_jobs WHERE id = ? AND user_id = ? AND job_kind = ? AND project_id IS NULL
                 """, (job_id, user_id, kind)).fetchone() else 404
+            if kind == 'bom':
+                bom_cache.forget(connection, user_id, job_id)
         if kind == 'quote':
             self.remove_workbook(row)
         return 200

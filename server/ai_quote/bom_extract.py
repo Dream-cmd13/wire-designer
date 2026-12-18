@@ -106,10 +106,10 @@ spec 仅填物料规格型号或图纸 DESCRIPTION 原文，严禁拼接 PARTS �
 规格、线规或截面积冲突时标 style="warn"；数量置零的备选或重复项标 sourceTag="备选"、style="muted"；
 其余正常物料标 sourceTag="图纸BOM"、style="normal"。标题版本号统一写成“版本A”这类中文格式。
 对外文案使用物料名称和图号描述问题。"""
+    images, user_text = pipeline.prepare_images(pages, f'补充说明：{text or "无"}' +
+                                               pdf_extract.format_context_for_prompt(pdf_extract.load_page_context(pages)))
     output = pipeline.call_model_json(
-        channel, reasoning_effort, instructions, f'补充说明：{text or "无"}' +
-        pdf_extract.format_context_for_prompt(pdf_extract.load_page_context(pages)),
-        pipeline.encode_pages(pages), BomDrawing.model_json_schema(), schema_name='harness_bom',
+        channel, reasoning_effort, instructions, user_text, images, BomDrawing.model_json_schema(), schema_name='harness_bom',
         cancel_event=cancel_event,
     )
     try:
@@ -170,8 +170,9 @@ JSON 的 targetIndex 从 0 开始关联 BOM 行；但 summary、issue、evidence
     assert_pure(source)
     user_text = f'补充说明：{text or "无"}\n初版 BOM：{json.dumps(source, ensure_ascii=False)}'
     user_text += pdf_extract.format_context_for_prompt(pdf_extract.load_page_context(pages))
+    images, user_text = pipeline.prepare_images(pages, user_text)
     output = pipeline.call_model_json(
-        channel, reasoning_effort, instructions, user_text, pipeline.encode_pages(pages),
+        channel, reasoning_effort, instructions, user_text, images,
         BomAuditReview.model_json_schema(), schema_name='harness_bom_audit', cancel_event=cancel_event,
     )
     try:
@@ -188,23 +189,41 @@ aggregatedBom includedCount materialCount manualReview overallVerdict auditFindi
 bomItems lengthMm isMainMaterial auditStatus auditSeverity materialCode materialKey setNetQty setCutQty orderNetQty
 orderCutQty riskNotes jobId jobIds partNos breakdown sourceIndex originalSpec origin ruleId severity targetType targetIndex
 issue evidence suggestion suggestedQty location appliedPatches rejectedPatches before after reason evidenceId fingerprint
-routing requestedDepth requestedEffort extractionEffort criticEffort criticExecuted escalationReasons pageQuality
+fastPath cacheHit revisionCount routing requestedDepth requestedEffort extractionEffort criticEffort criticExecuted escalationReasons pageQuality
 engineering findings availableEvidence criticCount criticFailureCount
 """.split() + bom_rules.ITEM_FIELDS)
+
+
+_STRING_LISTS = set('fileNames questions techRequirements jobIds partNos riskNotes escalationReasons pageQuality'.split())
+_ROW_LISTS = set('items aggregatedBom auditFindings bomItems breakdown appliedPatches rejectedPatches findings availableEvidence'.split())
+_OBJECTS = set('result audit routing before after engineering'.split())
+
+
+def valid_slot(key, value):
+    if key in _STRING_LISTS:
+        return isinstance(value, list) and all(isinstance(v, str) for v in value)
+    if key in _ROW_LISTS:
+        return isinstance(value, list) and all(isinstance(v, dict) for v in value)
+    if key in _OBJECTS:
+        return isinstance(value, dict) or value is None
+    if key == 'summary':
+        return isinstance(value, (str, dict)) or value is None
+    return value is None or type(value) in (bool, str, int, float)
 
 
 def pure(value):
     if isinstance(value, list):
         return [pure(entry) for entry in value]
     if isinstance(value, dict):
-        return {k: pure(v) for k, v in value.items() if k in _KEYS}
+        return {k: pure(v) for k, v in value.items() if k in _KEYS and valid_slot(k, v)}
     return value
 
 
 def assert_pure(value):
     if isinstance(value, dict):
         for k, v in value.items():
-            if k not in _KEYS or re.search('price|labor|workbook|xlsx|^mode$', k, re.I):
+            if (k not in _KEYS or not valid_slot(k, v) or re.search('price|labor|workbook|xlsx|^mode$', k, re.I)
+                    or k == 'summary' and isinstance(v, dict) and 'quantityMode' not in value):
                 raise ValueError('Invalid BOM field')
             assert_pure(v)
     elif isinstance(value, list):
@@ -260,11 +279,61 @@ def build_bom_result(drawing, text, model_label, reasoning_effort, analysis_dept
     return assert_pure(result)
 
 
-def analyze(pages, notes, channel, critic, effort, depth, event, version, on_audit):
+# Approval binds the original file to an inspected raster and template version.
+APPROVED_TABLES = {}
+TABLE_VERSION = 1
+
+
+def try_direct_bom(context, notes, effort, depth, event, version):
+    pipeline.check_cancelled(event)
+    if depth != 'smart' or notes or effort not in ('medium', 'high') or len(context) != 1:
+        return None
+    page = context[0]
+    try:
+        if (APPROVED_TABLES.get(page['fileDigest']) != (TABLE_VERSION, page['digest'])
+                or page['encrypted'] or page['fileIndex'] or page['sourcePage'] != 1
+                or bom_rules.graphics_risk(context) or len(page['blocks']) != 1):
+            return None
+        title = re.fullmatch(r'Harness ([A-Z][A-Z0-9-]*) ([1-9]\d{0,6}) mm per piece', page['blocks'][0]['text'])
+        rows = bom_rules.table_evidence(context)
+        if (not title or not rows or page['tables'][0]['header'] !=
+                ['No', 'Category', 'Spec', 'Brand', 'Color', 'Unit', 'Net', 'Cut']):
+            return None
+        items = []
+        for row, cells in zip(rows, page['tables'][0]['rows'], strict=True):
+            if (not _is_meaningful_meta(row['brand']) or not re.fullmatch('[A-Z][A-Z0-9-]+', row['brand'])
+                    or row['category'] != 'Wire' or row['unit'] != 'M'
+                    or not re.fullmatch(r'UL(?:1007|1015|1332) \d{2}AWG', row['spec'])
+                    or row['colorOrCode'] not in ('WH', 'BU', 'RD', 'BK', 'YL', 'GN', 'OG', 'BR', 'GY')):
+                return None
+            items.append(dict(bom_rules.project(row, bom_rules.ITEM_FIELDS),
+                              netQty=float(row['netQty']), cutQty=float(row['cutQty']),
+                              customerSupplied=False, sourceTag='图纸BOM', style='normal',
+                              drawingQty=f'{cells[6]} / {cells[7]} {cells[5]}',
+                              note=f"第 1 页 表 1 第 {row['no']} 行"))
+        drawing = BomDrawing.model_validate(dict(title=title[1], lengthMm=int(title[2]), bomItems=items,
+                                                manualReview=False, questions=[], techRequirements=[]))
+        items = [clean_material(m.model_dump()) for m in drawing.bomItems]
+        report = bom_rules.run_bom_rules(drawing, items, page_context=context, notes=notes, version=version)
+        state = bom_rules.ReviewState(items, report, [], version)
+        route = bom_rules.decide_routing('bom', depth, effort, context, notes, state, drawing)
+        if (route['criticEffort'] or not report.coverage or report.findings or report.bindings
+                or report.proposals or report.riskReasons or len({material_key(m) for m in items}) != len(items)):
+            return None
+        route.update(extractionEffort=None, fastPath=True)
+        pipeline.check_cancelled(event)
+        return build_bom_result(drawing, notes, '受控纯表解析', effort, depth, state=state, routing=route)
+    except (KeyError, TypeError, ValueError, IndexError, ArithmeticError):
+        return None
+
+
+def analyze(pages, notes, channel, critic, effort, depth, event, version, on_audit, *, private=None):
     context = pdf_extract.load_page_context(pages)
     plan = bom_rules.decide_routing('bom', depth, effort, context, notes)
     first = extract_bom(pages, notes, channel, plan['extractionEffort'], event)
     pipeline.check_cancelled(event)
+    if private is not None:
+        private['manual'] = first.manualReview
     drawing, state = bom_rules.check_drawing(first, context, notes, 'bom', version)
     route = bom_rules.decide_routing('bom', depth, effort, context, notes, state, drawing)
     review = error = None
@@ -279,9 +348,124 @@ def analyze(pages, notes, channel, critic, effort, depth, event, version, on_aud
         except pipeline.QuoteError:
             pipeline.check_cancelled(event)
             error = '反方复核失败，保留初审结果，请人工核对。'
-    return build_bom_result(drawing, notes, channel.label, effort, depth,
-                            critic.label if route['criticExecuted'] else None, review, error,
-                            state=state, routing=route, originals=first.bomItems)
+    result = build_bom_result(drawing, notes, channel.label, effort, depth,
+                              critic.label if route['criticExecuted'] else None, review, error,
+                              state=state, routing=route, originals=first.bomItems)
+    if private is not None and review and review.overallVerdict != 'pass' and not review.findings:
+        private['manual'] = True
+    return result
+
+
+def drawing_from_result(result):
+    data = bom_rules.project(result, bom_rules.DRAWING_FIELDS)
+    data['bomItems'] = []
+    for i, item in enumerate(result['bomItems']):
+        if (type(item.get('sourceIndex')) is not int or item['sourceIndex'] != i
+                or type(item['isMainMaterial']) is not bool or item['isMainMaterial'] != (item['cutQty'] > 0)
+                or not isinstance(item['originalSpec'], str)):
+            raise ValueError('Invalid row')
+        data['bomItems'].append(bom_rules.project(item, bom_rules.ITEM_FIELDS))
+    return BomDrawing.model_validate(data)
+
+
+class RevisionRow(pipeline.Fields):
+    previousIndex: int | None = Field(ge=0, le=99)
+    category: str
+    spec: str
+    brand: str
+    colorOrCode: str
+    unit: Literal['M', 'PCS', 'SET', 'G', 'ML']
+    netQty: float = Field(ge=0, le=100000)
+    cutQty: float = Field(ge=0, le=100000)
+    customerSupplied: bool
+    note: str
+    drawingQty: str
+    sourceTag: Literal['图纸BOM', '隐含辅料', '备选', '客供']
+
+
+class Revision(pipeline.Fields):
+    jobId: str
+    projectId: str | None = None
+    expectedRevision: int = Field(ge=0)
+    title: str
+    lengthMm: int | None = Field(gt=0, le=1000000)
+    bomItems: list[RevisionRow] = Field(min_length=1, max_length=100)
+    questions: list[str] = Field(max_length=50)
+    techRequirements: list[str] = Field(max_length=50)
+
+
+def parse_revision(body):
+    try:
+        revision = Revision.model_validate(body)
+        if 'projectId' in body and not revision.projectId:
+            raise ValueError
+        used = set()
+        for item in revision.bomItems:
+            if (item.netQty > item.cutQty or (item.sourceTag == '客供') != item.customerSupplied
+                    or (item.sourceTag == '备选') != (item.cutQty == 0)
+                    or item.customerSupplied and item.netQty == 0
+                    or item.unit in ('PCS', 'SET') and (item.netQty % 1 or item.cutQty % 1)
+                    or item.previousIndex in used):
+                raise ValueError
+            if item.previousIndex is not None:
+                used.add(item.previousIndex)
+        if not any(r.cutQty for r in revision.bomItems):
+            raise ValueError
+        return revision
+    except (ValueError, TypeError):
+        raise pipeline.QuoteError('修订字段、版本、来源或用量无效，请检查每行物料。', 400) from None
+
+
+def revised_result(previous, revision, context, notes, version, original_manual):
+    old = previous['bomItems']
+    mapped, originals, items = {}, [], []
+    for i, item in enumerate(revision.bomItems):
+        index = item.previousIndex
+        if index is not None and index >= len(old):
+            raise pipeline.QuoteError('修订行号无效。', 400)
+        before = old[index] if index is not None else {}
+        style = 'warn' if before.get('style') == 'warn' else 'uv' if item.sourceTag == '隐含辅料' else 'normal'
+        row = clean_material(dict(item.model_dump(exclude={'previousIndex'}), style=style))
+        if before and material_key(before) == material_key(row):
+            mapped[index] = i
+        items.append(row)
+        originals.append(before.get('originalSpec', before.get('spec', item.spec)))
+    auto = {pipeline.blocker_question_text(f) for f in previous['auditFindings'] if f['severity'] == 'blocker'}
+    try:
+        drawing = BomDrawing.model_validate(dict(title=revision.title, lengthMm=revision.lengthMm, bomItems=items,
+                                                questions=[q for q in revision.questions if q not in auto],
+                                                techRequirements=revision.techRequirements, manualReview=original_manual))
+    except ValidationError:
+        raise pipeline.QuoteError('请检查修订的物料和用量。', 400) from None
+    report = bom_rules.run_bom_rules(drawing, items, page_context=context, notes=notes, version=version)
+    if not context:
+        report.findings.append(dict(origin='rule', ruleId='missing_evidence', severity='warning',
+                                    targetType='drawing', targetIndex=None, category='工程校验',
+                                    issue='缺原图证据，无法逐行核验', evidence='原始核验资料不可用',
+                                    suggestion='请人工核对原图。', suggestedQty=None))
+    for prior in previous['auditFindings']:
+        if prior.get('origin') != 'critic':
+            continue
+        finding = dict(prior)
+        index = prior['targetIndex']
+        if index is not None:
+            finding['targetIndex'] = mapped.get(index)
+            if index not in mapped:
+                finding.update(targetType='drawing', evidence=f"原第 {index+1} 行：{prior['evidence']}")
+        report.findings.append(finding)
+    state = bom_rules.ReviewState(items, report, [], version)
+    status = previous['audit']['status']
+    result = build_bom_result(drawing, notes, previous['modelLabel'], previous['reasoningEffort'],
+                              previous['analysisDepth'], previous.get('criticModelLabel'),
+                              audit_error='复核失败' if status == 'failed' else None, state=state,
+                              routing=previous.get('routing'))
+    result['audit'].update(status=status, summary='人工修订，已执行本地规则，未重新调用反方')
+    if result.get('routing'):
+        # Escalation reasons describe the original row numbers, which may no longer exist.
+        result['routing'] = dict(result['routing'], escalationReasons=[])
+    for row, spec in zip(result['bomItems'], originals):
+        row['originalSpec'] = spec
+    return assert_pure(result)
 
 
 def round_qty(value):
@@ -290,6 +474,7 @@ def round_qty(value):
 
 
 def compile_bom_project(project, items, results):
+    assert_pure(list(results.values()))
     materials = {}
     questions, findings = [], []
     verdicts = {'pass': 0, 'needs_review': 1, 'high_risk': 2}
@@ -359,6 +544,16 @@ def compile_bom_project(project, items, results):
                 'netQty': round_qty(net), 'cutQty': round_qty(cut),
                 'colorOrCode': material.get('colorOrCode', ''), 'auditStatus': mat_status,
             })
+    evidence = bom_rules.project_evidence(items, results, 'bomItems')
+    cross, risks = bom_rules.check_project_consistency(assert_pure(evidence), set_mode)
+    findings.extend(assert_pure(cross))
+    for row in materials.values():
+        for part in row['breakdown']:
+            if issues := risks.get((part['jobId'], part['sourceIndex'])):
+                part['auditStatus'] = row['auditStatus'] = 'needs_review'
+                if row['auditSeverity'] != 'blocker':
+                    row['auditSeverity'] = 'warning'
+                row['riskNotes'].extend(issue for issue in issues if issue not in row['riskNotes'])
     failed = sum(item['status'] == 'failed' for item in items)
     if verdict == 'pass' and (any(item['included'] and item['status'] != 'completed' for item in items)
                               or any(r['auditStatus'] == 'needs_review' for r in materials.values())):
@@ -367,9 +562,9 @@ def compile_bom_project(project, items, results):
         row['itemCount'] = len(row['jobIds'])
         for field in ('setNetQty', 'setCutQty', 'orderNetQty', 'orderCutQty'):
             row[field] = None if field.startswith('set') and not set_mode else round_qty(row[field])
-    return assert_pure(pure({'criticCount': sum(bool((r.get('routing') or {}).get('criticExecuted')) for r in results.values()),
+    return assert_pure({'criticCount': sum(bool((r.get('routing') or {}).get('criticExecuted')) for r in results.values()),
             'criticFailureCount': sum(r['audit']['status'] == 'failed' for r in results.values()),
             'aggregatedBom': list(materials.values()), 'questions': list(dict.fromkeys(questions)),
             'auditFindings': findings, 'manualReview': verdict != 'pass', 'overallVerdict': verdict,
             'itemCount': len(items), 'completedCount': len(results), 'failedCount': failed,
-            'includedCount': sum(bool(item['included']) for item in items), 'materialCount': len(materials)}))
+            'includedCount': sum(bool(item['included']) for item in items), 'materialCount': len(materials)})

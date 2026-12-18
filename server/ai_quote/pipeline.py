@@ -1,6 +1,10 @@
 """One product per request. Only validated visual extraction crosses into the Excel builder."""
 import asyncio
 import base64
+import hashlib
+import random
+import threading
+from email.utils import parsedate_to_datetime
 import importlib.util
 import json
 import logging
@@ -153,12 +157,14 @@ class Drawing(Fields):
 
 def render_pages(uploads, folder):
     pages = []
-    records = []
+    records, candidates = [], []
     for file_index, upload in enumerate(uploads):
         suffix = Path(upload.filename or '').suffix.lower()
         try:
             if suffix == '.pdf':
-                with fitz.open(stream=upload.read(), filetype='pdf') as doc:
+                raw = upload.read()
+                digest = hashlib.sha256(raw).hexdigest()
+                with fitz.open(stream=raw, filetype='pdf') as doc:
                     if not doc.is_pdf or doc.needs_pass or not doc.page_count:
                         raise QuoteError('请上传能直接打开的未加密 PDF。')
                     if len(pages) + doc.page_count > MAX_PAGES:
@@ -170,12 +176,15 @@ def render_pages(uploads, folder):
                         pix = page.get_pixmap(matrix=matrix, alpha=False)
                         pix.save(str(target))
                         record = pdf_extract.png_record(target, len(pages), file_index, page.number + 1)
-                        records.append(pdf_extract.extract_pdf_page_context(page, matrix, pix, record))
+                        record.update(fileDigest=digest, encrypted=bool((doc.metadata or {}).get('encryption')))
+                        records.append(pdf_extract.extract_pdf_page_context(page, matrix, pix, record, candidates))
                         pages.append(target)
             elif suffix in {'.jpg', '.jpeg', '.png'}:
                 if len(pages) >= MAX_PAGES:
                     raise QuoteError('每个产品最多提交 6 页。')
                 target = folder / f'page-{len(pages)}.png'
+                digest = hashlib.sha256(upload.read()).hexdigest()
+                upload.stream.seek(0)
                 with Image.open(upload.stream, formats=['PNG', 'JPEG']) as image:
                     if image.width * image.height > 24000000 or image.n_frames != 1:
                         raise QuoteError('请上传不超过 2400 万像素的单帧图片。')
@@ -184,7 +193,7 @@ def render_pages(uploads, folder):
                     canvas = Image.new('RGB', image.size, 'white')
                     canvas.paste(image, mask=image.getchannel('A'))
                     canvas.save(target)
-                records.append(pdf_extract.png_record(target, len(pages), file_index))
+                records.append(dict(pdf_extract.png_record(target, len(pages), file_index), fileDigest=digest))
                 pages.append(target)
             else:
                 raise QuoteError('仅支持 PDF、JPG、PNG 文件。')
@@ -194,6 +203,7 @@ def render_pages(uploads, folder):
             raise QuoteError('图纸渲染后过大，请减少页数或缩小图像。')
     if records:
         pdf_extract.write_page_context(folder, records)
+        pdf_extract.publish_rois(folder, pages, records, candidates)
     return pages
 
 
@@ -218,8 +228,9 @@ unitPrice 为每单位含税人民币参考价。{'可按同类物料估价，�
 电测、外观、包装人工分别按每件一次列出，优先选用这些标准工序名：{', '.join(processes)}。'''
     user_text = f'订单数量 {quantity} 件。补充要求：{text or "无"}'
     user_text += pdf_extract.format_context_for_prompt(pdf_extract.load_page_context(pages))
+    images, user_text = prepare_images(pages, user_text)
     output = call_model_json(channel, reasoning_effort, instructions, user_text,
-                             encode_pages(pages), Drawing.model_json_schema(), 'harness', cancel_event=cancel_event)
+                             images, Drawing.model_json_schema(), 'harness', cancel_event=cancel_event)
     try:
         return validate_response(Drawing, output, channel)
     except (ValueError, RecursionError, TypeError):
@@ -229,6 +240,16 @@ unitPrice 为每单位含税人民币参考价。{'可按同类物料估价，�
 
 def encode_pages(pages):
     return [base64.b64encode(page.read_bytes()).decode('ascii') for page in pages]
+
+
+def prepare_images(pages, user_text):
+    images = encode_pages(pages)
+    context = pdf_extract.load_page_context(pages)
+    for entry, raw in pdf_extract.load_rois(pages, context):
+        images.append(base64.b64encode(raw).decode('ascii'))
+        user_text += (f"\n图 {len(images)} 是第 {entry['pageIndex']+1} 页表 {entry['tableIndex']+1} 的局部放大，"
+                      "仅用于核对，勿重复计量，仍须检查各整页的图形与端别。")
+    return images, user_text
 
 
 def strict_schema(schema):
@@ -243,6 +264,30 @@ def strict_schema(schema):
     if 'const' in schema:
         converted['enum'] = [schema['const']]
     return converted
+
+
+def inflight_limit():
+    try:
+        return max(1, min(12, int(os.environ.get('AI_QUOTE_MAX_UPSTREAM_INFLIGHT', '6'))))
+    except ValueError:
+        return 6
+
+
+UPSTREAM = threading.BoundedSemaphore(inflight_limit())
+
+
+def retry_after_seconds(header):
+    value = (header or '').strip()
+    if re.fullmatch('[0-9]+', value):
+        digits = value.lstrip('0') or '0'
+        return int(digits) if len(digits) <= 2 else float('inf')
+    try:
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=timezone.utc)
+        return max(0, (date - datetime.now(timezone.utc)).total_seconds())
+    except (ValueError, OverflowError, TypeError):
+        return 0
 
 
 def call_model_json(channel, reasoning_effort, instructions, user_text, images, schema, schema_name,
@@ -280,13 +325,16 @@ def call_model_json(channel, reasoning_effort, instructions, user_text, images, 
         check_cancelled(cancel_event)
         attempt_started = time.monotonic()
         upstream_status = None
+        retry_after = 0
 
         async def request():
-            nonlocal upstream_status
+            nonlocal upstream_status, retry_after
             async with httpx.AsyncClient(timeout=MODEL_TIMEOUT, follow_redirects=False) as client:
                 async with client.stream('POST', channel.endpoint, headers=headers, json=body) as response:
                     upstream_status = response.status_code
                     check_deadline(deadline)
+                    if upstream_status == 429:
+                        retry_after = retry_after_seconds(response.headers.get('retry-after'))
                     if not response.is_success:
                         raise await http_status_error(response, channel, attempt_started, deadline, cancel_event)
                     if 'text/event-stream' in response.headers.get('content-type', '').lower():
@@ -296,8 +344,19 @@ def call_model_json(channel, reasoning_effort, instructions, user_text, images, 
                     return read_model_output(response.json(), channel.key)
 
         try:
-            check_deadline(deadline)
-            return asyncio.run(await_upstream(request, deadline, cancel_event))
+            while True:
+                check_cancelled(cancel_event)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                if UPSTREAM.acquire(timeout=min(.05, remaining)):
+                    break
+            try:
+                check_cancelled(cancel_event)
+                check_deadline(deadline)
+                return asyncio.run(await_upstream(request, deadline, cancel_event))
+            finally:
+                UPSTREAM.release()
         except (TimeoutError, httpx.TimeoutException):
             log_upstream_failure(channel, upstream_status, 'timeout', attempt_started)
             failure, retryable = QuoteError(MODEL_TIMEOUT_MESSAGE, 504), True
@@ -314,13 +373,21 @@ def call_model_json(channel, reasoning_effort, instructions, user_text, images, 
             failure, retryable = QuoteError(MODEL_INCOMPLETE_MESSAGE, 502), False
 
         check_cancelled(cancel_event)
-        if (not retryable or attempt == MODEL_MAX_RETRIES
-                or deadline - time.monotonic() <= MODEL_RETRY_BACKOFF_SECONDS):
+        if not retryable or attempt == MODEL_MAX_RETRIES:
+            raise failure from None
+        delay = MODEL_RETRY_BACKOFF_SECONDS
+        if upstream_status == 429:
+            base = delay * 2**attempt
+            delay = max(retry_after, base) + random.uniform(0, min(.5, base/4))
+            if delay > 15:
+                raise failure from None
+        if deadline - time.monotonic() <= delay:
             raise failure from None
         if cancel_event is None:
-            time.sleep(MODEL_RETRY_BACKOFF_SECONDS)
+            time.sleep(delay)
         else:
-            cancel_event.wait(MODEL_RETRY_BACKOFF_SECONDS)
+            cancel_event.wait(delay)
+        check_cancelled(cancel_event)
 
 
 def check_cancelled(cancel_event):
@@ -684,8 +751,9 @@ JSON 的 targetIndex、marketPrices[].materialIndex 从 0 开始。summary、iss
     if state:
         data['engineering'] = state.prompt()
     user_text = json.dumps(data, ensure_ascii=False) + pdf_extract.format_context_for_prompt(pdf_extract.load_page_context(pages))
+    images, user_text = prepare_images(pages, user_text)
     output = call_model_json(channel, reasoning_effort, instructions, user_text,
-                             encode_pages(pages), AuditReview.model_json_schema(), 'harness_audit',
+                             images, AuditReview.model_json_schema(), 'harness_audit',
                              cancel_event=cancel_event)
     try:
         return validate_response(AuditReview, output, channel, audit=True)
@@ -1197,6 +1265,9 @@ def compile_project(project, items, results, pages, settings):
     for spec in conflicts:
         questions.append({'question': f'{spec} 存在不同人工单价或单价待确认，请统一核价。', 'severity': 'blocker'})
 
+    evidence = bom_rules.project_evidence(items, results, 'materials')
+    cross, _ = bom_rules.check_project_consistency(evidence, is_set)
+    findings.extend(dict(entry, suggestedPrice=None) for entry in cross)
     workbook_spec = {
         'title': project['name'] + ' · 内部复核稿', 'batchSummaryIsSet': is_set,
         'pricingMode': 'ai_estimate',

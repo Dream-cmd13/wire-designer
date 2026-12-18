@@ -359,7 +359,231 @@ def offline():
           and total['skips'] >= 1 and not total['wrongSkip'] and total['riskTP'] and total['riskTN']
           and m['pitfallRecall'] >= .95 and m['falsePositiveRate'] <= .05)
     print('OFFLINE_OK' if ok else 'OFFLINE_FAILED', failed, 'integration', run.testsRun)
-    return 0 if ok else 1
+    if not ok:
+        return 1
+    with patch.object(socket.socket, 'connect', local_only), patch('socket.getaddrinfo', side_effect=forbidden) as dns:
+        return offline_p1(external, dns)
+
+
+def p1_score(result, expected, calls, risk, aggregate):
+    actual = [(r['category'], r['spec'], r['brand'], r['colorOrCode'], r['customerSupplied'], r['unit'],
+               r['netQty'], r['cutQty'], r['drawingQty']) for r in result['bomItems']]
+    route = result['routing']
+    observed = dict(title=result['title'], length=result['lengthMm'], rows=actual, risk=risk,
+                    route=(route['fastPath'], route['cacheHit'], route['criticExecuted'], result['audit']['status']),
+                    calls=calls, aggregate=aggregate, warnings=[f['ruleId'] for f in result['auditFindings']])
+    return [key for key in expected if observed[key] != expected[key]]
+
+
+def offline_p1(external, dns):
+    import copy
+    import httpx
+    try:
+        import psutil
+        memory = psutil.Process()
+        def resident():
+            return memory.memory_info().rss
+    except ImportError:
+        import sys
+        if sys.platform == 'win32':
+            import ctypes
+            def resident():
+                counters = (ctypes.c_size_t * 12)()
+                size = ctypes.sizeof(counters)
+                if not ctypes.windll.psapi.GetProcessMemoryInfo(ctypes.windll.kernel32.GetCurrentProcess(), counters, size):
+                    raise ctypes.WinError()
+                return counters[2]
+        else:
+            import resource
+            def resident():
+                return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == 'darwin' else 1024)
+    from contextlib import ExitStack
+    from functools import wraps
+    from threading import Lock, Thread
+    from . import jobs, test_bom_p1 as fixtures
+    from .test_quote import QuoteTest
+
+    # Manual truth is deliberately independent of the replay, renderer and purchasing keys.
+    truth = dict(title='A17', length=600, warnings=[], aggregate=None, rows=[
+        ('Wire', 'UL1332 28AWG', 'ABC', 'WH', False, 'M', .6, .63, '600 / 630 mm'),
+        ('Wire', 'UL1332 28AWG', 'ABC', 'BU', False, 'M', .6, .645, '600 / 645 mm')])
+    routes = {
+        'cold': ((False, False, False, 'auto_passed'), (1, 0, 1, 0)),
+        'hot': ((False, True, False, 'auto_passed'), (0, 0, 0, 0)),
+        'direct': ((True, False, False, 'auto_passed'), (0, 0, 0, 0)),
+        'visual': ((False, False, True, 'completed'), (1, 1, 2, 0)),
+        'failed': ((False, False, True, 'failed'), (1, 1, 2, 0)),
+        'retry': ((False, False, False, 'auto_passed'), (1, 0, 2, 1)),
+    }
+    seen, failed, negative = set(), [], []
+    counts, stages = Counter(), Counter()
+    lock = Lock()
+    stop = Event()
+    peak = [0]
+
+    def monitor_memory():
+        while not stop.wait(.02):
+            peak[0] = max(peak[0], resident())
+    raw, marked = fixtures.controlled(), fixtures.controlled('joint')
+    model = fixtures.channel()
+    original_client = httpx.AsyncClient
+    samples = defaultdict(list)
+
+    def respond(request):
+        body = json.loads(request.content)
+        audit = body['text']['format']['name'] == 'harness_bom_audit'
+        with lock:
+            counts['http'] += 1
+            counts['body'] += len(request.content)
+            if group == 'retry' and counts['http'] == 1:
+                counts['429'] += 1
+                return httpx.Response(429, headers={'Retry-After': '0'})
+        if group == 'failed' and audit:
+            return httpx.Response(400)
+        return httpx.Response(200, json=QuoteTest().model_result('gpt', review() if audit else fixtures.replay_table()))
+
+    def timed(owner, key, name):
+        original = getattr(owner, key)
+
+        @wraps(original)
+        def measure(*args, **kwargs):
+            start = time.perf_counter()
+            try:
+                value = original(*args, **kwargs)
+                if name == 'render':
+                    pages, ctx = value, pdf_extract.load_page_context(value)
+                    rois = pdf_extract.load_rois(pages, ctx)
+                    sizes = [p.stat().st_size for p in pages]
+                    counts['pages'] += sum(sizes)
+                    counts['roi'] += sum(len(data) for _, data in rois)
+                    counts['base64'] += sum(4*((n+2)//3) for n in sizes+[len(data) for _, data in rois])
+                return value
+            finally:
+                with lock:
+                    stages[name] += time.perf_counter()-start
+                    counts[name] += 1
+                    if name == 'worker':
+                        stages['queue'] += start-submitted[0] if submitted else 0
+        stack.enter_context(patch.object(owner, key, measure))
+
+    def submit(store, data, user, bypass):
+        submitted[:] = [time.perf_counter()]
+        task = store.submit_bom_job(user, [upload(data)], '', 'gpt', model, 'high', 'smart', 'gpt', model,
+                                    selection=('gpt', 'gpt'), bypass_cache=bypass)
+        if not store.wait_for_idle(20):
+            raise RuntimeError('worker timeout')
+        saved = store.get_bom_job(user, task['id'])
+        with store.connection() as db:
+            meta = json.loads(db.execute('SELECT meta_json FROM ai_quote_jobs WHERE id=?', (task['id'],)).fetchone()[0])
+        return saved['result'], [p['pageIndex'] for p in meta['context'] if p['graphicRisk']]
+
+    with ExitStack() as stack:
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        sampler = Thread(target=monitor_memory, daemon=True)
+        sampler.start()
+        stack.callback(sampler.join)
+        stack.callback(stop.set)
+        store = jobs.JobStore(root / 'runs')
+        stack.callback(store.close)
+        stack.enter_context(patch.object(httpx, 'AsyncClient', new=lambda **kw:
+                                        original_client(transport=httpx.MockTransport(respond), **kw)))
+        stack.enter_context(patch.object(pipeline, 'MODEL_RETRY_BACKOFF_SECONDS', 0))
+        stack.enter_context(patch.object(bom_extract, 'resolve_models', return_value=(model, model)))
+        pages = pipeline.render_pages([upload(raw)], root)
+        approval = {hashlib.sha256(raw).hexdigest(): (1, hashlib.sha256(pages[0].read_bytes()).hexdigest())}
+        submitted = []
+        for owner, key, name in [(pipeline, 'render_pages', 'render'), (bom_extract, 'extract_bom', 'extract'),
+                                 (bom_extract, 'audit_bom', 'review'), (bom_rules, 'run_bom_rules', 'rules'),
+                                 (jobs.JobStore, 'transition', 'db'), (jobs.JobStore, 'run_bom_job', 'worker')]:
+            timed(owner, key, name)
+        for group in [*routes, 'project2', 'project4', 'project8']:
+            batch = group.startswith('project')
+            rounds = 1 if group in ('failed', 'retry') else 30
+            peak[0] = resident()
+            for index in range(-1, rounds):
+                counts.clear()
+                stages.clear()
+                ident = f'{group}-{index}'
+                if ident in seen:
+                    failed.append(ident)
+                seen.add(ident)
+                start = time.perf_counter()
+                aggregate = expected_aggregate = None
+                if batch:
+                    store.project_concurrency = int(group[-1])
+                    pid = store.create_bom_project('batch', dict(name='A17', setQuantity=7, modelKey='gpt',
+                                                                 criticModelKey='gpt'))['id']
+                    for n in range(1, 9):
+                        store.upload_bom_project_item('batch', pid, [upload(raw)],
+                                                      (str(n), n, f'P{n}', 'A17', '', 1, 1, True))
+                    submitted[:] = [time.perf_counter()]
+                    store.start_bom_project('batch', pid, bypass_cache=True)
+                    if not store.wait_for_idle(20):
+                        raise RuntimeError('project timeout')
+                    project = store.get_bom_project('batch', pid)
+                    result = project['items'][0]['result']
+                    risk = [p['pageIndex'] for child in project['items']
+                            for p in pdf_extract.load_page_context(sorted((store.pages / child['id']).glob('page-*.png')))
+                            if p['graphicRisk']]
+                    aggregate = [(m['colorOrCode'], m['orderCutQty'], len(m['breakdown']))
+                                 for m in project['aggregatedBom']]
+                    expected_aggregate = [('WH', 35.28, 8), ('BU', 36.12, 8)]
+                    route, expected_calls = routes['cold'][0], (8, 0, 8, 0)
+                else:
+                    with patch.dict(bom_extract.APPROVED_TABLES, approval if group == 'direct' else {}, clear=True):
+                        # A new subject for every cold run, one persistent subject for all warm hits.
+                        user = ident if group == 'cold' else 'cold-0'
+                        result, risk = submit(store, marked if group in ('visual', 'failed') else raw,
+                                              user, group in ('visual', 'failed', 'retry'))
+                    route, expected_calls = routes[group]
+                elapsed = time.perf_counter()-start
+                attempts = counts['http']
+                calls = (counts['extract'], counts['review'], attempts, attempts-counts['extract']-counts['review'])
+                expected = dict(truth, calls=expected_calls, route=route, aggregate=expected_aggregate,
+                                risk=[0] if group in ('visual', 'failed') else [])
+                errors = p1_score(result, expected, calls, risk, aggregate)
+                if errors:
+                    failed.append((ident, errors))
+                if index < 0:
+                    continue
+                stages['total'] = elapsed
+                stages['model'] = stages['extract'] + stages['review']
+                stages['queue'] = max(0, stages['queue'] / counts['worker'] - (0 if batch else stages['render']))
+                samples[group].append(dict(stages, rss=resident()))
+                if ident == 'visual-0':
+                    for name in ('missing', 'extra', 'color', 'scale', 'part', 'skip', 'merge'):
+                        broken = copy.deepcopy(result)
+                        rows = broken['bomItems']
+                        if name == 'missing':
+                            rows.pop()
+                        elif name == 'extra':
+                            rows.append(rows[0])
+                        elif name == 'color':
+                            rows[0]['colorOrCode'] = 'BK'
+                        elif name == 'scale':
+                            rows[0]['cutQty'] *= 1000
+                        elif name == 'part':
+                            broken['title'] = 'A18'
+                        elif name == 'skip':
+                            broken['routing']['criticExecuted'] = False
+                        if p1_score(broken, expected, calls, risk, [('WH', 26.775, 4)] if name == 'merge' else None):
+                            negative.append(name)
+            values = samples[group]
+            print('P1', group, len(values), 'calls(extract,review,http,retry)', calls,
+                  'initial', 'N/A' if not calls[0] else 'replay', '429', counts['429'],
+                  'bytes', {k: counts[k] for k in ('pages', 'roi', 'base64', 'body')},
+                  'ms(p50,p95)', {name: [round(percentile([v.get(name, 0) for v in values], p)*1000, 2)
+                                          for p in (.5, .95)] for name in ('render','queue','model','rules','db','total')},
+                  'peak_rss', max(peak[0], max(v['rss'] for v in values)),
+                  'drawings/s', round((8 if batch else 1)*len(values)/sum(v['total'] for v in values), 3), flush=True)
+    run = unittest.TestResult()
+    unittest.defaultTestLoader.loadTestsFromModule(fixtures).run(run)
+    failed.extend(t.id() for t, _ in run.errors + run.failures + run.skipped)
+    if external or dns.called or len(negative) != 7 or len(samples) != 9 or not run.testsRun:
+        failed.append('incomplete or external')
+    print('P1_OFFLINE_FAILED' if failed else 'P1_OFFLINE_OK', failed, 'samples', sum(map(len, samples.values())),
+          'negative', negative, 'integration', run.testsRun)
+    return 1 if failed else 0
 
 
 def load_private(directory):

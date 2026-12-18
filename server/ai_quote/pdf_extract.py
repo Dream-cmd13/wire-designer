@@ -1,5 +1,7 @@
 """Bounded, local, per-render evidence. All coordinates refer to the emitted PNG."""
 import hashlib
+import io
+import statistics
 import json
 import logging
 import math
@@ -27,6 +29,7 @@ def png_record(path, page_index, file_index, source_page=1):
     return dict(pageIndex=page_index, fileIndex=file_index, sourcePage=source_page, png=path.name,
                 width=width, height=height, digest=hashlib.sha256(path.read_bytes()).hexdigest(),
                 sourceKind='image', rotation=0, cropBox=[0, 0, width, height], hasVectorText=False,
+                inspectionVersion=1, graphicRisk=True, imageCount=1, encrypted=False,
                 quality='unavailable', blocks=[], tables=[], reasons=[], elapsedMs=0)
 
 
@@ -47,10 +50,67 @@ def unsafe(text):
                    for c in text))
 
 
-def extract_pdf_page_context(page, matrix, pix, record):
+def grid_only(page, tables, blocks, traces, paths):
+    """Prove the simple template, including ink *inside* the table."""
+    if (page.parent.is_repaired or page.parent.xref_get_key(page.xref, 'Group')[0] != 'null'
+            or len(tables) != 1 or page.get_images() or page.get_xobjects() or page.parent.get_ocgs()
+            or page.annot_xrefs() or page.get_links() or page.first_widget
+            or any(kind not in ('fill-text', 'stroke-path') for kind, *_ in page.get_bboxlog())):
+        return False
+    rect, values, bounds, cells = tables[0]
+    x0, y0, x1, y1 = rect
+    titles = [b for b in blocks if b[3] < y0]
+    if len(titles) != 1 or not re.fullmatch(
+            r'(?:Harness|线束)\s+[\w.-]+\s+[1-9]\d{0,6}\s*mm\s*(?:per piece|每件|单件)',
+            titles[0][4].strip(), re.I):
+        return False
+    # Only independent, complete grid lines. Duplicates and partial overlays fail closed.
+    xs = [c[0] for c in cells[0]] + [x1]
+    ys = [b[1] for b in bounds] + [y1]
+    edges = {(x, y0, x, y1) for x in xs} | {(x0, y, x1, y) for y in ys}
+    for path in paths:
+        if (path['type'] != 's' or path['layer'] or path['closePath'] or path['stroke_opacity'] != 1
+                or not 0 < path['width'] <= 1.5 or path['dashes'] != '[] 0' or max(path['color']) > .5):
+            return False
+        for segment in path['items']:
+            if segment[0] != 'l':
+                return False
+            a, b = sorted(segment[1:])
+            edge = (*a, *b)
+            if edge not in edges:
+                return False
+            edges.remove(edge)
+    if edges:
+        return False
+    expected = {tuple(titles[0][:4]): titles[0][4].strip()}
+    for i, row in enumerate(cells):
+        for j, cell in enumerate(row):
+            if cell != (xs[j], ys[i], xs[j+1], ys[i+1]):
+                return False
+            expected[cell] = values[i][j]
+    if len(traces) > len(expected) or len(expected) > 500:
+        return False
+    for trace in traces:
+        if (trace['type'] or trace['layer'] or trace['opacity'] != 1 or trace['dir'] != (1, 0)
+                or trace['font'] != 'Helvetica' or max(trace['color']) > .5):
+            return False
+        region = next((r for r in expected if fitz.Rect(trace['bbox']) in fitz.Rect(r)), None)
+        if not region or not fitz.Rect(region) in page.rect:
+            return False
+        chars = trace['chars']
+        if (not chars or any(not glyph or fitz.Rect(box) not in fitz.Rect(region) for _, glyph, _, box in chars)
+                or any(b[3][0] < a[3][2] - .1 for a, b in zip(chars, chars[1:]))):
+            return False
+        text = ''.join(chr(c[0]) for c in chars)
+        if text != expected.pop(region) or not re.fullmatch(r'[A-Za-z0-9 ._-]+', text):
+            return False
+    return not expected
+
+
+def extract_pdf_page_context(page, matrix, pix, record, candidates=None):
     start = time.monotonic()
     reasons = record['reasons']
-    record.update(rotation=page.rotation, cropBox=list(page.cropbox), sourceKind='scanned_pdf')
+    record.update(imageCount=0, rotation=page.rotation, cropBox=list(page.cropbox), sourceKind='scanned_pdf')
 
     def box(rect):
         return normalized_box(rect, page.rotation_matrix, matrix, pix)
@@ -60,17 +120,21 @@ def extract_pdf_page_context(page, matrix, pix, record):
         if len(blocks) > 200:
             reasons.append('block_limit')
         blocks = sorted(blocks[:200], key=lambda b: (int(b[0] / max(1, page.rect.width / 2)), b[1], b[0]))
+        images = page.get_image_info()
+        record['imageCount'] = len(images)
+        if page.parent.get_ocgs():
+            reasons.append('hidden_layers')
         if not blocks:
             reasons.append('no_text')
             return record
-        images = page.get_image_info()
         if any(fitz.Rect(im['bbox']).get_area() > .55 * page.rect.get_area() for im in images):
             reasons.append('scan_overlay')
         else:
             record['sourceKind'] = 'vector_pdf'
         visible = []
         try:
-            for trace in page.get_texttrace():
+            traces = page.get_texttrace()
+            for trace in traces:
                 if trace['type'] not in (0, 1) or trace.get('opacity', 0) < .9 or (
                         trace.get('colorspace') in (1, 3) and min(trace.get('color', (1,))) > .95):
                     reasons.append('hidden_text')
@@ -109,6 +173,7 @@ def extract_pdf_page_context(page, matrix, pix, record):
                 try:
                     if angle:
                         page.set_rotation(0)
+                    paths = page.get_cdrawings(extended=True)
                     found = page.find_tables().tables
                     if len(found) > 3:
                         reasons.append('table_limit')
@@ -121,11 +186,16 @@ def extract_pdf_page_context(page, matrix, pix, record):
                         if any(unsafe(c) or len(c) > 160 for row in cells for c in row):
                             reasons.append('invalid_cell')
                             continue
-                        tables.append((tuple(t.bbox), cells, [tuple(row.bbox) for row in t.rows]))
+                        tables.append((tuple(t.bbox), cells, [tuple(row.bbox) for row in t.rows],
+                                       [list(row.cells) for row in t.rows]))
+                    try:
+                        record['graphicRisk'] = bool(images) or not grid_only(page, tables, blocks, traces, paths)
+                    except Exception:
+                        record['graphicRisk'] = True
                 finally:
                     if angle:
                         page.set_rotation(angle)
-                for rect, rows, bounds in tables:
+                for rect, rows, bounds, _ in tables:
                     record['tables'].append(dict(bbox=box(rect), header=rows[0], rows=rows[1:],
                                                  rowBoxes=[box(b) for b in bounds[1:]]))
                 if time.monotonic() - start > 1.5:
@@ -140,13 +210,130 @@ def extract_pdf_page_context(page, matrix, pix, record):
             record['blocks'] = [b for b in record['blocks'] if outside(b)]
         if not re.search(r'线束|harness|UL\s*\d{4}|AWG|端子|胶壳', content, re.I):
             reasons.append('no_engineering_marker')
+        if not reasons and candidates is not None:
+            collect_rois(page, matrix.a, tables, record, candidates)
     except Exception:
         reasons.append('extraction_failed')
     finally:
+        if reasons:
+            record['graphicRisk'] = True
         record['elapsedMs'] = round((time.monotonic() - start) * 1000)
         record['reasons'] = list(dict.fromkeys(reasons))
         record['quality'] = 'unavailable' if not record['hasVectorText'] else 'partial' if reasons else 'reliable'
     return record
+
+
+MAX_ROI = 1536 * 1024
+IMAGE_LIMIT = 24 * 1024 * 1024
+
+
+def collect_rois(page, zoom, tables, record, candidates):
+    for index, (bbox, _, bounds, _) in enumerate(tables):
+        try:
+            table = fitz.Rect(bbox)
+            height = statistics.median(fitz.Rect(b).height for b in bounds) * zoom
+            if (table.is_empty or table.get_area() >= .55 * page.rect.get_area()
+                    or (table.width * zoom >= 1400 and height >= 24)):
+                continue
+            display = table * page.rotation_matrix
+            clip = (display + (-4, -4, 4, 4)) & page.rect
+            z = min(300 / 72, 2046 / max(clip.width, clip.height))
+            rank = (height, record['pageIndex'], index)
+            if (clip.is_empty or not math.isfinite(z) or z < 1.25 * zoom
+                    or len(candidates) == 2 and rank >= candidates[-1][0]):
+                continue
+            similar = [entry for entry in candidates if entry[0][1] == rank[1]
+                       and (entry[1] & display).get_area() >= .9 * max(entry[1].get_area(), display.get_area())]
+            if similar and similar[0][0] <= rank:
+                continue
+            pix = page.get_pixmap(matrix=fitz.Matrix(z, z), clip=clip, alpha=False)
+            if not 0 < min(pix.width, pix.height) <= max(pix.width, pix.height) <= 2048:
+                continue
+            data = pix.tobytes('png')
+            if len(data) > MAX_ROI:
+                continue
+            info = dict(pageIndex=rank[1], tableIndex=index, pageDigest=record['digest'],
+                        bbox=record['tables'][index]['bbox'], width=pix.width, height=pix.height,
+                        digest=hashlib.sha256(data).hexdigest())
+            for entry in similar:
+                candidates.remove(entry)
+            candidates.append((rank, display, info, data))
+            candidates.sort(key=lambda entry: entry[0])
+            del candidates[2:]
+        except Exception:
+            logger.info('Skipping invalid table crop')
+
+
+def roi_name(p, t):
+    return f'p{p:03}-t{t:02}.png'
+
+
+def publish_rois(folder, pages, records, candidates):
+    directory = folder / 'roi'
+    if not candidates or len(pages) >= 6 or directory.is_symlink():
+        return
+    try:
+        directory.mkdir()
+        remaining = IMAGE_LIMIT - sum(p.stat().st_size for p in pages)
+        entries = []
+        for (_, p, t), _, info, data in candidates:
+            if remaining < len(data) or records[p]['quality'] != 'reliable':
+                continue
+            with tempfile.NamedTemporaryFile(dir=directory, delete=False) as file:
+                file.write(data)
+            os.replace(file.name, directory / roi_name(p, t))
+            entries.append(info)
+            remaining -= len(data)
+            if len(entries) + len(pages) == 6:
+                break
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as file:
+            file.write(encoded(dict(version=1, entries=entries)).encode())
+        os.replace(file.name, directory / 'manifest.json')
+    except OSError:
+        logger.info('Table crops unavailable')
+
+
+def load_rois(pages, context):
+    if not context or len(pages) >= 6:
+        return []
+    directory = pages[0].parent / 'roi'
+    manifest = directory / 'manifest.json'
+    try:
+        if (directory.is_symlink() or getattr(directory, 'is_junction', lambda: False)()
+                or manifest.is_symlink() or not manifest.is_file() or manifest.stat().st_size > 8192):
+            return []
+        value = json.loads(manifest.read_bytes())
+        entries = value['entries']
+        if value['version'] != 1 or not isinstance(entries, list) or len(entries) > min(2, 6-len(pages)):
+            return []
+        seen, images = set(), []
+        remaining = IMAGE_LIMIT - sum(p.stat().st_size for p in pages)
+        for entry in entries:
+            p, t = entry['pageIndex'], entry['tableIndex']
+            if (type(p) is not int or type(t) is not int or not 0 <= p < len(context)
+                    or not 0 <= t < len(context[p]['tables']) or (p, t) in seen):
+                return []
+            seen.add((p, t))
+            record = context[p]
+            path = directory / roi_name(p, t)
+            if (set(entry) != {'pageIndex', 'tableIndex', 'bbox', 'pageDigest', 'digest', 'width', 'height'}
+                    or record['quality'] != 'reliable' or record.get('inspectionVersion') != 1
+                    or record['digest'] != entry['pageDigest']
+                    or record['tables'][t]['bbox'] != entry['bbox'] or path.is_symlink()
+                    or not path.is_file() or path.stat().st_size > min(remaining, MAX_ROI)):
+                continue
+            raw = path.read_bytes()
+            if len(raw) > min(remaining, MAX_ROI) or hashlib.sha256(raw).hexdigest() != entry['digest']:
+                continue
+            with Image.open(io.BytesIO(raw), formats=['PNG']) as img:
+                if img.size != (entry['width'], entry['height']) or max(img.size) > 2048 or img.mode != 'RGB':
+                    continue
+                img.verify()
+            images.append((entry, raw))
+            remaining -= len(raw)
+        return images
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, SyntaxError, Image.DecompressionBombError):
+        return []
 
 
 def encoded(value):
@@ -172,6 +359,13 @@ def prompt_page(page, limit):
     return obj
 
 
+def inspection_digest(page):
+    # Bind the local-only inspection to its exact extraction and raster, never to elapsed time.
+    data = {k: v for k, v in page.items() if k not in ('elapsedMs', 'inspectionDigest')}
+    return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False,
+                                     separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+
+
 def write_page_context(folder, records):
     temp = None
     try:
@@ -183,6 +377,8 @@ def write_page_context(folder, records):
                 p['reasons'].append('prompt_truncated')
             if p['reasons'] and p['quality'] == 'reliable':
                 p['quality'] = 'partial'
+                p['graphicRisk'] = True
+            p['inspectionDigest'] = inspection_digest(p)
         raw = encoded({'version': 1, 'pages': records}).encode()
         if len(raw) > LIMIT:
             raise ValueError
@@ -220,6 +416,10 @@ def load_page_context(pages):
                 raise ValueError
             expected = png_record(png, i, 0)
             if any(expected[k] != p[k] for k in ('digest', 'width', 'height', 'pageIndex', 'png')):
+                raise ValueError
+            if 'inspectionVersion' in p and (p.get('inspectionDigest') != inspection_digest(p)
+                    or not re.fullmatch('[0-9a-f]{64}', p.get('fileDigest', ''))
+                    or type(p.get('graphicRisk')) is not bool or type(p.get('imageCount')) is not int):
                 raise ValueError
             loc = p['fileIndex'], p['sourcePage']
             if loc not in ((prev[0]+1, 1), (prev[0], prev[1]+1)) or loc[0] < 0:

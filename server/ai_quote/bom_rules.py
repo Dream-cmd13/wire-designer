@@ -221,7 +221,7 @@ def run_bom_rules(drawing, items, *, page_context, notes, version='single'):
         position = f'第 1 页 表 1 第 {n} 行'
         flag(rule, '原表每件净量或含余量与清单不符', i, 'blocker', position,
              float(after['cutQty']) if before['cutQty'] != after['cutQty'] else None, position)
-        if (any(not matches(r, ev) for r, ev in zip(rows, evidence))
+        if (graphics_risk(page_context) or any(not matches(r, ev) for r, ev in zip(rows, evidence))
                 or any(norm(s) not in norm(raw) for s in requirements if s)
                 or notes or d.get('questions') or d.get('manualReview') or item.get('style') != 'normal'
                 or item.get('sourceTag') != '图纸BOM' or item.get('customerSupplied')
@@ -379,6 +379,87 @@ def check_drawing(model, context, notes, business, version, *, state=None, revie
     return validate(state.items), state
 
 
+def project_evidence(items, results, field):
+    drawings = []
+    for item in items:
+        data = dict(item)
+        result = results.get(data['id'])
+        if not data['included'] or not result or data.get('status', 'completed') != 'completed':
+            continue
+        drawings.append(dict(jobId=data['id'], itemKey=f"P{data['item_order']:02}", partNo=data['part_no'],
+                             itemOrder=data['item_order'], title='\n'.join(dict.fromkeys(filter(None, (
+                                 data.get('title'), result.get('title'))))), notes=data.get('notes', ''),
+                             bomItems=[project(row, ITEM_FIELDS) for row in result[field]]))
+    return drawings
+
+
+def check_project_consistency(drawings, set_mode):
+    """Return project warnings and affected source rows without changing purchasing identity."""
+    groups, findings, risks = defaultdict(list), [], defaultdict(list)
+    drawings = sorted(drawings, key=lambda d: (d['itemOrder'], d['jobId']))
+    aliases = {'te connectivity': 'te', '泰科': 'te', 'molex llc': 'molex', '莫仕': 'molex',
+               '日本压着端子': 'jst'}
+    names = {'cross_unit': '单位不一致', 'cross_brand': '品牌不一致', 'cross_legacy': '旧总图与替代子图同时计入'}
+
+    def warn(rule, members, evidence):
+        first = members[0][0]
+        issue = f'{names[rule]}，请核对 {evidence}'
+        findings.append(dict(project(first, ['jobId', 'partNo', 'itemKey']), origin='rule', ruleId=rule,
+                             severity='warning', category='跨图一致性', targetType='drawing', targetIndex=None,
+                             issue=issue, evidence=evidence, suggestion='请对照各子图核实后修订。', suggestedQty=None))
+        for drawing, index, value in members:
+            risks[drawing['jobId'], index].append(issue)
+
+    for drawing in drawings:
+        for index, raw in enumerate(drawing['bomItems']):
+            row = clean_material(raw)
+            spec, variant, ambiguous = material_variant(row)
+            brand = metadata(row.get('brand'))
+            category = metadata(row.get('category'))
+            unit = norm(row.get('unit'))
+            if (ambiguous or not brand or not category or not unit or not row.get('cutQty')
+                    or row.get('sourceTag') == '备选'
+                    or re.search(r'[/、,;；|或]|同等|不限|\bor\b|optional', brand, re.I)
+                    or re.fullmatch(r'(?:cn|j|p|x|con)\d+', metadata(row.get('colorOrCode')))
+                    or re.search(r'[/、,;；|]|^未知|^yg$', variant)
+                    or not re.fullmatch(r'(?=.{5,}$)(?=.*\d)[a-z0-9]+(?:[-._][a-z0-9]+)*', spec)
+                    or re.fullmatch(r'(?:ul|awg|cn|p|j|x)\d+(?:awg)?|\d{1,6}', spec)
+                    or re.search(r'卷料|按根|散装|选配|备选|可选|替代|允许多厂|optional|\bor\b', row.get('note', ''), re.I)):
+                continue
+            brand = aliases.get(brand, brand)
+            if category in ('wire', '线材', '导线', '电线', '电子线', '线缆', '电缆') and not variant:
+                continue
+            identity = category, spec, variant, bool(row.get('customerSupplied'))
+            groups['cross_brand', identity, unit].append((drawing, index, brand))
+            if unit in ('m', 'pcs', 'set', 'g', 'ml'):
+                groups['cross_unit', identity, brand].append((drawing, index, unit))
+    for (rule, identity, _), members in groups.items():
+        if len({d['jobId'] for d, _, _ in members}) > 1 and len({v for _, _, v in members}) > 1:
+            proof = '、'.join(f"{d['partNo']} 第 {i+1} 行 {value.upper()}" for d, i, value in members)
+            warn(rule, members, f'{identity[1]} {proof}')
+    if set_mode:
+        for drawing in drawings:
+            text = '\n'.join(filter(None, [drawing['title'], drawing['notes']]))
+            if not re.search('旧(?:版)?总[图成]', text) or re.search('不|未|否|无须|禁止|取消|无需|没有|并非', text):
+                continue
+            match = re.search(r'(?:由|被)([^。；\n]+?)(?:替代|取代|替换)|拆分(?:为|成)([^。；\n]+)', text)
+            if not match:
+                continue
+            refs = [d for d in drawings if d != drawing and d['partNo'] and re.search(
+                r'(?<![A-Za-z0-9._-])' + re.escape(d['partNo']) + r'(?![A-Za-z0-9._-])',
+                match[1] or match[2])]
+            if len({d['partNo'] for d in refs}) >= 2:
+                related = [d for d in drawings if d == drawing or d in refs]
+                warn('cross_legacy', [(d, i, '') for d in related for i in range(max(1, len(d['bomItems'])))],
+                     text + '（' + '、'.join(d['partNo'] for d in related) + '）')
+    return findings, risks
+
+
+def graphics_risk(context):
+    return not context or any(p.get('inspectionVersion') != 1 or p.get('graphicRisk') is not False
+                              or p.get('imageCount') != 0 for p in context)
+
+
 def decide_routing(kind, depth, effort, context=(), notes='', state=None, drawing=None, pricing=False):
     if depth not in (('deep', 'fast', 'smart') if kind == 'bom' else ('deep', 'fast')):
         raise ValueError('depth')
@@ -386,6 +467,8 @@ def decide_routing(kind, depth, effort, context=(), notes='', state=None, drawin
     extraction = effort
     critic = depth == 'deep'
     if depth == 'smart':
+        if graphics_risk(context):
+            reasons.append('存在装配图形或无法排除图形风险')
         if not table_evidence(context):
             reasons.append('缺少单页可靠矢量表格')
         elif (COMPLEX.search(page_content(context[0])) or
@@ -417,4 +500,4 @@ def decide_routing(kind, depth, effort, context=(), notes='', state=None, drawin
                 criticEffort=strength if critic else None, criticExecuted=False,
                 escalationReasons=list(dict.fromkeys(reasons)),
                 pageQuality=[p['quality'] for p in context],
-                **({'research': bool(critic and pricing)} if kind == 'quote' else {}))
+                **({'research': bool(critic and pricing)} if kind == 'quote' else {'fastPath': False, 'cacheHit': False}))

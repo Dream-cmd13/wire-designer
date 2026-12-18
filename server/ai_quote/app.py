@@ -59,7 +59,7 @@ def read_actor(authorization, include_settings=False):
                     return None, None, (LOGIN_EXPIRED, 401)
                 actor.raise_for_status()
                 user_id = actor.json()['id']
-                if not isinstance(user_id, str) or not user_id.strip():
+                if not isinstance(user_id, str) or not user_id.strip() or user_id.startswith('internal:'):
                     return None, None, (LOGIN_EXPIRED, 401)
                 role = client.post('/rest/v1/rpc/current_app_role', json={})
                 if role.status_code in (401, 403):
@@ -371,7 +371,7 @@ def submit_job(user_id, settings):
         app.logger.error('AI quote failed (%s)', type(error).__name__)
         return {'error': FAILURE_ERROR}, 500
 
-INTERNAL_JOB_ACTIONS = {'list-jobs', 'get-job', 'cancel-job', 'delete-job'}
+INTERNAL_JOB_ACTIONS = {'revise-job', 'list-jobs', 'get-job', 'cancel-job', 'delete-job'}
 INTERNAL_PROJECT_ACTIONS = PROJECT_ACTIONS - {
     'rebuild-project-workbook', 'revise-project-prices', 'download-project',
 }
@@ -389,6 +389,8 @@ def user_bom(upload, action, body):
             raise pipeline.QuoteError('暂时无法验证登录权限，请稍后再试。', 503) from None
         if error:
             return error
+        if user_id.startswith('internal:'):
+            return LOGIN_EXPIRED, 401
         if upload:
             return internal_bom_upload(user_id, allow_channel_field=True)
         return internal_bom_action(user_id, {**body, 'action': action.removeprefix('bom-')})
@@ -423,7 +425,9 @@ def internal_bom_upload(user_id, *, allow_channel_field=False):
     if project_upload:
         fields.update(('projectId', 'clientItemId', 'itemOrder', 'partNo', 'title', 'qtyPerSet', 'quantity', 'included'))
     else:
-        fields.update(('modelKey', 'analysisDepth', 'criticModelKey', 'reasoningEffort'))
+        fields.update(('modelKey', 'analysisDepth', 'criticModelKey', 'reasoningEffort', 'bypassCache'))
+        if form.get('bypassCache', 'false') not in ('true', 'false'):
+            raise pipeline.QuoteError('强制重新识图参数无效。', 400)
     if (set(form) - fields or set(request.files) - {'drawings'}
             or any(len(form.getlist(field)) > 1 for field in fields)):
         raise pipeline.QuoteError('上传参数无效或重复。', 400)
@@ -467,6 +471,7 @@ def internal_bom_upload(user_id, *, allow_channel_field=False):
     channel, critic = bom_extract.resolve_models(model_key, depth, critic_key)
     return get_store().submit_bom_job(
         user_id, files, notes, channel.key, channel, effort, depth, critic.key if critic else None, critic,
+        selection=(model_key, critic_key), bypass_cache=form.get('bypassCache') == 'true',
     ), 202
 
 
@@ -474,6 +479,9 @@ def internal_bom_action(user_id, body):
     action = body.get('action')
     if not isinstance(action, str) or action not in INTERNAL_JOB_ACTIONS | INTERNAL_PROJECT_ACTIONS:
         raise pipeline.QuoteError('不支持的 BOM 操作。', 400)
+    if action == 'revise-job':
+        revision = bom_extract.parse_revision({k: v for k, v in body.items() if k != 'action'})
+        return get_store().revise_bom_job(user_id, revision)
     if action == 'create-project':
         return get_store().create_bom_project(user_id, {key: value for key, value in body.items() if key != 'action'}), 201
     if action in ('list-jobs', 'list-projects'):
@@ -485,7 +493,10 @@ def internal_bom_action(user_id, body):
         if action in ('remove-project-item', 'retry-project-item'):
             allowed.add('jobId')
         if action in ('start-project', 'retry-project-item', 'retry-project-failed'):
-            allowed.add('reasoningEffort')
+            allowed.update(('reasoningEffort', 'bypassCache'))
+            if (type(body.get('bypassCache', False)) is not bool
+                    or action != 'start-project' and body.get('bypassCache') is False):
+                raise pipeline.QuoteError('强制重新识图参数无效，重试必须重新识图。', 400)
     if body.keys() - allowed - {'action'}:
         raise pipeline.QuoteError('BOM 操作包含未知参数。', 400)
     limit = body.get('limit', 20)
@@ -525,6 +536,7 @@ def internal_bom_action(user_id, body):
     return store.start_bom_project(
         user_id, project_id, retry=action != 'start-project',
         job_id=job_id if action == 'retry-project-item' else None, effort=effort,
+        bypass_cache=body.get('bypassCache', False),
     ), 202
 
 
