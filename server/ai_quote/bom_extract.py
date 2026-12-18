@@ -10,6 +10,8 @@ from pydantic import Field, ValidationError, field_validator
 from . import pipeline, bom_rules, pdf_extract
 from .material_identity import clean_material, material_key
 
+from . import observability as obs
+
 ModelKey = Literal['auto', 'gemini', 'gpt']
 CriticModelKey = Literal['auto', 'same', 'gemini', 'gpt']
 ANALYSIS_DEPTHS = ('smart', 'deep', 'fast')
@@ -17,6 +19,12 @@ AnalysisDepth = Literal['smart', 'deep', 'fast']
 
 
 def resolve_models(model_key, depth, critic_key):
+    channel, critic = _resolve_models(model_key, depth, critic_key)
+    obs.selection(model_key, critic_key, channel, critic, depth)
+    return channel, critic
+
+
+def _resolve_models(model_key, depth, critic_key):
     if model_key == 'auto':
         try:
             channel = pipeline.load_channel('gemini')
@@ -108,14 +116,15 @@ spec 仅填物料规格型号或图纸 DESCRIPTION 原文，严禁拼接 PARTS �
 对外文案使用物料名称和图号描述问题。"""
     images, user_text = pipeline.prepare_images(pages, f'补充说明：{text or "无"}' +
                                                pdf_extract.format_context_for_prompt(pdf_extract.load_page_context(pages)))
-    output = pipeline.call_model_json(
-        channel, reasoning_effort, instructions, user_text, images, BomDrawing.model_json_schema(), schema_name='harness_bom',
-        cancel_event=cancel_event,
-    )
-    try:
-        return pipeline.validate_response(BomDrawing, output, channel)
-    except (ValueError, TypeError, RecursionError):
-        raise pipeline.QuoteError('模型未返回有效的 BOM，请检查图纸或稍后重新提交。', 502) from None
+    with pipeline.model_scope('harness_bom'):
+        output = pipeline.call_model_json(
+            channel, reasoning_effort, instructions, user_text, images, BomDrawing.model_json_schema(), schema_name='harness_bom',
+            cancel_event=cancel_event,
+        )
+        try:
+            return pipeline.validate_response(BomDrawing, output, channel)
+        except (ValueError, TypeError, RecursionError):
+            raise pipeline.QuoteError('模型未返回有效的 BOM，请检查图纸或稍后重新提交。', 502) from None
 
 
 _EMPTY_META_VALUES = {'', '未指定', '无', '-', '—', 'n/a', 'na', '图纸未标注', '未标注'}
@@ -171,14 +180,15 @@ JSON 的 targetIndex 从 0 开始关联 BOM 行；但 summary、issue、evidence
     user_text = f'补充说明：{text or "无"}\n初版 BOM：{json.dumps(source, ensure_ascii=False)}'
     user_text += pdf_extract.format_context_for_prompt(pdf_extract.load_page_context(pages))
     images, user_text = pipeline.prepare_images(pages, user_text)
-    output = pipeline.call_model_json(
-        channel, reasoning_effort, instructions, user_text, images,
-        BomAuditReview.model_json_schema(), schema_name='harness_bom_audit', cancel_event=cancel_event,
-    )
-    try:
-        return pipeline.validate_response(BomAuditReview, output, channel, audit=True)
-    except (ValueError, TypeError, RecursionError):
-        raise pipeline.QuoteError('模型未返回有效的 BOM 复核结果，请稍后重试。', 502) from None
+    with pipeline.model_scope('harness_bom_audit'):
+        output = pipeline.call_model_json(
+            channel, reasoning_effort, instructions, user_text, images,
+            BomAuditReview.model_json_schema(), schema_name='harness_bom_audit', cancel_event=cancel_event,
+        )
+        try:
+            return pipeline.validate_response(BomAuditReview, output, channel, audit=True)
+        except (ValueError, TypeError, RecursionError):
+            raise pipeline.QuoteError('模型未返回有效的 BOM 复核结果，请稍后重试。', 502) from None
 
 
 _KEYS = set("""
@@ -287,17 +297,23 @@ TABLE_VERSION = 1
 def try_direct_bom(context, notes, effort, depth, event, version):
     pipeline.check_cancelled(event)
     if depth != 'smart' or notes or effort not in ('medium', 'high') or len(context) != 1:
+        obs.update(direct_reason='depth' if depth != 'smart' else 'notes' if notes else
+                   'effort' if effort not in ('medium', 'high') else 'pages')
         return None
     page = context[0]
     try:
-        if (APPROVED_TABLES.get(page['fileDigest']) != (TABLE_VERSION, page['digest'])
-                or page['encrypted'] or page['fileIndex'] or page['sourcePage'] != 1
+        if APPROVED_TABLES.get(page['fileDigest']) != (TABLE_VERSION, page['digest']):
+            obs.update(direct_reason='not_approved')
+            return None
+        if (page['encrypted'] or page['fileIndex'] or page['sourcePage'] != 1
                 or bom_rules.graphics_risk(context) or len(page['blocks']) != 1):
+            obs.update(direct_reason='unsafe_layout')
             return None
         title = re.fullmatch(r'Harness ([A-Z][A-Z0-9-]*) ([1-9]\d{0,6}) mm per piece', page['blocks'][0]['text'])
         rows = bom_rules.table_evidence(context)
         if (not title or not rows or page['tables'][0]['header'] !=
                 ['No', 'Category', 'Spec', 'Brand', 'Color', 'Unit', 'Net', 'Cut']):
+            obs.update(direct_reason='header')
             return None
         items = []
         for row, cells in zip(rows, page['tables'][0]['rows'], strict=True):
@@ -305,6 +321,7 @@ def try_direct_bom(context, notes, effort, depth, event, version):
                     or row['category'] != 'Wire' or row['unit'] != 'M'
                     or not re.fullmatch(r'UL(?:1007|1015|1332) \d{2}AWG', row['spec'])
                     or row['colorOrCode'] not in ('WH', 'BU', 'RD', 'BK', 'YL', 'GN', 'OG', 'BR', 'GY')):
+                obs.update(direct_reason='row')
                 return None
             items.append(dict(bom_rules.project(row, bom_rules.ITEM_FIELDS),
                               netQty=float(row['netQty']), cutQty=float(row['cutQty']),
@@ -318,23 +335,33 @@ def try_direct_bom(context, notes, effort, depth, event, version):
         state = bom_rules.ReviewState(items, report, [], version)
         route = bom_rules.decide_routing('bom', depth, effort, context, notes, state, drawing)
         if (route['criticEffort'] or not report.coverage or report.findings or report.bindings
-                or report.proposals or report.riskReasons or len({material_key(m) for m in items}) != len(items)):
+                or report.proposals or report.riskReasons):
+            obs.update(direct_reason='rules')
             return None
+        if len({material_key(m) for m in items}) != len(items):
+            obs.update(direct_reason='duplicate')
+            return None
+        obs.rules(state)
         route.update(extractionEffort=None, fastPath=True)
         pipeline.check_cancelled(event)
+        obs.update(direct_reason='direct')
         return build_bom_result(drawing, notes, '受控纯表解析', effort, depth, state=state, routing=route)
-    except (KeyError, TypeError, ValueError, IndexError, ArithmeticError):
+    except (KeyError, TypeError, ValueError, IndexError, ArithmeticError) as error:
+        obs.update(direct_reason='schema' if isinstance(error, pipeline.ValidationError) else 'exception')
         return None
 
 
 def analyze(pages, notes, channel, critic, effort, depth, event, version, on_audit, *, private=None):
     context = pdf_extract.load_page_context(pages)
     plan = bom_rules.decide_routing('bom', depth, effort, context, notes)
+    obs.routing(plan)
     first = extract_bom(pages, notes, channel, plan['extractionEffort'], event)
     pipeline.check_cancelled(event)
     if private is not None:
         private['manual'] = first.manualReview
+    rule_start = obs.clock()
     drawing, state = bom_rules.check_drawing(first, context, notes, 'bom', version)
+    obs.rules(state, rule_start)
     route = bom_rules.decide_routing('bom', depth, effort, context, notes, state, drawing)
     review = error = None
     if route['criticEffort']:
@@ -344,10 +371,14 @@ def analyze(pages, notes, channel, critic, effort, depth, event, version, on_aud
             route['criticExecuted'] = True
             review = audit_bom(pages, drawing, state.items, notes, critic, route['criticEffort'], event, state)
             pipeline.check_cancelled(event)
+            rule_start = obs.clock()
             drawing, state = bom_rules.check_drawing(drawing, context, notes, 'bom', version, state=state, review=review)
-        except pipeline.QuoteError:
+            obs.rules(state, rule_start)
+        except pipeline.QuoteError as cause:
             pipeline.check_cancelled(event)
+            obs.critic(cause, critic)
             error = '反方复核失败，保留初审结果，请人工核对。'
+    obs.routing(route, state=state)
     result = build_bom_result(drawing, notes, channel.label, effort, depth,
                               critic.label if route['criticExecuted'] else None, review, error,
                               state=state, routing=route, originals=first.bomItems)
@@ -547,6 +578,7 @@ def compile_bom_project(project, items, results):
     evidence = bom_rules.project_evidence(items, results, 'bomItems')
     cross, risks = bom_rules.check_project_consistency(assert_pure(evidence), set_mode)
     findings.extend(assert_pure(cross))
+    obs.emit('rules_result', scope='project', cross_count=len(cross), details=lambda: dict(finding_counts=obs.findings(findings)))
     for row in materials.values():
         for part in row['breakdown']:
             if issues := risks.get((part['jobId'], part['sourceIndex'])):

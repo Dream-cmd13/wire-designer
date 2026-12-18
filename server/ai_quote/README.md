@@ -29,7 +29,7 @@
 | JSON `{ "action": "reset-extended-rates" }` | 恢复默认扩展工价并返回保存后的工序。 |
 | JSON `{ "action": "delete", "jobId": "..." }` | 删除已结束任务，返回 `{ "deleted": true }`。进行中返回 `409`。 |
 
-找不到任务或工作簿时返回 `404`。任务状态为 `queued`、`running`、`completed`、`failed`、`cancelled`。阶段为 `queued`、`analyzing`、`building`、`completed`、`failed`、`cancelled`。时间字段为 UTC ISO 8601。创建时同步校验并渲染图纸，只有 PyMuPDF 渲染经过进程锁。线程池并发执行模型识别与工作簿生成。历史记录支持刷新页面后继续查询。取消会结束本地任务和结果接收，已经送达中转站的请求仍可能计费。服务每个模型阶段按所选渠道请求一次。手动重提前应核对用量记录，业务结果须由工程师复核。
+找不到任务或工作簿时返回 `404`。任务状态为 `queued`、`running`、`completed`、`failed`、`cancelled`。阶段为 `queued`、`analyzing`、`building`、`completed`、`failed`、`cancelled`。时间字段为 UTC ISO 8601。创建时同步校验并渲染图纸，整个图纸渲染过程（PDF/图片渲染、页面证据提取与局部图发布）经过进程锁。线程池并发执行模型识别与工作簿生成。历史记录支持刷新页面后继续查询。取消会结束本地任务和结果接收，已经送达中转站的请求仍可能计费。服务每个模型阶段按所选渠道发起一次逻辑调用，遇可重试 HTTP 状态（408/429/502/503/504/524）、传输超时或可重试断流且剩余预算充足时最多自动重试一次；HTTP 200 内的 SSE 限流/超时不自动重试。手动重提前应核对用量记录，业务结果须由工程师复核。
 
 可选字段 `analysisDepth` 接受 `deep`（默认）与 `fast`。深度模式依次排队、识别图纸（`analyzing`）、搜证（`researching`）、反方复核（`auditing`）和生成 Excel（`building`）。快速模式只调用一次模型，跳过公开行情与反方复核。深度模式的 `criticModelKey` 可选 `same`（默认）、`gemini` 或 `gpt`。复核渠道配置缺失时提交返回 `503`。
 
@@ -149,7 +149,32 @@ location = /api/internal/bom {
 
    宿主机运维排查兼容性说明：当前生产宿主机为 **CentOS 7（systemd 219，系统默认 `python3` 为 Python 3.6.8）**，业务服务运行在独立 Python 3.12 运行时中；编写宿主机排查命令时避免使用 `systemctl show --value`（改用 `systemctl show <unit> -p <属性> | cut -d= -f2`）以及 Python 3.8+ 语法。systemd 219 **不支持 `StateDirectory=`**（systemd 235+ 才支持），在开启 `PrivateTmp=yes` 且代码目录只读的正式环境上，必须预先创建持久化目录（如 `/var/lib/wire-harness-ai-quote`，属主为服务运行用户、权限 `0700`）并显式配置 `AI_QUOTE_DATA_DIR`，否则会静默降级写入进程私有 `/tmp/wire-harness-ai-quote`，导致每次重启或发版清空历史任务、工作簿和自定义扩展工价。
 
-   数据存储边界与状态目录：服务对远程 Supabase **只读不写**，仅凭调用方 Bearer 令牌读取 `/auth/v1/user`、RPC `current_app_role`，以及 `pricing_settings`、`catalog_items`、`material_prices`、`finished_harness_cost_analyses` 四张表，不向远程库写入任务历史或上传图纸/Excel。所有任务与项目状态保存在本地状态目录（依次读取 `AI_QUOTE_DATA_DIR`、systemd 提供的 `STATE_DIRECTORY`、本地 `server/ai_quote/.data`；不可写时记录告警并降级至系统临时目录下的 `wire-harness-ai-quote`）。状态目录包含 `jobs.db`（WAL，含 `ai_quote_jobs`、`ai_quote_projects`、`ai_quote_extended_rates`、`ai_quote_kv` 四张表）、`workbooks/`（单图与整套项目 Excel）、`pages/`（渲染后的 PNG 图页，不保留原始上传 PDF/原图，仅保留文件名列表与渲染图页以供修订嵌入原图及失败重试）以及渲染期间的 `pending/`（首次登录后请求接口时懒加载建库）。旧版 SQLite 启动时补齐新增字段并保留原记录。并发线程数由 `AI_QUOTE_MAX_CONCURRENT_JOBS` 控制，默认 4，范围 1 至 8。活动任务配额包括正在接收并渲染、排队和运行的任务，`AI_QUOTE_MAX_USER_ACTIVE_JOBS` 和 `AI_QUOTE_MAX_ACTIVE_JOBS` 分别默认 2 和 8。
+   数据存储边界与状态目录：服务对远程 Supabase **只读不写**，仅凭调用方 Bearer 令牌读取 `/auth/v1/user`、RPC `current_app_role`，以及 `pricing_settings`、`catalog_items`、`material_prices`、`finished_harness_cost_analyses` 四张表，不向远程库写入任务历史或上传图纸/Excel。所有任务与项目状态保存在本地状态目录（依次读取 `AI_QUOTE_DATA_DIR`、systemd 提供的 `STATE_DIRECTORY`、本地 `server/ai_quote/.data`；不可写时记录告警并降级至系统临时目录下的 `wire-harness-ai-quote`）。状态目录包含 `jobs.db`（WAL，含 `ai_quote_jobs`、`ai_quote_projects`、`ai_quote_extended_rates`、`ai_quote_kv`、`ai_bom_result_cache`、`ai_bom_revisions` 六张表）、`workbooks/`（单图与整套项目 Excel）、`pages/`（渲染后的 PNG 图页，不保留原始上传 PDF/原图，仅保留文件名列表与渲染图页以供修订嵌入原图及失败重试）、`pending/`（渲染期间临时目录，首次登录后请求接口时懒加载建库）以及 `logs/`（脱敏 JSONL 结构化运行日志与实例假名盐 `.actor-salt`，不写入任何业务图纸、BOM、备注或凭据）。进程重启恢复时会保留已完成结果：遗留活动任务标为 `failed`，活动项目按已完成子图情况标为 `partial_failed` 或 `failed`（若纯 BOM 项目全部子图均已完成则补齐汇总并转为 `completed`）。旧版 SQLite 启动时补齐新增字段并保留原记录。并发线程数由 `AI_QUOTE_MAX_CONCURRENT_JOBS` 控制，默认 4，范围 1 至 8；项目内子图并发由 `AI_QUOTE_PROJECT_MAX_CONCURRENCY` 控制，默认 2，范围 1 至 8；在途模型请求许可由 `AI_QUOTE_MAX_UPSTREAM_INFLIGHT` 控制，默认 6，范围 1 至 12。活动任务配额包括正在接收并渲染、排队和运行的任务，`AI_QUOTE_MAX_USER_ACTIVE_JOBS` 和 `AI_QUOTE_MAX_ACTIVE_JOBS` 分别默认 2 和 8。
+
+## 结构化观测日志与只读诊断
+
+服务端每次 HTTP 响应均附带 16 位十六进制 `X-Request-Id` 响应头（仅用于链路追踪，不修改业务 JSON 结构），并在后台单写线程向 `<状态目录>/logs/events.jsonl` 写入脱敏 JSON Lines 事件，同时将净化后的 WARNING/ERROR 镜像至 stderr（供 systemd journal 采集）。日志模块零新增必填环境变量，开箱复用已有状态目录；如需微调，可按需配置以下可选变量：
+
+- `AI_QUOTE_LOG_DIR`：自定义绝对日志目录（需独立于 `workbooks/`、`pages/`、`pending/`；主体假名盐仍保存在 `<状态目录>/logs/.actor-salt`）。
+- `AI_QUOTE_LOG_MAX_BYTES`：单卷最大字节数，默认 `10485760`（10 MiB），范围 `4096`–`16777216`。
+- `AI_QUOTE_LOG_BACKUPS`：轮转保留份数，默认 `5`，范围 `1`–`10`（默认总容量 ≤60 MiB）。
+- `AI_QUOTE_LOG_STDERR`：是否向 stderr 镜像净化后的 WARNING/ERROR（`1` 开启，默认；`0` 关闭）。
+
+排查线上或本地问题时，可使用只读诊断 CLI（严禁直接写或打开活动 WAL 库；仅 `--snapshot-db` 接受另行备份的静态离线副本）：
+
+```bash
+# 本地开发（仓库根目录）
+python -B -m server.ai_quote.diag summary --since 24h
+python -B -m server.ai_quote.diag errors --since 24h --limit 20 --format text
+python -B -m server.ai_quote.diag trace --request <16位追踪码>
+python -B -m server.ai_quote.diag trace --job <32位任务ID>
+python -B -m server.ai_quote.diag trace --project <32位项目ID> --since 7d
+python -B -m server.ai_quote.diag health
+
+# 云服务器宿主机（使用业务 Python 3.12 虚拟环境显式指定持久化目录）
+/opt/wire-harness-designer/venv/bin/python -B -m server.ai_quote.diag summary --data-dir /var/lib/wire-harness-ai-quote --since 24h
+/opt/wire-harness-designer/venv/bin/python -B -m server.ai_quote.diag health --data-dir /var/lib/wire-harness-ai-quote
+```
 
 5. Nginx 代理示例（位于现有 HTTPS `server` 中）：
 

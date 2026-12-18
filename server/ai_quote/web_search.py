@@ -17,6 +17,7 @@ import httpx
 
 from .catalog_match import extract_part_numbers, normalize
 
+from . import observability as obs
 logger = logging.getLogger(__name__)
 DEFAULT_ENDPOINTS = {
     'tavily': 'https://api.tavily.com/search',
@@ -109,6 +110,7 @@ def load_search_config():
         ('endpoint', safe_domain(endpoint)),
     ):
         if not valid:
+            obs.emit('dependency_event', 'degraded', dep='search', op='summary', reason='config_invalid', error_code='search_config')
             logger.warning('AI quote search configuration is invalid (field=%s)', field)
             return None
     return SearchConfig(provider, api_key, endpoint)
@@ -159,7 +161,8 @@ async def request_results(client, config, query, deadline, cancel_event=None):
                 check_cancelled(cancel_event)
                 contents.extend(chunk)
                 if len(contents) > 1024 * 1024 or time.monotonic() >= deadline:
-                    raise ValueError('search response exceeded budget')
+                    raise obs.annotate(ValueError('search response exceeded budget'),
+                                       'search_size' if len(contents) > 1024 * 1024 else 'search_timeout')
             return contents
 
     payload = json.loads(await await_upstream(request, deadline, cancel_event))
@@ -278,9 +281,11 @@ def search_materials(materials, quantity, config=None, cancel_event=None):
     check_cancelled(cancel_event)
     candidates = [(index, row) for index, row in enumerate(materials) if is_searchable_material(row)]
     if not candidates:
+        obs.emit('dependency_event', 'skipped', dep='search', op='summary', candidate_count=0, reason='matched')
         return {}, search_meta('skipped_all_matched')
     config = config or load_search_config()
     if config is None:
+        obs.emit('dependency_event', 'skipped', dep='search', op='summary', candidate_count=len(candidates), reason='disabled')
         return {}, search_meta('unconfigured')
     found, meta = asyncio.run(search_candidates(candidates, config, cancel_event))
     if quantity is not None:
@@ -295,6 +300,7 @@ def search_materials(materials, quantity, config=None, cancel_event=None):
 async def search_candidates(candidates, config, cancel_event):
     from .pipeline import check_cancelled
 
+    start = obs.clock()
     deadline = time.monotonic() + TOTAL_SEARCH_BUDGET_SECONDS
     date = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
     semaphore = asyncio.Semaphore(4)
@@ -308,6 +314,7 @@ async def search_candidates(candidates, config, cancel_event):
             snippets = {}
             failed = False
 
+            op, queries, query_start = 'primary', 1, obs.clock()
             try:
                 rows = await request_results(client, config, query, deadline, cancel_event)
                 collect_snippets(rows, query, date, snippets)
@@ -315,18 +322,25 @@ async def search_candidates(candidates, config, cancel_event):
                 if time.monotonic() < deadline and not any(map(has_price_signal, snippets.values())):
                     followup = build_part_number_query(row, config.provider)
                     if followup and time.monotonic() < deadline:
+                        op, queries, query_start = 'followup', 2, obs.clock()
                         rows = await request_results(client, config, followup, deadline, cancel_event)
                         collect_snippets(rows, followup, date, snippets)
             except httpx.HTTPStatusError as error:
+                obs.emit('dependency_event', 'degraded', dep='search', provider=config.provider, op=op,
+                         start=query_start, http_status=error.response.status_code, error=error,
+                         error_code='search_http_429' if error.response.status_code == 429 else 'search_http')
                 failed = True
                 logger.warning('AI quote market search unavailable (provider=%s error_type=%s status=%s)',
-                               config.provider, type(error).__name__, error.response.status_code)
+                               obs.legacy(config.provider, DEFAULT_ENDPOINTS, config.api_key), obs.exception_type(error, config.api_key), error.response.status_code)
             except (httpx.HTTPError, TimeoutError, AttributeError, TypeError, KeyError, ValueError) as error:
+                obs.emit('dependency_event', 'degraded', dep='search', op=op, provider=config.provider,
+                         start=query_start, error=error, error_code=obs.code_of(error, 'search_timeout'
+                         if isinstance(error, (TimeoutError, httpx.TimeoutException)) else 'search_failed'))
                 failed = True
                 logger.warning('AI quote market search unavailable (provider=%s error_type=%s)',
-                               config.provider, type(error).__name__)
+                               obs.legacy(config.provider, DEFAULT_ENDPOINTS, config.api_key), obs.exception_type(error, config.api_key))
             ranked = sorted(snippets.values(), key=has_price_signal, reverse=True)
-            return index, ranked[:MAX_SNIPPETS_PER_MATERIAL], failed
+            return index, ranked[:MAX_SNIPPETS_PER_MATERIAL], failed, queries
 
     check_cancelled(cancel_event)
     async with httpx.AsyncClient(timeout=SINGLE_QUERY_TIMEOUT, follow_redirects=False) as client:
@@ -340,10 +354,20 @@ async def search_candidates(candidates, config, cancel_event):
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            obs.emit('dependency_event', 'cancelled', dep='search', op='summary', provider=config.provider,
+                     start=start, candidate_count=len(candidates), queued_count=len(tasks))
             raise
 
     check_cancelled(cancel_event)
     searched = [outcome for outcome in outcomes if outcome is not None]
-    results = {index: snippets for index, snippets, _ in searched if snippets}
-    status = 'matched' if results else 'error' if any(failed for _, _, failed in searched) else 'no_results'
+    results = {index: snippets for index, snippets, _, _ in searched if snippets}
+    status = 'matched' if results else 'error' if any(failed for _, _, failed, _ in searched) else 'no_results'
+    failures = sum(int(entry[2]) for entry in searched)
+    obs.emit('dependency_event', 'degraded' if failures or len(tasks) > len(searched) else 'ok',
+             error_code=('search_partial' if results else 'search_failed') if failures else
+             'search_timeout' if len(tasks) > len(searched) else None, dep='search', provider=config.provider,
+             op='summary', candidate_count=len(candidates), queued_count=len(tasks), start=start,
+             query_count=sum(entry[3] for entry in searched), hits=len(results), failed_count=failures,
+             budget_skipped=len(tasks)-len(searched), skipped=len(candidates)-len(tasks),
+             reason='partial' if failures and results else 'matched' if results else 'failed' if failures else 'empty')
     return results, search_meta(status, config.provider, len(searched), len(results))

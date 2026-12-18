@@ -24,6 +24,8 @@ import httpx
 from PIL import Image, ImageOps
 from pydantic import ConfigDict, Field, ValidationError, field_validator
 
+from . import observability as obs
+from contextlib import contextmanager
 from . import catalog_match, web_search, pdf_extract, bom_rules
 from .bom_rules import Fields, BomPatch
 from .material_identity import material_key as project_material_key, select_price, project_price_rank
@@ -112,6 +114,8 @@ def load_channel(key):
         endpoint_valid = False
     if (not endpoint_valid or not model or not model.isprintable() or any(char.isspace() for char in model)
             or not re.fullmatch(r'[!-~]+', api_key) or auth not in ('bearer', 'x-api-key')):
+        obs.emit('channel_selected', 'rejected', requested=key, reason='config_invalid',
+                 error_code='model_config')
         raise QuoteError('所选模型的服务配置缺失或无效，请联系管理员。', 503)
     return ModelChannel(key, endpoint, model, api_key, auth)
 
@@ -155,25 +159,64 @@ class Drawing(Fields):
         return items
 
 
+def render_locked(lock, files, folder):
+    start = obs.clock()
+    try:
+        with lock:
+            held = obs.clock()
+            pages = render_pages(files, folder)
+    except Exception as error:
+        raw = getattr(error, 'render_error', error)
+        obs.emit('render_failed', 'rejected', error=raw, error_code=obs.mark(obs.code_of(error, 'render_decode')),
+                 start=start, lock_wait_ms=int((held-start)*1000), lock_held_ms=obs.ms(held),
+                 page_count=getattr(error, 'pages_done', 0), failed_page=getattr(error, 'failed_page', None),
+                 details=lambda: file_counts(files))
+        raise
+    obs.emit('render_completed', page_count=len(pages), start=start, lock_wait_ms=int((held-start)*1000),
+             lock_held_ms=obs.ms(held), details=lambda: file_counts(files))
+    return pages
+
+
+def file_counts(files):
+    suffixes = [Path(file.filename or '').suffix.lower() for file in files]
+    ctx = obs.capture_context()
+    return dict(input_bytes=ctx.input_bytes, rendered_bytes=ctx.rendered_bytes,
+                pdf_count=suffixes.count('.pdf'), jpg_count=suffixes.count('.jpg')+suffixes.count('.jpeg'),
+                png_count=suffixes.count('.png'))
+
+
+
 def render_pages(uploads, folder):
+    input_bytes = 0
+    def failed(message, code, cause=None):
+        error = obs.annotate(QuoteError(message), code)
+        error.pages_done = len(pages)
+        error.failed_page = len(pages) + 1
+        error.render_error = cause or error
+        return error
     pages = []
     records, candidates = [], []
     for file_index, upload in enumerate(uploads):
         suffix = Path(upload.filename or '').suffix.lower()
+        reason = 'render_decode'
         try:
             if suffix == '.pdf':
                 raw = upload.read()
+                input_bytes += len(raw)
+                reason = 'render_open'
                 digest = hashlib.sha256(raw).hexdigest()
                 with fitz.open(stream=raw, filetype='pdf') as doc:
                     if not doc.is_pdf or doc.needs_pass or not doc.page_count:
-                        raise QuoteError('请上传能直接打开的未加密 PDF。')
+                        raise failed('请上传能直接打开的未加密 PDF。', 'render_encrypted' if doc.needs_pass else 'render_empty' if not doc.page_count else 'render_open')
                     if len(pages) + doc.page_count > MAX_PAGES:
-                        raise QuoteError('每个产品最多提交 6 页，请拆分 PDF。')
+                        raise failed('每个产品最多提交 6 页，请拆分 PDF。', 'render_pages')
                     for page in doc:
                         target = folder / f'page-{len(pages)}.png'
                         zoom = min(180 / 72, 3200 / max(page.rect.width, page.rect.height))
                         matrix = fitz.Matrix(zoom, zoom)
+                        reason = 'render_decode'
                         pix = page.get_pixmap(matrix=matrix, alpha=False)
+                        reason = 'render_write'
                         pix.save(str(target))
                         record = pdf_extract.png_record(target, len(pages), file_index, page.number + 1)
                         record.update(fileDigest=digest, encrypted=bool((doc.metadata or {}).get('encryption')))
@@ -181,26 +224,32 @@ def render_pages(uploads, folder):
                         pages.append(target)
             elif suffix in {'.jpg', '.jpeg', '.png'}:
                 if len(pages) >= MAX_PAGES:
-                    raise QuoteError('每个产品最多提交 6 页。')
+                    raise failed('每个产品最多提交 6 页。', 'render_pages')
                 target = folder / f'page-{len(pages)}.png'
-                digest = hashlib.sha256(upload.read()).hexdigest()
+                raw = upload.read()
+                input_bytes += len(raw)
+                digest = hashlib.sha256(raw).hexdigest()
+                del raw
                 upload.stream.seek(0)
                 with Image.open(upload.stream, formats=['PNG', 'JPEG']) as image:
                     if image.width * image.height > 24000000 or image.n_frames != 1:
-                        raise QuoteError('请上传不超过 2400 万像素的单帧图片。')
+                        raise failed('请上传不超过 2400 万像素的单帧图片。', 'render_pixels' if image.width * image.height > 24000000 else 'render_frames')
                     image.thumbnail((3200, 3200))
                     image = ImageOps.exif_transpose(image).convert('RGBA')
                     canvas = Image.new('RGB', image.size, 'white')
                     canvas.paste(image, mask=image.getchannel('A'))
+                    reason = 'render_write'
                     canvas.save(target)
                 records.append(dict(pdf_extract.png_record(target, len(pages), file_index), fileDigest=digest))
                 pages.append(target)
             else:
-                raise QuoteError('仅支持 PDF、JPG、PNG 文件。')
-        except (ValueError, RuntimeError, OSError, Image.DecompressionBombError, ZeroDivisionError):
-            raise QuoteError('图纸无法解析，请检查文件格式或换一份清晰的图纸。') from None
-        if sum(path.stat().st_size for path in pages) > 24 * 1024 * 1024:
-            raise QuoteError('图纸渲染后过大，请减少页数或缩小图像。')
+                raise failed('仅支持 PDF、JPG、PNG 文件。', 'render_format')
+        except (ValueError, RuntimeError, OSError, Image.DecompressionBombError, ZeroDivisionError) as error:
+            raise failed('图纸无法解析，请检查文件格式或换一份清晰的图纸。', reason, error) from None
+        rendered_bytes = sum(path.stat().st_size for path in pages)
+        obs.update(input_bytes=input_bytes, rendered_bytes=rendered_bytes)
+        if rendered_bytes > 24 * 1024 * 1024:
+            raise failed('图纸渲染后过大，请减少页数或缩小图像。', 'render_size')
     if records:
         pdf_extract.write_page_context(folder, records)
         pdf_extract.publish_rois(folder, pages, records, candidates)
@@ -229,13 +278,14 @@ unitPrice 为每单位含税人民币参考价。{'可按同类物料估价，�
     user_text = f'订单数量 {quantity} 件。补充要求：{text or "无"}'
     user_text += pdf_extract.format_context_for_prompt(pdf_extract.load_page_context(pages))
     images, user_text = prepare_images(pages, user_text)
-    output = call_model_json(channel, reasoning_effort, instructions, user_text,
-                             images, Drawing.model_json_schema(), 'harness', cancel_event=cancel_event)
-    try:
-        return validate_response(Drawing, output, channel)
-    except (ValueError, RecursionError, TypeError):
-        logger.warning('AI quote schema validation failed (channel=%s stage=%s)', channel.key, 'analyzing')
-        raise QuoteError('未获得有效的线束清单，请检查图纸清晰度和产品范围。') from None
+    with model_scope('harness'):
+        output = call_model_json(channel, reasoning_effort, instructions, user_text,
+                                 images, Drawing.model_json_schema(), 'harness', cancel_event=cancel_event)
+        try:
+            return validate_response(Drawing, output, channel)
+        except (ValueError, RecursionError, TypeError):
+            logger.warning('AI quote schema validation failed (channel=%s stage=%s)', obs.legacy(channel.key, obs.CHANNELS, channel.api_key), 'analyzing')
+            raise QuoteError('未获得有效的线束清单，请检查图纸清晰度和产品范围。') from None
 
 
 def encode_pages(pages):
@@ -245,10 +295,14 @@ def encode_pages(pages):
 def prepare_images(pages, user_text):
     images = encode_pages(pages)
     context = pdf_extract.load_page_context(pages)
-    for entry, raw in pdf_extract.load_rois(pages, context):
+    rois = pdf_extract.load_rois(pages, context)
+    obs.update(roi_count=len(rois))
+    for entry, raw in rois:
         images.append(base64.b64encode(raw).decode('ascii'))
         user_text += (f"\n图 {len(images)} 是第 {entry['pageIndex']+1} 页表 {entry['tableIndex']+1} 的局部放大，"
                       "仅用于核对，勿重复计量，仍须检查各整页的图形与端别。")
+    obs.emit('roi_event', 'ok' if rois else 'skipped', op='attach', purpose='model',
+             accepted_count=len(rois), roi_bytes=sum(len(raw) for _, raw in rois))
     return images, user_text
 
 
@@ -273,25 +327,89 @@ def inflight_limit():
         return 6
 
 
-UPSTREAM = threading.BoundedSemaphore(inflight_limit())
+UPSTREAM_LIMIT = inflight_limit()
+UPSTREAM = threading.BoundedSemaphore(UPSTREAM_LIMIT)
+_INITIAL_POOL = UPSTREAM
+_count_lock = threading.Lock()
+_inflight = 0
 
 
-def retry_after_seconds(header):
+@contextmanager
+def model_scope(schema_name):
+    with obs.bind_context(call_id=obs.new_id(), schema_name=schema_name):
+        try:
+            yield
+        except QuoteError as error:
+            obs.annotate(error, obs.code_of(error, 'schema_validation'))
+            raise
+
+
+def observe_response(metrics, response, sent_at):
+    metrics.update(headers_ms=obs.ms(sent_at))
+    length = response.request.headers.get('Content-Length', '')
+    if re.fullmatch('[0-9]{1,18}', length):
+        metrics['payload_bytes'] = int(length)
+
+
+def usage(metrics, message):
+    if not isinstance(message, dict):
+        return
+    tokens = message.get('usage')
+    if isinstance(tokens, dict):
+        for key in ('input_tokens', 'output_tokens'):
+            if obs.integer(tokens.get(key)):
+                metrics[key] = tokens[key]
+    if 'stop_reason' in message or 'status' in message:
+        metrics['stop_reason'] = message.get('stop_reason') or message.get('status')
+
+
+def retry_after_seconds(header, metrics=None):
+    metrics = metrics if metrics is not None else {}
     value = (header or '').strip()
     if re.fullmatch('[0-9]+', value):
         digits = value.lstrip('0') or '0'
+        metrics['retry_after_kind'] = 'seconds' if len(digits) <= 2 else 'overflow'
         return int(digits) if len(digits) <= 2 else float('inf')
     try:
         date = parsedate_to_datetime(value)
         if date.tzinfo is None:
             date = date.replace(tzinfo=timezone.utc)
+        metrics['retry_after_kind'] = 'date'
         return max(0, (date - datetime.now(timezone.utc)).total_seconds())
     except (ValueError, OverflowError, TypeError):
+        metrics['retry_after_kind'] = 'invalid' if value else 'missing'
         return 0
 
 
 def call_model_json(channel, reasoning_effort, instructions, user_text, images, schema, schema_name,
                     max_tokens=DEFAULT_MAX_OUTPUT_TOKENS, cancel_event=None):
+    start = obs.clock()
+    final = dict(attempts=0, sent_count=0, total_queue_wait_ms=0)
+    common = dict(channel=channel.key, effort=reasoning_effort, schema_name=schema_name)
+    with obs.bind_context(call_id=obs.capture_context().call_id or obs.new_id(), schema_name=schema_name):
+        outcome, code = 'failed', 'model_prepare'
+        try:
+            result = _execute_model(channel, reasoning_effort, instructions, user_text, images, schema,
+                                    schema_name, max_tokens, cancel_event, common, final)
+            outcome, code = 'ok', None
+            return result
+        except JobCancelled:
+            outcome, code = 'cancelled', None
+            raise
+        except Exception as error:
+            code = obs.code_of(error, code)
+            obs.annotate(error, code)
+            raise
+        finally:
+            if outcome != 'cancelled':
+                final.pop('cancel_phase', None)
+            obs.emit('upstream_call', outcome, error_code=code, start=start, final_outcome=outcome,
+                     recovered=outcome == 'ok' and final['attempts'] > 1, **common, **final)
+
+
+def _execute_model(channel, reasoning_effort, instructions, user_text, images, schema, schema_name,
+                   max_tokens, cancel_event, common, final):
+    global _inflight
     if channel.key == 'gemini':
         headers = {'anthropic-version': '2023-06-01'}
         if channel.auth == 'x-api-key':
@@ -322,67 +440,148 @@ def call_model_json(channel, reasoning_effort, instructions, user_text, images, 
         }
     deadline = time.monotonic() + MODEL_TOTAL_TIMEOUT_SECONDS
     for attempt in range(MODEL_MAX_RETRIES + 1):
-        check_cancelled(cancel_event)
-        attempt_started = time.monotonic()
-        upstream_status = None
-        retry_after = 0
+        start = obs.clock()
+        metrics = dict(attempt=attempt+1, sent=False, phase='prepare',
+                       roi_count=obs.capture_context().roi_count, image_count=obs.safe(lambda: len(images)),
+                       prompt_chars=obs.safe(lambda: len(instructions)+len(user_text)))
+        retry = dict(attempt=attempt+1, retry_after_kind='missing')
+        final['attempts'] += 1
+        upstream_status, retry_after = None, 0
+        status, code, outcome, cause = None, 'unexpected', 'failed', None
+        pool = UPSTREAM
+        registered = False
 
         async def request():
             nonlocal upstream_status, retry_after
             async with httpx.AsyncClient(timeout=MODEL_TIMEOUT, follow_redirects=False) as client:
+                metrics.update(phase='connect', sent=True)
+                sent_at = obs.clock()
                 async with client.stream('POST', channel.endpoint, headers=headers, json=body) as response:
                     upstream_status = response.status_code
+                    metrics.update(phase='headers', http_status=upstream_status)
+                    obs.safe(lambda: observe_response(metrics, response, sent_at))
                     check_deadline(deadline)
                     if upstream_status == 429:
-                        retry_after = retry_after_seconds(response.headers.get('retry-after'))
+                        retry_after = retry_after_seconds(response.headers.get('retry-after'), retry)
+                        if retry['retry_after_kind'] in ('seconds', 'date'):
+                            metrics['retry_after_s'] = retry['retry_after_s'] = retry_after
                     if not response.is_success:
-                        raise await http_status_error(response, channel, attempt_started, deadline, cancel_event)
+                        raise await http_status_error(response, channel, attempt_started, deadline, cancel_event, metrics)
                     if 'text/event-stream' in response.headers.get('content-type', '').lower():
-                        return await read_model_stream(response, channel, attempt_started, deadline, cancel_event)
+                        metrics['phase'] = 'stream'
+                        return await read_model_stream(response, channel, attempt_started, deadline, cancel_event,
+                                                       metrics, sent_at)
+                    metrics['phase'] = 'body'
                     await response.aread()
                     check_deadline(deadline)
-                    return read_model_output(response.json(), channel.key)
+                    metrics['phase'] = 'decode'
+                    result = response.json()
+                    obs.safe(lambda: usage(metrics, result))
+                    return read_model_output(result, channel.key, metrics)
 
         try:
+            check_cancelled(cancel_event)
+            attempt_started = time.monotonic()
+            metrics['phase'] = 'queue'
+            queued = obs.clock()
             while True:
                 check_cancelled(cancel_event)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError
-                if UPSTREAM.acquire(timeout=min(.05, remaining)):
+                if pool.acquire(timeout=min(.05, remaining)):
                     break
             try:
+                with _count_lock:
+                    _inflight += 1
+                    registered = True
+                    count = _inflight
+                metrics.update(phase='acquired', inflight=count, queue_wait_ms=obs.ms(queued))
+                if pool is _INITIAL_POOL:
+                    metrics['inflight_limit'] = UPSTREAM_LIMIT
                 check_cancelled(cancel_event)
                 check_deadline(deadline)
-                return asyncio.run(await_upstream(request, deadline, cancel_event))
+                result = asyncio.run(await_upstream(request, deadline, cancel_event))
+                outcome, code = 'ok', None
+                return result
             finally:
-                UPSTREAM.release()
-        except (TimeoutError, httpx.TimeoutException):
+                try:
+                    if registered:
+                        with _count_lock:
+                            _inflight -= 1
+                finally:
+                    pool.release()
+        except JobCancelled:
+            outcome, code = 'cancelled', None
+            final['cancel_phase'] = metrics['phase']
+            obs.emit('upstream_retry', 'cancelled', reason='cancelled', **common, **retry)
+            raise
+        except (TimeoutError, httpx.TimeoutException) as error:
+            cause = error
+            code = ('model_queue_timeout' if metrics['phase'] == 'queue' else
+                    'model_connect_timeout' if isinstance(error, httpx.ConnectTimeout) else
+                    'model_read_timeout' if isinstance(error, httpx.ReadTimeout) else 'model_timeout')
             log_upstream_failure(channel, upstream_status, 'timeout', attempt_started)
             failure, retryable = QuoteError(MODEL_TIMEOUT_MESSAGE, 504), True
         except httpx.HTTPError as error:
-            log_upstream_failure(channel, upstream_status, type(error).__name__, attempt_started)
+            cause, code = error, 'model_transport'
+            log_upstream_failure(channel, upstream_status, obs.exception_type(error), attempt_started)
             failure, retryable = QuoteError('暂时无法连接模型服务，请稍后重新提交。', 502), True
         except QuoteError as error:
+            cause = error
+            if upstream_status == 200:
+                code = {429: 'model_sse_rate_limit', 504: 'model_sse_timeout'}.get(error.status, 'model_sse_error')
+            else:
+                code = f'model_http_{upstream_status}'
+                if code not in obs.CODES:
+                    code = 'model_http'
             failure, retryable = error, upstream_status in RETRYABLE_HTTP_STATUSES
         except StreamFailure as error:
+            cause, code = error, error.reason
             log_upstream_failure(channel, 200, error.reason, attempt_started)
             failure, retryable = QuoteError(error.message, error.status), error.retryable
-        except (TypeError, ValueError, RecursionError):
+        except (TypeError, ValueError, RecursionError) as error:
+            cause = error
+            code = obs.code_of(error, 'model_bad_json' if isinstance(error, json.JSONDecodeError) else 'invalid_payload')
             log_upstream_failure(channel, 200, 'invalid_payload', attempt_started)
             failure, retryable = QuoteError(MODEL_INCOMPLETE_MESSAGE, 502), False
+        finally:
+            if metrics['phase'] == 'queue':
+                metrics['queue_wait_ms'] = obs.ms(queued)
+            final['total_queue_wait_ms'] += metrics.get('queue_wait_ms', 0)
+            final['sent_count'] += int(metrics['sent'])
+            obs.emit('upstream_attempt', outcome, start=start, error_code=code, error=cause,
+                     mapped_status=getattr(locals().get('failure'), 'status', None) if cause else None,
+                     **common, **metrics)
 
-        check_cancelled(cancel_event)
-        if not retryable or attempt == MODEL_MAX_RETRIES:
-            raise failure from None
-        delay = MODEL_RETRY_BACKOFF_SECONDS
-        if upstream_status == 429:
-            base = delay * 2**attempt
-            delay = max(retry_after, base) + random.uniform(0, min(.5, base/4))
-            if delay > 15:
+        obs.annotate(failure, code)
+        decision = 'cancelled'
+        try:
+            check_cancelled(cancel_event)
+            if not retryable or attempt == MODEL_MAX_RETRIES:
+                decision = 'non_retryable' if not retryable else 'max_retries'
                 raise failure from None
-        if deadline - time.monotonic() <= delay:
-            raise failure from None
+            delay = MODEL_RETRY_BACKOFF_SECONDS
+            if upstream_status == 429:
+                base = delay * 2**attempt
+                delay = max(retry_after, base) + random.uniform(0, min(.5, base/4))
+                if delay > 15:
+                    decision = 'delay_limit'
+                    retry['backoff_s'] = delay
+                    raise failure from None
+            retry['backoff_s'] = delay
+            remaining = deadline - time.monotonic()
+            retry['remaining_s'] = max(0, remaining)
+            if remaining <= delay:
+                decision = 'budget'
+                raise failure from None
+            decision = 'retry'
+        finally:
+            if decision == 'cancelled':
+                final['cancel_phase'] = metrics['phase']
+            obs.emit('upstream_retry', 'cancelled' if decision == 'cancelled' else 'degraded',
+                     reason=decision, error_code=code, **retry, **common)
+        final['cancel_phase'] = 'backoff'
         if cancel_event is None:
             time.sleep(delay)
         else:
@@ -440,16 +639,15 @@ def error_identifiers(payload):
 
 
 def log_upstream_failure(channel, status, error_type, started):
-    # Upstream identifiers may echo a credential even when they match the ASCII format.
-    keys = (channel.api_key, os.getenv('AI_QUOTE_GEMINI_API_KEY', '').strip(),
-            os.getenv('AI_QUOTE_GPT_API_KEY', '').strip(), os.getenv('AI_QUOTE_INTERNAL_TOKEN', '').strip())
-    error_type = 'unknown' if any(key and key.casefold() in error_type.casefold() for key in keys) else error_type
-    model = 'redacted' if any(key and key.casefold() in channel.model.casefold() for key in keys) else channel.model
+    identifiers = {'upstream_error', 'overloaded_error', 'request_timeout', 'rate_limit_exceeded',
+                   'timeout', 'invalid_payload', 'stream_truncated', 'max_tokens_truncated', 'incomplete_stream'}
+    error_type = obs.legacy(error_type, identifiers, channel.api_key)
+    model = 'redacted'
     logger.warning('AI quote upstream failed (channel=%s model=%s status=%s error_type=%s elapsed=%.1fs)',
-                   channel.key, model, status, error_type, time.monotonic() - started)
+                   obs.legacy(channel.key, obs.CHANNELS, channel.api_key), model, status if type(status) is int else None, error_type, time.monotonic() - started)
 
 
-async def http_status_error(response, channel, started, deadline, cancel_event):
+async def http_status_error(response, channel, started, deadline, cancel_event, metrics=None):
     prefix = bytearray()
     try:
         async for chunk in response.aiter_bytes():
@@ -457,9 +655,13 @@ async def http_status_error(response, channel, started, deadline, cancel_event):
             check_deadline(deadline)
             prefix.extend(chunk[:MAX_ERROR_BODY_BYTES - len(prefix)])
             if len(prefix) == MAX_ERROR_BODY_BYTES:
+                if metrics is not None:
+                    metrics['body_issue'] = 'truncated'
                 break
     except httpx.HTTPError:
         # Headers already identify the HTTP failure even if its error body is lost.
+        if metrics is not None:
+            metrics['body_issue'] = 'interrupted'
         prefix.clear()
     check_deadline(deadline)
     try:
@@ -520,13 +722,17 @@ async def iter_stream_events(response, deadline, cancel_event=None):
             yield json.loads(payload)
 
 
-async def read_model_stream(response, channel, started, deadline, cancel_event=None):
+async def read_model_stream(response, channel, started, deadline, cancel_event=None, metrics=None, sent_at=None):
     started_ok = stopped = False
     stop_reason = None
     text = []
     text_chars = 0
     output = None
     async for event in iter_stream_events(response, deadline, cancel_event):
+        if metrics is not None:
+            if 'first_event_ms' not in metrics:
+                metrics['first_event_ms'] = obs.ms(sent_at)
+            obs.safe(lambda: usage(metrics, event.get('response') or event.get('message') or event))
         if not isinstance(event, dict):
             raise ValueError
         event_type = event.get('type')
@@ -534,6 +740,8 @@ async def read_model_stream(response, channel, started, deadline, cancel_event=N
             raise stream_error(event, response, channel, started)
         if channel.key == 'gpt':
             if event_type == 'response.incomplete':
+                if metrics is not None:
+                    metrics['stop_reason'] = 'incomplete'
                 raise StreamFailure('max_tokens_truncated', MODEL_TRUNCATED_MESSAGE)
             if event_type == 'response.completed':
                 output = read_model_output(event.get('response'), 'gpt')
@@ -551,12 +759,14 @@ async def read_model_stream(response, channel, started, deadline, cancel_event=N
                     and isinstance(fragment := delta.get('text'), str)):
                 text_chars += len(fragment)
                 if text_chars > MAX_STREAM_TEXT_CHARS:
-                    raise ValueError
+                    raise obs.annotate(ValueError(), 'model_text_limit')
                 text.append(fragment)
         elif event_type == 'message_delta':
             delta = event.get('delta')
             if isinstance(delta, dict) and delta.get('stop_reason'):
                 stop_reason = delta['stop_reason']
+                if metrics is not None:
+                    metrics['stop_reason'] = stop_reason
         elif event_type == 'message_stop':
             stopped = True
 
@@ -574,20 +784,39 @@ async def read_model_stream(response, channel, started, deadline, cancel_event=N
     return strip_json_fence(output)
 
 
+class DuplicateKey(ValueError):
+    pass
+
+
+
 def unique_object(pairs):
     data = dict(pairs)
     if len(data) != len(pairs):
-        raise ValueError('duplicate key')
+        raise DuplicateKey('duplicate key')
     return data
 
 
 def validate_response(model, output, channel, audit=False):
-    data = json.loads(strip_json_fence(output) if channel.key == 'gemini' else output,
-                      object_pairs_hook=unique_object)
-    if audit and channel.key == 'gemini' and isinstance(data, dict) and 'patches' not in data:
-        data['patches'] = []
-        logger.info('Gemini audit omitted patches')
-    return model.model_validate(data)
+    schema = obs.capture_context().schema_name or {
+        'Drawing': 'harness', 'AuditReview': 'harness_audit', 'BomDrawing': 'harness_bom',
+        'BomAuditReview': 'harness_bom_audit'}.get(model.__name__, 'other')
+    try:
+        data = json.loads(strip_json_fence(output) if channel.key == 'gemini' else output,
+                          object_pairs_hook=unique_object)
+        if audit and channel.key == 'gemini' and isinstance(data, dict) and 'patches' not in data:
+            data['patches'] = []
+            obs.emit('schema_adjusted', schema_name=schema, reason='patches')
+            logger.info('Gemini audit omitted patches')
+        return model.model_validate(data)
+    except (ValueError, RecursionError, TypeError) as error:
+        reason = ('pydantic' if isinstance(error, ValidationError) else
+                  'duplicate_key' if isinstance(error, DuplicateKey) else
+                  'json_decode' if isinstance(error, json.JSONDecodeError) else
+                  'recursion' if isinstance(error, RecursionError) else 'other')
+        obs.emit('schema_validation_failed', 'failed', error_code='schema_validation',
+                 schema_name=schema, reason=reason, error=error,
+                 details=lambda: obs.schema_fields(error, model) if reason == 'pydantic' else {})
+        raise
 
 
 def strip_json_fence(output):
@@ -627,10 +856,14 @@ def strip_json_fence(output):
                 candidate = text[start:index + 1]
                 if is_object(candidate):
                     candidates.append(candidate)
-    return candidates[0] if len(candidates) == 1 and not depth else output
+    if len(candidates) == 1 and not depth:
+        obs.emit('schema_adjusted', schema_name=obs.capture_context().schema_name or 'other',
+                 reason='fence' if chr(96)*3 in text else 'unique_object')
+        return candidates[0]
+    return output
 
 
-def read_model_output(result, key):
+def read_model_output(result, key, metrics=None):
     if not isinstance(result, dict) or result.get('error') is not None:
         raise ValueError
     if key == 'gemini':
@@ -655,13 +888,13 @@ def read_model_output(result, key):
             raise ValueError
         messages.append(read_text_blocks(item.get('content'), 'output_text'))
     if len(messages) != 1:
-        raise ValueError
+        raise obs.annotate(ValueError(), 'model_multiple' if messages else 'model_empty')
     return messages[0]
 
 
 def read_text_blocks(blocks, block_type):
     if not isinstance(blocks, list) or not blocks:
-        raise ValueError
+        raise obs.annotate(ValueError(), 'model_empty')
     text = []
     for block in blocks:
         if not isinstance(block, dict) or block.get('type') != block_type or not isinstance(block.get('text'), str):
@@ -669,7 +902,7 @@ def read_text_blocks(blocks, block_type):
         text.append(block['text'])
     output = ''.join(text)
     if not output.strip():
-        raise ValueError
+        raise obs.annotate(ValueError(), 'model_empty')
     return output
 
 
@@ -752,14 +985,15 @@ JSON 的 targetIndex、marketPrices[].materialIndex 从 0 开始。summary、iss
         data['engineering'] = state.prompt()
     user_text = json.dumps(data, ensure_ascii=False) + pdf_extract.format_context_for_prompt(pdf_extract.load_page_context(pages))
     images, user_text = prepare_images(pages, user_text)
-    output = call_model_json(channel, reasoning_effort, instructions, user_text,
-                             images, AuditReview.model_json_schema(), 'harness_audit',
-                             cancel_event=cancel_event)
-    try:
-        return validate_response(AuditReview, output, channel, audit=True)
-    except (ValueError, RecursionError, TypeError):
-        logger.warning('AI quote schema validation failed (channel=%s stage=%s)', channel.key, 'auditing')
-        raise QuoteError('模型未返回有效的反方复核结果，请稍后重新提交。', 502) from None
+    with model_scope('harness_audit'):
+        output = call_model_json(channel, reasoning_effort, instructions, user_text,
+                                 images, AuditReview.model_json_schema(), 'harness_audit',
+                                 cancel_event=cancel_event)
+        try:
+            return validate_response(AuditReview, output, channel, audit=True)
+        except (ValueError, RecursionError, TypeError):
+            logger.warning('AI quote schema validation failed (channel=%s stage=%s)', obs.legacy(channel.key, obs.CHANNELS, channel.api_key), 'auditing')
+            raise QuoteError('模型未返回有效的反方复核结果，请稍后重新提交。', 502) from None
 
 
 AUDIT_SEVERITY = {'info': 1, 'warning': 2, 'blocker': 3}
@@ -995,38 +1229,45 @@ def labor_row(operation, unit, rate, source, status, confidence):
 
 
 def compile_quote(result, pages, settings, hold):
-    has_prices = any(row['style'] != 'muted' and row['unitPrice'] is not None for row in result['materials'])
-    pricing_mode = 'ai_estimate' if result['pricing'] or result['revisionCount'] or has_prices else 'blank_for_procurement'
-    spec = {
-        'title': result['title'] + ' · 内部复核稿', 'holdQuote': hold or project_result_hold(result),
-        'pricingMode': pricing_mode,
-        'queryDate': datetime.now(timezone(timedelta(hours=8))).date().isoformat(),
-        'params': {'quantity': result['quantity'], **{key: settings[key] for key in BASELINE['formulaDefaults']}},
-        'metadata': [{'label': '分析模型', 'value': result['model']},
-                     {'label': '推理强度', 'value': result['reasoningEffort']},
-                     {'label': '订单数量', 'value': str(result['quantity'])}],
-        'bomItems': result['materials'], 'laborItems': result['labor'],
-        'questions': [{'id': f'Q{i}', 'subject': '工程复核', 'question': question}
-                      for i, question in enumerate(result['questions'], 1)],
-        'techRequirements': result['techRequirements'],
-    }
-    if summary := result.get('evidenceSummary'):
-        spec['metadata'].extend([
-            {'label': '分析模式', 'value': '深度复核' if summary['analysisDepth'] == 'deep' else '标准快速'},
-            {'label': '复核模型', 'value': summary['criticModelLabel'] or '未启用'},
-        ])
-        if summary['audit']['status'] == 'failed':
-            spec['metadata'].append({'label': '复核状态', 'value': '反方复核未完成（已保留初版结果）'})
-    spec['auditFindings'] = result.get('auditFindings', [])
-    safe_spec = excel_text(spec)
-    safe_spec['sources'] = [{'path': str(page.resolve()), 'title': f'第 {index} 页'}
-                            for index, page in enumerate(pages, 1)]
+    with obs.workbook('prepare', page_count=len(pages)):
+        has_prices = any(row['style'] != 'muted' and row['unitPrice'] is not None for row in result['materials'])
+        pricing_mode = 'ai_estimate' if result['pricing'] or result['revisionCount'] or has_prices else 'blank_for_procurement'
+        spec = {
+            'title': result['title'] + ' · 内部复核稿', 'holdQuote': hold or project_result_hold(result),
+            'pricingMode': pricing_mode,
+            'queryDate': datetime.now(timezone(timedelta(hours=8))).date().isoformat(),
+            'params': {'quantity': result['quantity'], **{key: settings[key] for key in BASELINE['formulaDefaults']}},
+            'metadata': [{'label': '分析模型', 'value': result['model']},
+                         {'label': '推理强度', 'value': result['reasoningEffort']},
+                         {'label': '订单数量', 'value': str(result['quantity'])}],
+            'bomItems': result['materials'], 'laborItems': result['labor'],
+            'questions': [{'id': f'Q{i}', 'subject': '工程复核', 'question': question}
+                          for i, question in enumerate(result['questions'], 1)],
+            'techRequirements': result['techRequirements'],
+        }
+        if summary := result.get('evidenceSummary'):
+            spec['metadata'].extend([
+                {'label': '分析模式', 'value': '深度复核' if summary['analysisDepth'] == 'deep' else '标准快速'},
+                {'label': '复核模型', 'value': summary['criticModelLabel'] or '未启用'},
+            ])
+            if summary['audit']['status'] == 'failed':
+                spec['metadata'].append({'label': '复核状态', 'value': '反方复核未完成（已保留初版结果）'})
+        spec['auditFindings'] = result.get('auditFindings', [])
+        safe_spec = excel_text(spec)
+        safe_spec['sources'] = [{'path': str(page.resolve()), 'title': f'第 {index} 页'}
+                                for index, page in enumerate(pages, 1)]
     with tempfile.TemporaryDirectory(prefix='ai_quote_workbook_') as folder:
-        workbook, meta = excel.build_single_workbook(safe_spec, folder)
+        with obs.workbook('build'):
+            workbook, meta = excel.build_single_workbook(safe_spec, folder)
         target = Path(folder) / 'result.xlsx'
-        workbook.save(target)
-        result['totals'] = excel.verify_workbook(str(target), meta, report=False)
-        return result, target.read_bytes()
+        with obs.workbook('save'):
+            workbook.save(target)
+        with obs.workbook('verify'):
+            result['totals'] = excel.verify_workbook(str(target), meta, report=False)
+        with obs.workbook('read') as info:
+            contents = target.read_bytes()
+            info['output_bytes'] = len(contents)
+        return result, contents
 
 
 def prepare_quote(drawing, pricing, settings, catalog_prices, extended_rates, historical_prices):
@@ -1101,6 +1342,7 @@ def build_quote(drawing, pages, text, quantity, pricing, settings, model_label,
                 web_snippets_by_index = {i: values for i, values in (web_snippets_by_index or {}).items()
                                          if i != finding.targetIndex}
     if state and audit_review:
+        rule_start = obs.clock()
         _, state = bom_rules.check_drawing(drawing, context, text, 'quote', state.version,
                                            state=state, review=audit_review)
     if state:
@@ -1111,6 +1353,8 @@ def build_quote(drawing, pages, text, quantity, pricing, settings, model_label,
             state.report.findings.append(dict(origin='rule', ruleId='unverified_change', severity='warning',
                 targetType='material', targetIndex=i, category='用量', issue='用量建议缺少一致证据，未采用',
                 evidence='复核建议', suggestion='请核对原图', suggestedQty=None))
+    if state and audit_review:
+        obs.rules(state, rule_start)
     findings = []
     audit_meta = {'status': 'skipped', 'overallVerdict': None, 'summary': ''}
     if audit_review is not None:
@@ -1132,6 +1376,9 @@ def build_quote(drawing, pages, text, quantity, pricing, settings, model_label,
     routing['criticExecuted'] = bool(audit_review or audit_error)
     summary = compute_evidence_summary(materials, labor, analysis_depth, critic_model_label,
                                        search_meta, audit_meta, findings)
+    obs.routing(routing, state=state)
+    for dep in ('catalog', 'historical'):
+        obs.emit('dependency_event', dep=dep, op='summary', hits=summary[dep+'Count'])
     hold = not pricing or any(row['style'] != 'muted' and row['unitPrice'] is None for row in materials)
     return compile_quote({
         'routing': routing, 'appliedPatches': state.applied if state else [],
@@ -1154,7 +1401,9 @@ def extract_and_prepare(pages, notes, quantity, pricing, channel, effort, settin
     check_cancelled(cancel_event)
     context = pdf_extract.load_page_context(pages)
     version = pages[0].parent.name if pages else 'single'
+    rule_start = obs.clock()
     drawing, state = bom_rules.check_drawing(drawing, context, notes, 'quote', version)
+    obs.rules(state, rule_start)
     prepared = prepare_quote(drawing, pricing, settings, catalog, rates, historical)
     for i, row in enumerate(prepared[0]):
         if any(f['targetIndex'] == i and f['severity'] == 'blocker' and f.get('suggestedQty') is not None
@@ -1172,6 +1421,7 @@ def finish_project_drawing(drawing, prepared, pages, notes, quantity, pricing, s
                                       critic, effort, cancel_event=cancel_event, state=prepared[3])
         except QuoteError as error:
             check_cancelled(cancel_event)
+            obs.critic(error, critic)
             audit_error = str(error)
     check_cancelled(cancel_event)
     return build_quote(drawing, pages, notes, quantity, pricing, settings, model_label, effort,
@@ -1268,6 +1518,8 @@ def compile_project(project, items, results, pages, settings):
     evidence = bom_rules.project_evidence(items, results, 'materials')
     cross, _ = bom_rules.check_project_consistency(evidence, is_set)
     findings.extend(dict(entry, suggestedPrice=None) for entry in cross)
+    obs.emit('rules_result', scope='project', cross_count=len(cross), price_conflicts=len(conflicts),
+             details=lambda: dict(finding_counts=obs.findings(findings)))
     workbook_spec = {
         'title': project['name'] + ' · 内部复核稿', 'batchSummaryIsSet': is_set,
         'pricingMode': 'ai_estimate',
@@ -1285,11 +1537,17 @@ def compile_project(project, items, results, pages, settings):
                     if key in row:
                         safe_row[key] = row[key]
         safe_spec['sources'] = sources
-        workbook, meta = excel.build_batch_workbook(safe_spec, folder)
+        with obs.workbook('prepare', 'batch', page_count=len(sources)):
+            pass
+        with obs.workbook('build', 'batch'):
+            workbook, meta = excel.build_batch_workbook(safe_spec, folder)
         path = Path(folder) / 'project.xlsx'
-        workbook.save(path)
-        totals = excel.verify_workbook(path, meta, report=False)
-        contents = path.read_bytes()
+        with obs.workbook('save', 'batch'):
+            workbook.save(path)
+        with obs.workbook('verify', 'batch'):
+            totals = excel.verify_workbook(path, meta, report=False)
+        with obs.workbook('read', 'batch'):
+            contents = path.read_bytes()
     item_totals = [{**drawing, 'jobId': item['id']} for drawing, item in zip(totals.pop('drawings'), items)]
     grades = {grade: sum(row.get('confidence') == grade for row in aggregate) for grade in ('A', 'B', 'C')}
     summary = {

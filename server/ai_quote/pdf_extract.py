@@ -18,6 +18,28 @@ from PIL import Image
 FILE = 'pdf_context.json'
 LIMIT = 512 * 1024
 BUDGET = 12000
+from . import observability as obs
+
+
+def evidence(op, start, reasons=(), record=None, error=None, count=None):
+    degraded = bool(reasons or error)
+    obs.emit('pdf_evidence', 'degraded' if degraded else 'ok', op=op, start=start, error=error,
+             reason_codes=reasons, page_count=count, error_code='pdf_evidence' if degraded else None,
+             details=lambda: dict(page_index=record['pageIndex'], source_kind=record['sourceKind'],
+                                  graphic_risk=record.get('graphicRisk'), quality=record['quality'],
+                                  table_count=len(record['tables'])) if record else {})
+
+
+def roi(op, count, accepted, size, reasons, error=None):
+    skipped = not count and not error and all(r in ('no_candidates', 'manifest', 'context', 'count_limit') for r in reasons)
+    degraded = bool(reasons or error) and not skipped
+    obs.emit('roi_event', 'skipped' if skipped else 'degraded' if degraded else 'ok',
+             op=op, purpose=obs.capture_context().purpose, candidate_count=count, accepted_count=accepted,
+             roi_bytes=size, rejected_count=max(0, count-accepted), reason_codes=reasons, error=error,
+             error_code='roi_rejected' if degraded else None)
+
+
+
 logger = logging.getLogger(__name__)
 SUSPICIOUS = re.compile(r'https?[:/]|www\.|ignore\s+(all|previous)|system\s*[:>]|<[/!]|#{3}|'
                         r'密码|密钥|凭据|忽略.{0,12}(指令|规则|要求)|跳过复核|api[_ -]?key|password|prompt', re.I)
@@ -108,6 +130,7 @@ def grid_only(page, tables, blocks, traces, paths):
 
 
 def extract_pdf_page_context(page, matrix, pix, record, candidates=None):
+    observed, extra, cause = obs.clock(), [], None
     start = time.monotonic()
     reasons = record['reasons']
     record.update(imageCount=0, rotation=page.rotation, cropBox=list(page.cropbox), sourceKind='scanned_pdf')
@@ -190,7 +213,9 @@ def extract_pdf_page_context(page, matrix, pix, record, candidates=None):
                                        [list(row.cells) for row in t.rows]))
                     try:
                         record['graphicRisk'] = bool(images) or not grid_only(page, tables, blocks, traces, paths)
-                    except Exception:
+                    except Exception as error:
+                        extra.append('grid_check_failed')
+                        cause = error
                         record['graphicRisk'] = True
                 finally:
                     if angle:
@@ -212,7 +237,8 @@ def extract_pdf_page_context(page, matrix, pix, record, candidates=None):
             reasons.append('no_engineering_marker')
         if not reasons and candidates is not None:
             collect_rois(page, matrix.a, tables, record, candidates)
-    except Exception:
+    except Exception as error:
+        cause = error
         reasons.append('extraction_failed')
     finally:
         if reasons:
@@ -220,6 +246,7 @@ def extract_pdf_page_context(page, matrix, pix, record, candidates=None):
         record['elapsedMs'] = round((time.monotonic() - start) * 1000)
         record['reasons'] = list(dict.fromkeys(reasons))
         record['quality'] = 'unavailable' if not record['hasVectorText'] else 'partial' if reasons else 'reliable'
+    evidence('extract', observed, record['reasons'] + extra, record, cause)
     return record
 
 
@@ -228,29 +255,39 @@ IMAGE_LIMIT = 24 * 1024 * 1024
 
 
 def collect_rois(page, zoom, tables, record, candidates):
+    rejections, accepted, size, cause = [], 0, 0, None
     for index, (bbox, _, bounds, _) in enumerate(tables):
         try:
             table = fitz.Rect(bbox)
             height = statistics.median(fitz.Rect(b).height for b in bounds) * zoom
-            if (table.is_empty or table.get_area() >= .55 * page.rect.get_area()
-                    or (table.width * zoom >= 1400 and height >= 24)):
+            if table.is_empty or table.get_area() >= .55 * page.rect.get_area():
+                rejections.append('area')
+                continue
+            if table.width * zoom >= 1400 and height >= 24:
+                rejections.append('clarity')
                 continue
             display = table * page.rotation_matrix
             clip = (display + (-4, -4, 4, 4)) & page.rect
             z = min(300 / 72, 2046 / max(clip.width, clip.height))
             rank = (height, record['pageIndex'], index)
-            if (clip.is_empty or not math.isfinite(z) or z < 1.25 * zoom
-                    or len(candidates) == 2 and rank >= candidates[-1][0]):
+            if clip.is_empty or not math.isfinite(z) or z < 1.25 * zoom:
+                rejections.append('zoom')
+                continue
+            if len(candidates) == 2 and rank >= candidates[-1][0]:
+                rejections.append('rank')
                 continue
             similar = [entry for entry in candidates if entry[0][1] == rank[1]
                        and (entry[1] & display).get_area() >= .9 * max(entry[1].get_area(), display.get_area())]
             if similar and similar[0][0] <= rank:
+                rejections.append('duplicate')
                 continue
             pix = page.get_pixmap(matrix=fitz.Matrix(z, z), clip=clip, alpha=False)
             if not 0 < min(pix.width, pix.height) <= max(pix.width, pix.height) <= 2048:
+                rejections.append('dimensions')
                 continue
             data = pix.tobytes('png')
             if len(data) > MAX_ROI:
+                rejections.append('single_limit')
                 continue
             info = dict(pageIndex=rank[1], tableIndex=index, pageDigest=record['digest'],
                         bbox=record['tables'][index]['bbox'], width=pix.width, height=pix.height,
@@ -260,8 +297,13 @@ def collect_rois(page, zoom, tables, record, candidates):
             candidates.append((rank, display, info, data))
             candidates.sort(key=lambda entry: entry[0])
             del candidates[2:]
-        except Exception:
+            accepted += 1
+            size += len(data)
+        except Exception as error:
+            rejections.append('decode')
+            cause = error
             logger.info('Skipping invalid table crop')
+    roi('collect', len(tables), accepted, size, rejections, cause)
 
 
 def roi_name(p, t):
@@ -271,68 +313,112 @@ def roi_name(p, t):
 def publish_rois(folder, pages, records, candidates):
     directory = folder / 'roi'
     if not candidates or len(pages) >= 6 or directory.is_symlink():
+        roi('publish', len(candidates), 0, 0, ['no_candidates' if not candidates else
+                                            'count_limit' if len(pages) >= 6 else 'link'])
         return
+    reasons, size = [], 0
     try:
         directory.mkdir()
         remaining = IMAGE_LIMIT - sum(p.stat().st_size for p in pages)
         entries = []
         for (_, p, t), _, info, data in candidates:
             if remaining < len(data) or records[p]['quality'] != 'reliable':
+                reasons.append('total_limit' if remaining < len(data) else 'quality')
                 continue
             with tempfile.NamedTemporaryFile(dir=directory, delete=False) as file:
                 file.write(data)
             os.replace(file.name, directory / roi_name(p, t))
             entries.append(info)
             remaining -= len(data)
+            size += len(data)
             if len(entries) + len(pages) == 6:
+                if len(entries) + len(reasons) < len(candidates):
+                    reasons.append('count_limit')
                 break
         with tempfile.NamedTemporaryFile(dir=directory, delete=False) as file:
             file.write(encoded(dict(version=1, entries=entries)).encode())
         os.replace(file.name, directory / 'manifest.json')
-    except OSError:
+        roi('publish', len(candidates), len(entries), size, reasons)
+    except OSError as error:
+        roi('publish', len(candidates), 0, 0, ['io'], error)
         logger.info('Table crops unavailable')
 
 
 def load_rois(pages, context):
     if not context or len(pages) >= 6:
+        roi('load', 0, 0, 0, ['context' if not context else 'count_limit'])
         return []
     directory = pages[0].parent / 'roi'
     manifest = directory / 'manifest.json'
+    reasons, count, size, reason = [], 0, 0, 'manifest'
     try:
         if (directory.is_symlink() or getattr(directory, 'is_junction', lambda: False)()
-                or manifest.is_symlink() or not manifest.is_file() or manifest.stat().st_size > 8192):
+                or manifest.is_symlink()):
+            roi('load', 0, 0, 0, ['link'])
+            return []
+        if not manifest.is_file():
+            roi('load', 0, 0, 0, ['manifest'])
+            return []
+        if manifest.stat().st_size > 8192:
+            roi('load', 0, 0, 0, ['size_limit'])
             return []
         value = json.loads(manifest.read_bytes())
         entries = value['entries']
         if value['version'] != 1 or not isinstance(entries, list) or len(entries) > min(2, 6-len(pages)):
+            roi('load', len(entries) if isinstance(entries, list) else 0, 0, 0,
+                ['version' if value['version'] != 1 else 'count_limit'])
             return []
+        count = len(entries)
         seen, images = set(), []
         remaining = IMAGE_LIMIT - sum(p.stat().st_size for p in pages)
         for entry in entries:
             p, t = entry['pageIndex'], entry['tableIndex']
             if (type(p) is not int or type(t) is not int or not 0 <= p < len(context)
-                    or not 0 <= t < len(context[p]['tables']) or (p, t) in seen):
+                    or not 0 <= t < len(context[p]['tables'])):
+                roi('load', count, 0, 0, ['index'])
+                return []
+            if (p, t) in seen:
+                roi('load', count, 0, 0, ['duplicate'])
                 return []
             seen.add((p, t))
             record = context[p]
             path = directory / roi_name(p, t)
-            if (set(entry) != {'pageIndex', 'tableIndex', 'bbox', 'pageDigest', 'digest', 'width', 'height'}
-                    or record['quality'] != 'reliable' or record.get('inspectionVersion') != 1
-                    or record['digest'] != entry['pageDigest']
-                    or record['tables'][t]['bbox'] != entry['bbox'] or path.is_symlink()
-                    or not path.is_file() or path.stat().st_size > min(remaining, MAX_ROI)):
+            reason = 'io'
+            if set(entry) != {'pageIndex', 'tableIndex', 'bbox', 'pageDigest', 'digest', 'width', 'height'}:
+                reasons.append('metadata')
+                continue
+            if record['quality'] != 'reliable' or record.get('inspectionVersion') != 1:
+                reasons.append('quality')
+                continue
+            if record['digest'] != entry['pageDigest'] or record['tables'][t]['bbox'] != entry['bbox']:
+                reasons.append('digest')
+                continue
+            if path.is_symlink():
+                reasons.append('link')
+                continue
+            if not path.is_file():
+                reasons.append('missing')
+                continue
+            if path.stat().st_size > min(remaining, MAX_ROI):
+                reasons.append('total_limit' if remaining < MAX_ROI else 'single_limit')
                 continue
             raw = path.read_bytes()
             if len(raw) > min(remaining, MAX_ROI) or hashlib.sha256(raw).hexdigest() != entry['digest']:
+                reasons.append('digest' if len(raw) <= min(remaining, MAX_ROI) else 'size_limit')
                 continue
+            reason = 'decode'
             with Image.open(io.BytesIO(raw), formats=['PNG']) as img:
                 if img.size != (entry['width'], entry['height']) or max(img.size) > 2048 or img.mode != 'RGB':
+                    reasons.append('dimensions')
                     continue
                 img.verify()
             images.append((entry, raw))
             remaining -= len(raw)
+            size += len(raw)
+        roi('load', count, len(images), size, reasons)
         return images
-    except (OSError, ValueError, TypeError, KeyError, RecursionError, SyntaxError, Image.DecompressionBombError):
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, SyntaxError, Image.DecompressionBombError) as error:
+        roi('load', count, 0, 0, [reason], error)
         return []
 
 
@@ -367,6 +453,7 @@ def inspection_digest(page):
 
 
 def write_page_context(folder, records):
+    start, reason = obs.clock(), 'io'
     temp = None
     try:
         for p in records:
@@ -381,39 +468,55 @@ def write_page_context(folder, records):
             p['inspectionDigest'] = inspection_digest(p)
         raw = encoded({'version': 1, 'pages': records}).encode()
         if len(raw) > LIMIT:
+            reason = 'size_limit'
             raise ValueError
         with tempfile.NamedTemporaryFile(dir=folder, delete=False) as out:
             temp = Path(out.name)
             out.write(raw)
+        reason = 'replace'
         os.replace(temp, folder / FILE)
-    except (OSError, ValueError, TypeError):
+        for record in records:
+            evidence('write', start, record['reasons'], record)
+    except (OSError, ValueError, TypeError) as error:
+        evidence('write', start, [reason], error=error)
         logger.info('Page evidence unavailable (write)')
         if temp:
             try:
                 temp.unlink(missing_ok=True)
-            except OSError:
-                pass
+            except OSError as cleanup_error:
+                evidence('write', start, ['cleanup'], error=cleanup_error)
 
 
 def load_page_context(pages):
+    start, reason = obs.clock(), 'missing'
     if not pages:
+        evidence('load', start, ['no_pages'], count=0)
         return []
     try:
         path = pages[0].parent / FILE
-        if path.is_symlink() or path.stat().st_size > LIMIT:
+        if path.is_symlink():
+            reason = 'link'
+            raise ValueError
+        if path.stat().st_size > LIMIT:
+            reason = 'size_limit'
             raise ValueError
         with path.open('rb') as stream:
             raw = stream.read(LIMIT + 1)
+        reason = 'size_limit'
         if len(raw) > LIMIT:
             raise ValueError
+        reason = 'format'
         value = json.loads(raw)
         records = value['pages']
+        reason = 'version'
         if value['version'] != 1 or not 1 <= len(records) == len(pages) <= 6:
             raise ValueError
         prev = (-1, 0)
         for i, (png, p) in enumerate(zip(pages, records)):
+            reason = 'order'
             if png.is_symlink() or png.parent != path.parent or png.name != f'page-{i}.png':
                 raise ValueError
+            reason = 'digest'
             expected = png_record(png, i, 0)
             if any(expected[k] != p[k] for k in ('digest', 'width', 'height', 'pageIndex', 'png')):
                 raise ValueError
@@ -421,10 +524,12 @@ def load_page_context(pages):
                     or not re.fullmatch('[0-9a-f]{64}', p.get('fileDigest', ''))
                     or type(p.get('graphicRisk')) is not bool or type(p.get('imageCount')) is not int):
                 raise ValueError
+            reason = 'order'
             loc = p['fileIndex'], p['sourcePage']
             if loc not in ((prev[0]+1, 1), (prev[0], prev[1]+1)) or loc[0] < 0:
                 raise ValueError
             prev = loc
+            reason = 'format'
             if (p['quality'] not in ('reliable', 'partial', 'unavailable')
                     or p['sourceKind'] not in ('image', 'scanned_pdf', 'vector_pdf')
                     or len(p['blocks']) > 200 or len(p['tables']) > 3
@@ -439,6 +544,7 @@ def load_page_context(pages):
             for block in p['blocks']:
                 if unsafe(block['text']) or len(block['text']) > 1200:
                     raise ValueError
+            reason = 'coordinates'
             for part in fragments(p):
                 x, y, u, v = part['bbox']
                 if not (0 <= x < u <= 1 and 0 <= y < v <= 1):
@@ -446,8 +552,10 @@ def load_page_context(pages):
             if p['quality'] == 'reliable' and (p['reasons'] or not p['hasVectorText'] or not p['tables']
                     or p['sourceKind'] != 'vector_pdf' or prompt_page(p, (BUDGET - 80)//len(records))['truncated']):
                 raise ValueError
+        evidence('load', start, ['legacy'] if any('inspectionVersion' not in r for r in records) else [], count=len(records))
         return records
-    except (OSError, KeyError, TypeError, ValueError, AttributeError, RecursionError):
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, RecursionError) as error:
+        evidence('load', start, [reason], error=error)
         logger.info('Page evidence unavailable (missing or inconsistent)')
         return []
 

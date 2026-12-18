@@ -10,6 +10,7 @@ import {
   buildSingleBomJsonPayload,
   copyTextToClipboard,
   escapeCsvCell,
+  listAiBomJobs,
   type AiBomJobDetail,
   type AiBomProject,
   type AiBomResult,
@@ -787,4 +788,38 @@ describe('AiBomPage 页面交互', () => {
     expect(screen.getByText('6252141200463')).toBeTruthy();
     expect(screen.queryByText('6252141200461')).toBeNull();
   });
+});
+
+
+it('仅在需要排查的 HTTP 错误展示合法追踪码，保留状态且不自动重试', async () => {
+  const id = '0123456789abcdef';
+  for (const status of [400, 409, 429, 500, 599]) {
+    const send = vi.fn(async () => Response.json({ error: '服务错误' }, { status, headers: { 'X-Request-Id': id } }));
+    vi.stubGlobal('fetch', send);
+    await expect(listAiBomJobs('eng-1')).rejects.toMatchObject({
+      status, requestId: id, message: status === 400 ? '服务错误' : '服务错误（追踪码 0123456789abcdef）',
+    });
+    expect(send).toHaveBeenCalledTimes(1);
+  }
+  for (const raw of ['', id.toUpperCase(), id + '0', id.slice(1), id]) {
+    vi.stubGlobal('fetch', async () => new Response('bad gateway', {
+      status: 502, headers: raw ? { 'X-Request-Id': raw } : {},
+    }));
+    const error = await listAiBomJobs('eng-1').catch((cause: Error) => cause);
+    expect(error).toBeInstanceOf(Error);
+    if (error instanceof Error) {
+      expect('requestId' in error).toBe(raw === id);
+      expect(error.message.includes('追踪码')).toBe(raw === id);
+    }
+  }
+});
+
+it('取消与成功响应校验错误保留原语义', async () => {
+  const controller = new AbortController();
+  controller.abort();
+  const send = vi.fn(async () => Response.json({}, { headers: { 'X-Request-Id': '0123456789abcdef' } }));
+  vi.stubGlobal('fetch', send);
+  await expect(listAiBomJobs('eng-1', controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+  expect(send).not.toHaveBeenCalled();
+  await expect(listAiBomJobs('eng-1')).rejects.toThrow('服务响应无效，请稍后再试。');
 });

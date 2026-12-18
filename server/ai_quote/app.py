@@ -8,13 +8,24 @@ from threading import Lock
 from uuid import uuid4
 
 import httpx
-from flask import Flask, request, send_file
+from flask import Flask, request, send_file, g, has_request_context
 from werkzeug.exceptions import RequestEntityTooLarge
 
+from . import observability as obs
 from . import bom_extract, catalog_match, pipeline
 from .jobs import BOM_FAILURE_ERROR, FAILURE_ERROR, STANDARD_NAMES, JobStore
 
-app = Flask(__name__)
+
+class QuoteApp(Flask):
+    def log_exception(self, exc_info):
+        record_exception(exc_info[1])
+
+
+app = QuoteApp(__name__)
+app.logger.addFilter(lambda record: not record.exc_info and not record.exc_text and
+                     record.msg in ('AI quote project action failed (%s)', 'AI quote revision failed (%s)',
+                                    'AI quote failed (%s)', 'Internal BOM request failed (%s)',
+                                    'User BOM request failed (%s)', 'User BOM auth verification failed (%s)'))
 app.config.update(MAX_CONTENT_LENGTH=21 * 1024 * 1024, MAX_FORM_PARTS=16)
 store_lock = Lock()
 WORKBOOK_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
@@ -25,56 +36,151 @@ SUPABASE_AUTH_RETRY_ATTEMPTS = 3
 SUPABASE_AUTH_RETRY_BACKOFF = 0.25
 
 
+def output():
+    with store_lock:
+        store = app.extensions.get('ai_quote_jobs')
+        if store is not None:
+            return getattr(store, 'sink', None)
+        if 'pre_store_events' not in app.extensions:
+            app.extensions['pre_store_events'] = obs.acquire(obs.preferred(), pre=True)
+        return app.extensions['pre_store_events']
+
+
+obs.install_server_handler(output)
+
+
+def record_exception(error):
+    if not getattr(g, 'reported', False):
+        g.reported = True
+        obs.unhandled(error, 'http', 'request')
+
+
+@app.before_request
+def begin_request():
+    g.started = obs.clock()
+    g.route = {'quote': 'public', 'internal_bom': 'internal'}.get(request.endpoint, 'unmatched')
+    internal = g.route == 'internal'
+    g.observation = obs.update(sink=obs.safe(output), request_id=obs.new_id(), job_id=None,
+                               project_id=None, actor=None, stage=None, call_id=None, code=None,
+                               entry='internal' if internal else 'login', file_count=None, degraded=False,
+                               action='unknown', job_kind='bom' if internal else 'quote')
+
+
+@app.teardown_request
+def end_request(_error):
+    if (token := g.pop('observation', None)) is not None:
+        obs.reset(token)
+
+
+def identify(user):
+    if has_request_context():
+        g.verified_user = user
+        store = app.extensions.get('ai_quote_jobs')
+        if store is not None:
+            obs.update(actor=obs.safe(lambda: obs.actor(store.salt, user)))
+
+
+def set_action(action):
+    if action not in obs.ACTIONS:
+        action = 'unknown'
+    trigger = ('download' if action.startswith('download') else 'revise' if action.startswith('revise')
+               else 'rebuild' if action.startswith('rebuild') else 'worker')
+    obs.update(action=action, trigger=trigger)
+
+
+def auth_failure(step, status, code, *, attempt=1, upstream=None, error=None, delay=None, start=None):
+    obs.mark(code)
+    obs.emit('auth_event', 'rejected' if delay is None else 'degraded', step=step, attempt=attempt,
+             upstream_status=upstream, mapped_status=status, error_code=code, error=error,
+             delay_ms=delay, start=start)
+
+
+
 def get_store():
     with store_lock:
         if 'ai_quote_jobs' not in app.extensions:
             app.extensions['ai_quote_jobs'] = JobStore()
-        return app.extensions['ai_quote_jobs']
+        store = app.extensions['ai_quote_jobs']
+        previous = app.extensions.pop('pre_store_events', None)
+    if has_request_context():
+        obs.update(sink=getattr(store, 'sink', None))
+        if user := getattr(g, 'verified_user', None):
+            identify(user)
+    obs.release(previous)
+    return store
 
 
 def reset_store(store=None):
     """Replace the store between runs and close the previous worker pool."""
     with store_lock:
         previous = app.extensions.pop('ai_quote_jobs', None)
+        early = app.extensions.pop('pre_store_events', None)
         if store is not None:
             app.extensions['ai_quote_jobs'] = store
+    obs.release(early)
     if previous is not None and previous is not store:
         previous.close()
 
 
 def read_actor(authorization, include_settings=False):
     if not authorization.startswith('Bearer ') or not authorization[7:].strip():
+        auth_failure('bearer', 401, 'auth_bearer')
         return None, None, ({'error': '请登录后再拆图。'}, 401)
     url = os.getenv('SUPABASE_URL', '').rstrip('/')
     public_key = os.getenv('SUPABASE_PUBLISHABLE_KEY')
     if not url or not public_key:
+        auth_failure('config', 503, 'auth_config')
         return None, None, ({'error': '请先配置报价服务的 Supabase 连接。'}, 503)
     headers = {'apikey': public_key, 'Authorization': authorization}
     attempts = max(1, int(SUPABASE_AUTH_RETRY_ATTEMPTS))
     for attempt in range(attempts):
+        start, step, upstream = obs.clock(), 'user', None
         try:
             with httpx.Client(base_url=url, headers=headers, timeout=SUPABASE_AUTH_TIMEOUT) as client:
                 actor = client.get('/auth/v1/user')
+                upstream = actor.status_code
                 if actor.status_code in (401, 403):
+                    auth_failure(step, 401, 'auth_user', attempt=attempt+1, upstream=upstream, start=start)
                     return None, None, (LOGIN_EXPIRED, 401)
                 actor.raise_for_status()
                 user_id = actor.json()['id']
                 if not isinstance(user_id, str) or not user_id.strip() or user_id.startswith('internal:'):
+                    auth_failure(step, 401, 'auth_invalid', attempt=attempt+1, upstream=upstream, start=start)
                     return None, None, (LOGIN_EXPIRED, 401)
+                step, upstream = 'role', None
                 role = client.post('/rest/v1/rpc/current_app_role', json={})
+                upstream = role.status_code
                 if role.status_code in (401, 403):
+                    auth_failure(step, 401, 'auth_role', attempt=attempt+1, upstream=upstream, start=start)
                     return None, None, (LOGIN_EXPIRED, 401)
                 role.raise_for_status()
                 if role.json() not in ('engineer', 'admin'):
+                    auth_failure(step, 403, 'auth_role_denied', attempt=attempt+1, upstream=upstream, start=start)
                     return None, None, ({'error': '仅管理员和工程师可以拆图报价。'}, 403)
-                if not include_settings:
-                    return user_id, None, None
-                return user_id, read_settings(client), None
-        except httpx.TransportError:
-            if attempt + 1 >= attempts:
+                identify(user_id)
+                settings = None
+                if include_settings:
+                    step, upstream = 'settings', None
+                    settings = read_settings(client)
+                if attempt:
+                    obs.update(code=None)
+                    obs.emit('auth_event', step=step, attempt=attempt+1, recovered=True, start=start)
+                return user_id, settings, None
+        except httpx.TransportError as error:
+            retry = attempt + 1 < attempts
+            delay = max(0, SUPABASE_AUTH_RETRY_BACKOFF * (attempt + 1))
+            auth_failure(step, 503, 'auth_transport', attempt=attempt+1, error=error,
+                         delay=int(delay * 1000) if retry else None, start=start)
+            if not retry:
                 raise
-            if SUPABASE_AUTH_RETRY_BACKOFF > 0:
-                time.sleep(SUPABASE_AUTH_RETRY_BACKOFF * (attempt + 1))
+            if delay:
+                time.sleep(delay)
+        except (httpx.HTTPError, ValueError, TypeError, KeyError, pipeline.QuoteError) as error:
+            code = 'settings_rows' if isinstance(error, pipeline.QuoteError) else (
+                'auth_http' if isinstance(error, httpx.HTTPError) else 'auth_structure')
+            auth_failure(step, 503, code, attempt=attempt+1, error=error, start=start,
+                         upstream=error.response.status_code if isinstance(error, httpx.HTTPStatusError) else upstream)
+            raise
 
 
 def read_settings(client):
@@ -82,6 +188,7 @@ def read_settings(client):
     response.raise_for_status()
     rows = response.json()
     if len(rows) != 1:
+        obs.mark('settings_rows')
         raise pipeline.QuoteError('当前无法读取系统报价参数。', 503)
     return rows[0]['settings']
 
@@ -96,7 +203,9 @@ def fallback_settings():
     try:
         with authenticated_client() as client:
             return read_settings(client)
-    except (httpx.HTTPError, ValueError, TypeError, KeyError):
+    except (httpx.HTTPError, ValueError, TypeError, KeyError) as error:
+        obs.emit('dependency_event', 'failed', dep='settings', op='fallback', error=error,
+                 error_code=obs.mark('settings_fallback'), mapped_status=503)
         raise pipeline.QuoteError('当前无法读取系统报价参数。', 503) from None
 
 
@@ -108,6 +217,10 @@ def extended_rate_response(rates):
 @app.after_request
 def no_store(response):
     response.headers['Cache-Control'] = 'private, no-store'
+    response.headers['X-Request-Id'] = obs.capture_context().request_id or ''
+    if not getattr(g, 'ended', False):
+        g.ended = True
+        obs.safe(lambda: obs.http_end(g.route, request.method, response.status_code, request.content_length, g.started))
     return response
 
 
@@ -125,7 +238,13 @@ PROJECT_ACTIONS = {
 
 def project_snapshot():
     with authenticated_client() as client:
-        return (read_settings(client), catalog_match.fetch_catalog_prices(client),
+        try:
+            settings = read_settings(client)
+        except Exception as error:
+            obs.emit('dependency_event', 'failed', dep='settings', op='snapshot', error=error,
+                     error_code=obs.mark('settings_read'))
+            raise
+        return (settings, catalog_match.fetch_catalog_prices(client),
                 catalog_match.fetch_historical_bom_prices(client))
 
 
@@ -168,6 +287,7 @@ def submit_project_item(user_id):
     form = request.form
     fields = ('projectId', 'clientItemId', 'itemOrder', 'partNo', 'title', 'notes', 'qtyPerSet', 'quantity', 'included')
     if any(len(form.getlist(key)) > 1 or key in request.files for key in fields):
+        obs.mark('http_duplicate')
         raise pipeline.QuoteError('子图设置不能重复提交。', 400)
     project_id = form.get('projectId', '')
     client_id = form.get('clientItemId', '').strip()
@@ -182,10 +302,13 @@ def submit_project_item(user_id):
             or not 1 <= int(per_set) <= 1000000 or not 1 <= int(quantity) <= 1000000):
         raise pipeline.QuoteError('子图编号、顺序、数量或备注无效。', 400)
     files = request.files.getlist('drawings')
+    obs.update(file_count=len(files))
     if not 1 <= len(files) <= 5:
+        obs.mark('http_file_count' if not 1 <= len(files) <= 5 else 'http_parameters')
         raise pipeline.QuoteError('每个子图请上传 1 至 5 份文件。', 400)
     sizes = [part.stream.seek(0, 2) for part in files]
     if not min(sizes) or sum(sizes) > 20 * 1024 * 1024:
+        obs.mark('http_file_size')
         raise pipeline.QuoteError('文件不能为空，总大小不能超过 20 MB。', 400)
     for part in files:
         part.stream.seek(0)
@@ -222,30 +345,49 @@ def quote():
         isinstance(body.get('action'), str) and body['action'] in USER_BOM_ACTIONS
     )
     if is_user_bom_action or user_bom_upload:
+        obs.update(job_kind='bom')
+        set_action(('upload-project-item' if project_upload else 'create') if user_bom_upload else
+                   action[4:] if action in USER_BOM_ACTIONS else 'unknown')
         return user_bom(user_bom_upload, action, body)
     is_project_action = action in PROJECT_ACTIONS
+    if project_upload or creating:
+        set_action('upload-project-item' if project_upload else 'create')
+    elif request.method in ('GET', 'HEAD'):
+        set_action(('list-extended-rates' if resource == 'extended-rates' else 'list') if job_id is None else
+                   'download' if download == 'workbook' else 'get' if download is None else 'unknown')
+    elif request.method == 'DELETE':
+        set_action('delete')
+    elif action in PROJECT_ACTIONS | {'get', 'list', 'download', 'revise', 'cancel', 'delete',
+                                      'list-extended-rates', 'save-extended-rates', 'reset-extended-rates'}:
+        set_action(action)
     if (is_project_action or project_upload) and (request.method != 'POST' or request.query_string):
         return {'error': '项目操作仅支持无查询参数的 POST。'}, 400
     try:
         user_id, settings, error = read_actor(request.headers.get('Authorization', ''), creating and not project_upload)
     except pipeline.QuoteError as error:
+        if code := obs.code_of(error, None):
+            obs.mark(code)
         return {'error': str(error)}, error.status
     except (httpx.HTTPError, ValueError, TypeError, KeyError):
         return {'error': '暂时无法验证报价权限或读取系统工价。'}, 503
     if error:
         return error
 
+    identify(user_id)
     if is_project_action or project_upload:
         try:
             if project_upload:
                 return submit_project_item(user_id)
             return project_action(get_store(), user_id, action, body)
         except pipeline.QuoteError as error:
+            if code := obs.code_of(error, None):
+                obs.mark(code)
             return {'error': str(error)}, error.status
         except RequestEntityTooLarge:
             raise
         except Exception as error:
-            app.logger.error('AI quote project action failed (%s)', type(error).__name__)
+            record_exception(error)
+            app.logger.error('AI quote project action failed (%s)', obs.exception_type(error, request.headers.get('Authorization', '').removeprefix('Bearer '), request.headers.get('X-Internal-Token')))
             return {'error': FAILURE_ERROR}, 500
     if creating:
         return submit_job(user_id, settings)
@@ -267,6 +409,8 @@ def quote():
                      if action == 'save-extended-rates' else store.reset_extended_rates(user_id))
             return extended_rate_response(rates)
         except pipeline.QuoteError as error:
+            if code := obs.code_of(error, None):
+                obs.mark(code)
             return {'error': str(error)}, error.status
     if request.method not in ('GET', 'HEAD') and not job_id:
         return {'error': '请指定拆图任务。'}, 400
@@ -301,9 +445,12 @@ def quote():
                 revision_payload = {k: v for k, v in body.items() if k not in ('action', 'jobId')} if isinstance(payload, dict) else payload
                 return store.revise(user_id, job_id, revision_payload, fallback_settings)
             except pipeline.QuoteError as error:
+                if code := obs.code_of(error, None):
+                    obs.mark(code)
                 return {'error': str(error)}, error.status
             except Exception as error:
-                app.logger.error('AI quote revision failed (%s)', type(error).__name__)
+                record_exception(error)
+                app.logger.error('AI quote revision failed (%s)', obs.exception_type(error, request.headers.get('Authorization', '').removeprefix('Bearer '), request.headers.get('X-Internal-Token')))
                 return {'error': FAILURE_ERROR}, 500
         if action == 'cancel':
             job = store.cancel(user_id, job_id)
@@ -320,19 +467,23 @@ def quote():
 
 def submit_job(user_id, settings):
     files = request.files.getlist('drawings')
+    obs.update(file_count=len(files))
     form = request.form
     model_keys = form.getlist('modelKey')
     if len(model_keys) != 1 or model_keys[0] not in ('gemini', 'gpt') or 'modelKey' in request.files:
         return {'error': '请选择一个分析模型（Gemini 或 GPT）。'}, 400
     efforts = form.getlist('reasoningEffort')
     if len(efforts) > 1 or 'reasoningEffort' in request.files:
+        obs.mark('http_duplicate')
         return {'error': '推理强度不能重复提交或上传为文件。'}, 400
     reasoning_effort = (efforts[0].strip() if efforts else '') or pipeline.DEFAULT_REASONING_EFFORT
     if reasoning_effort not in pipeline.REASONING_EFFORTS:
         return {'error': '请选择有效的推理强度档位。'}, 400
     if any(len(form.getlist(field)) > 1 or field in request.files for field in ('notes', 'quantity', 'mode')):
+        obs.mark('http_duplicate')
         return {'error': '补充说明、订单数量和报价模式不能重复提交或上传为文件。'}, 400
     if any(len(form.getlist(field)) > 1 or field in request.files for field in ('analysisDepth', 'criticModelKey')):
+        obs.mark('http_duplicate')
         return {'error': '分析深度和反方复核模型不能重复提交或上传为文件。'}, 400
     depth = form.get('analysisDepth', pipeline.DEFAULT_ANALYSIS_DEPTH)
     critic_key = form.get('criticModelKey', pipeline.DEFAULT_CRITIC_MODEL_KEY)
@@ -342,11 +493,13 @@ def submit_job(user_id, settings):
     quantity = form.get('quantity', type=int)
     mode = form.get('mode')
     if not 1 <= len(files) <= 5 or not quantity or not 1 <= quantity <= 1000000:
+        obs.mark('http_file_count' if not 1 <= len(files) <= 5 else 'http_parameters')
         return {'error': '请上传 1 至 5 份图纸，订单数量为 1 至 1000000 的整数。'}, 400
     if len(notes) > 2000 or mode not in ('estimate', 'bom'):
         return {'error': '请检查报价模式，补充说明最多 2000 字。'}, 400
     sizes = [upload.stream.seek(0, 2) for upload in files]
     if not min(sizes) or sum(sizes) > 20 * 1024 * 1024:
+        obs.mark('http_file_size')
         return {'error': '文件不能为空，总大小不能超过 20 MB。'}, 400
     for upload in files:
         upload.stream.seek(0)
@@ -355,6 +508,7 @@ def submit_job(user_id, settings):
         critic = None
         if depth == 'deep':
             critic = channel if critic_key == 'same' else pipeline.load_channel(critic_key)
+        obs.selection(model_keys[0], critic_key, channel, critic, depth)
         store = get_store()
         with authenticated_client() as client:
             catalog = catalog_match.fetch_catalog_prices(client)
@@ -365,10 +519,13 @@ def submit_job(user_id, settings):
             critic_channel=critic, historical_prices=historical,
         ), 202
     except pipeline.QuoteError as error:
+        if code := obs.code_of(error, None):
+            obs.mark(code)
         return {'error': str(error)}, error.status
     except Exception as error:
         # Do not log user input, model responses or request headers.
-        app.logger.error('AI quote failed (%s)', type(error).__name__)
+        record_exception(error)
+        app.logger.error('AI quote failed (%s)', obs.exception_type(error, request.headers.get('Authorization', '').removeprefix('Bearer '), request.headers.get('X-Internal-Token')))
         return {'error': FAILURE_ERROR}, 500
 
 INTERNAL_JOB_ACTIONS = {'revise-job', 'list-jobs', 'get-job', 'cancel-job', 'delete-job'}
@@ -385,33 +542,40 @@ def user_bom(upload, action, body):
         try:
             user_id, _, error = read_actor(request.headers.get('Authorization', ''), include_settings=False)
         except (httpx.HTTPError, ValueError, TypeError, KeyError) as error:
-            app.logger.warning('User BOM auth verification failed (%s)', type(error).__name__)
+            app.logger.warning('User BOM auth verification failed (%s)', obs.exception_type(error, request.headers.get('Authorization', '').removeprefix('Bearer '), request.headers.get('X-Internal-Token')))
             raise pipeline.QuoteError('暂时无法验证登录权限，请稍后再试。', 503) from None
         if error:
             return error
         if user_id.startswith('internal:'):
             return LOGIN_EXPIRED, 401
+        identify(user_id)
         if upload:
             return internal_bom_upload(user_id, allow_channel_field=True)
         return internal_bom_action(user_id, {**body, 'action': action.removeprefix('bom-')})
     except pipeline.QuoteError as error:
+        if code := obs.code_of(error, None):
+            obs.mark(code)
         return {'error': str(error)}, error.status
     except RequestEntityTooLarge:
         raise
     except Exception as error:
-        app.logger.error('User BOM request failed (%s)', type(error).__name__)
+        record_exception(error)
+        app.logger.error('User BOM request failed (%s)', obs.exception_type(error, request.headers.get('Authorization', '').removeprefix('Bearer '), request.headers.get('X-Internal-Token')))
         return {'error': BOM_FAILURE_ERROR}, 500
 
 
 def read_internal_caller():
     token = os.getenv('AI_QUOTE_INTERNAL_TOKEN', '').strip()
     if not re.fullmatch(r'[!-~]{16,}', token):
+        auth_failure('config', 503, 'auth_config')
         raise pipeline.QuoteError('内部 BOM 服务尚未配置。', 503)
     provided = request.headers.get('X-Internal-Token', '')
     if not re.fullmatch(r'[!-~]+', provided) or not hmac.compare_digest(token, provided):
+        auth_failure('internal_token', 401, 'auth_internal_token')
         raise pipeline.QuoteError('内部 BOM 服务令牌无效。', 401)
     caller_id = request.headers.get('X-Caller-Id', 'crm-ai')
     if not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', caller_id):
+        auth_failure('caller_id', 400, 'auth_caller_id')
         raise pipeline.QuoteError('调用方标识无效。', 400)
     return f'internal:{caller_id}'
 
@@ -419,6 +583,7 @@ def read_internal_caller():
 def internal_bom_upload(user_id, *, allow_channel_field=False):
     form = request.form
     project_upload = 'projectId' in form
+    set_action('upload-project-item' if project_upload else 'create')
     fields = {'notes'}
     if allow_channel_field:
         fields.add('channel')
@@ -430,13 +595,17 @@ def internal_bom_upload(user_id, *, allow_channel_field=False):
             raise pipeline.QuoteError('强制重新识图参数无效。', 400)
     if (set(form) - fields or set(request.files) - {'drawings'}
             or any(len(form.getlist(field)) > 1 for field in fields)):
+        obs.mark('http_duplicate')
         raise pipeline.QuoteError('上传参数无效或重复。', 400)
     files = request.files.getlist('drawings')
     notes = form.get('notes', '').strip()
+    obs.update(file_count=len(files))
     if not 1 <= len(files) <= 5 or len(notes) > 2000:
+        obs.mark('http_file_count' if not 1 <= len(files) <= 5 else 'http_parameters')
         raise pipeline.QuoteError('请上传 1 至 5 份图纸，补充说明最多 2000 字。', 400)
     sizes = [upload.stream.seek(0, 2) for upload in files]
     if not min(sizes) or sum(sizes) > 20 * 1024 * 1024:
+        obs.mark('http_file_size')
         raise pipeline.QuoteError('文件不能为空，总大小不能超过 20 MB。', 400)
     for upload in files:
         upload.stream.seek(0)
@@ -479,8 +648,14 @@ def internal_bom_action(user_id, body):
     action = body.get('action')
     if not isinstance(action, str) or action not in INTERNAL_JOB_ACTIONS | INTERNAL_PROJECT_ACTIONS:
         raise pipeline.QuoteError('不支持的 BOM 操作。', 400)
+    set_action(action)
     if action == 'revise-job':
-        revision = bom_extract.parse_revision({k: v for k, v in body.items() if k != 'action'})
+        try:
+            revision = bom_extract.parse_revision({k: v for k, v in body.items() if k != 'action'})
+        except pipeline.QuoteError as error:
+            obs.emit('revision_event', 'rejected', scope='bom_job', reason='parameters',
+                     error_code=obs.mark('revision_invalid'), mapped_status=error.status)
+            raise
         return get_store().revise_bom_job(user_id, revision)
     if action == 'create-project':
         return get_store().create_bom_project(user_id, {key: value for key, value in body.items() if key != 'action'}), 201
@@ -546,6 +721,7 @@ def internal_bom():
         if request.query_string:
             raise pipeline.QuoteError('BOM 接口仅支持无查询参数的 POST。', 400)
         user_id = read_internal_caller()
+        identify(user_id)
         if request.mimetype == 'multipart/form-data':
             return internal_bom_upload(user_id)
         body = request.get_json(silent=True) if request.is_json else None
@@ -553,9 +729,12 @@ def internal_bom():
             raise pipeline.QuoteError('请提交图纸表单或有效的 JSON 操作。', 400)
         return internal_bom_action(user_id, body)
     except pipeline.QuoteError as error:
+        if code := obs.code_of(error, None):
+            obs.mark(code)
         return {'error': str(error)}, error.status
     except RequestEntityTooLarge:
         raise
     except Exception as error:
-        app.logger.error('Internal BOM request failed (%s)', type(error).__name__)
+        record_exception(error)
+        app.logger.error('Internal BOM request failed (%s)', obs.exception_type(error, request.headers.get('Authorization', '').removeprefix('Bearer '), request.headers.get('X-Internal-Token')))
         return {'error': BOM_FAILURE_ERROR}, 500

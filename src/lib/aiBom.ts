@@ -1,3 +1,4 @@
+import { aiRequestError } from './aiRequestError';
 import { supabase } from '@/lib/supabaseClient';
 import type { AiQuoteJobStage, AiQuoteJobStatus, AiQuoteMaterialUnit, AiQuoteReasoningEffort, ProjectStatus } from './aiQuote';
 
@@ -229,7 +230,7 @@ async function requestBom<T>(userId: string, data: FormData | Record<string, unk
     throw new Error('连接 BOM 服务失败，请稍后再试。', { cause: error });
   }
   const body = await response.json().catch(() => null);
-  if (!response.ok) throw Object.assign(new Error(body?.error || 'BOM 服务暂不可用。'), { status: response.status });
+  if (!response.ok) throw aiRequestError(response, body?.error || 'BOM 服务暂不可用。');
   if (!body || !validate(body[key])) throw new Error('BOM 服务响应无效，请稍后再试。');
   return body;
 }

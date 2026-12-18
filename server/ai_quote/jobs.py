@@ -7,6 +7,7 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
@@ -20,6 +21,7 @@ from uuid import uuid4
 
 from pydantic import Field, ValidationError
 
+from . import observability as obs
 from . import bom_extract, bom_cache, pipeline, web_search, bom_rules, pdf_extract, material_identity
 
 logger = logging.getLogger(__name__)
@@ -164,21 +166,91 @@ class ProjectRevision(pipeline.RevisionFields):
     itemSettings: list[ItemSettings] = Field(default_factory=list, max_length=30)
 
 
+
+def cleanup(kind, removed=0, missing=0, failed=0, error=None):
+    obs.emit('cleanup_event', 'degraded' if failed else 'ok', kind=kind,
+             attempted=removed+missing+failed, removed=removed, missing=missing, failed=failed,
+             error=error, error_code='cleanup_failed' if failed else None)
+
+
+def remove_tree(path, kind):
+    errors = []
+
+    def failed(_fn, _path, error):
+        errors.append(error)
+
+    shutil.rmtree(path, onexc=failed)
+    if not errors:
+        cleanup(kind, removed=1)
+    elif len(errors) == 1 and isinstance(errors[0], FileNotFoundError):
+        cleanup(kind, missing=1)
+    else:
+        cleanup(kind, failed=1, error=errors[0])
+
+
+def begin_write(connection):
+    start = obs.clock()
+    try:
+        connection.execute('BEGIN IMMEDIATE')
+    except sqlite3.Error as error:
+        obs.emit('storage_event', 'failed', op='begin', error=error, error_code=obs.sqlite_code(error),
+                 begin_ms=obs.ms(start))
+        obs.annotate(error, obs.sqlite_code(error))
+        raise
+    if obs.ms(start) >= 500:
+        obs.emit('storage_event', 'degraded', op='begin', error_code='sqlite_busy', begin_ms=obs.ms(start))
+
+
+@contextmanager
+def measured_lock(lock):
+    start = obs.clock()
+    with lock:
+        if obs.ms(start) >= 500:
+            obs.emit('storage_event', 'degraded', op='begin', error_code='sqlite_busy', lock_wait_ms=obs.ms(start))
+        yield
+
+
+def quota(scope, active, reserved, limit, op):
+    obs.emit('quota_rejected', 'rejected', scope=scope, active=active, reserved=reserved, limit=limit,
+             error_code=obs.mark('quota_' + scope), op=op)
+
+
+
 class JobStore:
     def __init__(self, directory=None):
         self.job_locks = [Lock() for _ in range(64)]
         self.directory = Path(directory) if directory is not None else data_directory()
-        try:
-            self.initialize()
-        except (OSError, sqlite3.OperationalError) as error:
-            code = getattr(error, 'sqlite_errorcode', 0) & 0xff
-            write_errors = (sqlite3.SQLITE_READONLY, sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_PERM,
-                            sqlite3.SQLITE_FULL, sqlite3.SQLITE_IOERR)
-            if directory is not None or (isinstance(error, sqlite3.OperationalError) and code not in write_errors):
-                raise
-            logger.warning('AI quote state directory is unavailable; using temporary storage')
-            self.directory = Path(tempfile.gettempdir()) / 'wire-harness-ai-quote'
-            self.initialize()
+        self.work = obs.Work()
+        self.sink = self.salt = None
+        self.mode = ('explicit' if directory is not None else 'env' if os.getenv('AI_QUOTE_DATA_DIR')
+                     else 'systemd' if os.getenv('STATE_DIRECTORY') else 'default')
+        self.recovery = {}
+        for attempt in range(2):
+            self.sink = obs.acquire(self.directory, directory is not None)
+            try:
+                with obs.bind_context(obs.Context(self.sink, entry='system')):
+                    self.initialize()
+                break
+            except BaseException as error:
+                code = getattr(error, 'sqlite_errorcode', 0) & 0xff
+                write_errors = (sqlite3.SQLITE_READONLY, sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_PERM,
+                                sqlite3.SQLITE_FULL, sqlite3.SQLITE_IOERR)
+                fallback = (not attempt and directory is None and
+                            (isinstance(error, OSError) or isinstance(error, sqlite3.OperationalError) and code in write_errors))
+                reason = 'storage_fallback' if fallback else 'storage_init'
+                obs.warn(reason)
+                obs.emit('storage_event', 'failed', context=obs.Context(self.sink), op='open',
+                         error_code=reason, error=error, storage_mode=self.mode)
+                obs.release(self.sink)
+                if not fallback:
+                    raise
+                logger.warning('AI quote state directory is unavailable; using temporary storage')
+                self.mode = 'temp_fallback'
+                self.directory = Path(tempfile.gettempdir()) / 'wire-harness-ai-quote'
+        if self.sink is None or self.sink.directory is None:
+            obs.release(self.sink)
+            self.sink = obs.acquire(self.directory, directory is not None)
+        self.salt = obs.safe(lambda: self.sink.salt(self.directory))
 
         self.worker_count = configured_int('AI_QUOTE_MAX_CONCURRENT_JOBS', 4, 8)
         self.project_concurrency = configured_int('AI_QUOTE_PROJECT_MAX_CONCURRENCY', 2, 8)
@@ -192,13 +264,78 @@ class JobStore:
         self.internal_reserved = 0
         self.futures = {}
         self.cancel_events = {}
+        obs.emit('service_init', context=obs.Context(self.sink, entry='system'), storage_mode=self.mode,
+                 worker_count=self.worker_count, project_concurrency=self.project_concurrency,
+                 inflight_limit=pipeline.UPSTREAM_LIMIT, user_limit=self.user_limit, global_limit=self.active_limit,
+                 internal_limit=self.internal_active_limit, **self.recovery)
 
     @contextmanager
     def connection(self):
-        with closing(sqlite3.connect(self.directory / 'jobs.db', timeout=30)) as connection:
-            connection.row_factory = sqlite3.Row
-            with connection:
-                yield connection
+        start, op = obs.clock(), 'open'
+        try:
+            with closing(sqlite3.connect(self.directory / 'jobs.db', timeout=30)) as connection:
+                connection.row_factory = sqlite3.Row
+                op = 'read'
+                with connection:
+                    try:
+                        yield connection
+                    except BaseException:
+                        if connection.in_transaction:
+                            op = 'write'
+                        raise
+                    else:
+                        op = 'commit' if connection.in_transaction else 'read'
+                finished_op, op = op, 'close'
+        except BaseException as error:
+            if isinstance(error, sqlite3.Error) or op in ('open', 'commit', 'close'):
+                code = obs.sqlite_code(error)
+                if not obs.code_of(error, None):
+                    obs.emit('storage_event', 'failed', error=error, error_code=code, op=op,
+                             transaction_ms=obs.ms(start))
+                    obs.annotate(error, code)
+                if op == 'commit':
+                    obs.emit('state_unknown', 'unknown', error_code=code, scope=self.scope())
+            elif op == 'write' and obs.ms(start) >= 500:
+                obs.emit('storage_event', op='rollback', transaction_ms=obs.ms(start))
+            raise
+        else:
+            if obs.ms(start) >= 500:
+                obs.emit('storage_event', op=finished_op, transaction_ms=obs.ms(start))
+
+    @staticmethod
+    def scope():
+        ctx = obs.capture_context()
+        return 'item' if ctx.project_id and ctx.job_id else 'project' if ctx.project_id else 'single'
+
+    def schedule(self, user, kind, row, selected=None):
+        project = selected is not None
+        ctx = obs.capture_context()
+        snapshot = obs.Context(self.sink, request_id=ctx.request_id or obs.new_id(),
+                               entry='internal' if user.startswith('internal:') else 'login',
+                               actor=obs.safe(lambda: obs.actor(self.salt, user)), stage='queued', job_kind=kind,
+                               job_id=None if project else row['id'], project_id=row['id'] if project else None)
+        obs.safe(lambda: self.work.queue(snapshot, 'project' if project else 'single', row,
+                                         len(selected) if project else None))
+        for child in selected or ():
+            obs.safe(lambda: self.work.queue(replace(snapshot, job_id=child['id']), 'item', child))
+        return snapshot
+
+    def worker(self, ctx, fn):
+        def invoke(*args, **kw):
+            obs.safe(lambda: self.work.started(ctx.job_id or ctx.project_id))
+            return fn(*args, **kw)
+        return obs.bound(ctx, invoke)
+
+    def item_worker(self, fn, audit=False):
+        ctx = obs.capture_context()
+        def invoke(item):
+            row = item[0] if audit else item
+            child = replace(ctx, job_id=row['id'], stage='researching' if audit else 'queued')
+            return self.worker(child, fn)(item)
+        return invoke
+
+    def terminal(self, *args, **kwargs):
+        obs.safe(lambda: self.work.finish(*args, **kwargs))
 
     def initialize(self):
         self.workbooks = self.directory / 'workbooks'
@@ -211,7 +348,7 @@ class JobStore:
         with tempfile.TemporaryFile(dir=self.workbooks):
             pass
         with self.connection() as connection:
-            connection.execute('PRAGMA journal_mode=WAL')
+            wal = connection.execute('PRAGMA journal_mode=WAL').fetchone()
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS ai_bom_result_cache (
                     user_id TEXT NOT NULL, cache_key TEXT NOT NULL, source_job_id TEXT NOT NULL,
@@ -289,7 +426,7 @@ class JobStore:
             recovered = connection.execute("""
                 UPDATE ai_quote_jobs SET status = 'failed', failed_stage = stage, stage = 'failed', error = ?,
                     finished_at = ?, updated_at = ? WHERE status IN ('queued', 'running')
-                RETURNING id, user_id, project_id, job_kind
+                RETURNING id, user_id, project_id, job_kind, failed_stage
             """, (RESTART_ERROR, timestamp, timestamp)).fetchall()
             restarted_projects = connection.execute("""
                 UPDATE ai_quote_projects SET
@@ -305,6 +442,7 @@ class JobStore:
                 RETURNING *
             """, ('BOM 项目因服务重启中断，可重试未完成子图。',
                   '项目因服务重启中断，可重试未完成子图或重新生成 Excel。', timestamp, timestamp)).fetchall()
+            recovery_status = {p['id']: p['status'] for p in restarted_projects}
             for project in restarted_projects:
                 if project['job_kind'] == 'bom':
                     summary = self.store_bom_summary(connection, project)
@@ -313,26 +451,41 @@ class JobStore:
                             UPDATE ai_quote_projects SET status='completed', stage='completed', error=NULL
                             WHERE id=? AND job_kind='bom'
                         """, (project['id'],))
+                        recovery_status[project['id']] = 'completed'
             retained = {row[0] for row in connection.execute('SELECT id FROM ai_quote_jobs WHERE project_id IS NOT NULL')}
             project_revisions = {f"project-{row['id']}": row['revision_count'] for row in connection.execute(
                 "SELECT id, revision_count FROM ai_quote_projects WHERE job_kind = 'quote'")}
             completed = {row['id']: row['revision_count'] for row in connection.execute(
                 "SELECT id, revision_count FROM ai_quote_jobs WHERE status = 'completed' AND job_kind = 'quote'"
             )}
+        self.recovery = dict(wal=bool(wal and wal[0] == 'wal'), recovered_jobs=len(recovered),
+                             recovered_projects=len(restarted_projects), recovery_counts=dict(Counter(recovery_status.values())))
+        for row in recovered:
+            with obs.bind_context(job_kind=row['job_kind']):
+                self.terminal(row['id'], 'failed', parent=row['project_id'], origin='recovery',
+                              code='service_restart', failed_stage=row['failed_stage'])
+        for project in restarted_projects:
+            status = recovery_status[project['id']]
+            with obs.bind_context(job_kind=project['job_kind']):
+                self.terminal(project['id'], status, project=True, origin='recovery',
+                              code='service_restart' if status != 'completed' else None,
+                              item_count=project['item_count'], completed_count=project['completed_count'],
+                              failed_count=project['failed_count'])
         for folder in self.pages.iterdir():
             if folder.is_dir() and folder.name not in completed and folder.name not in retained:
-                shutil.rmtree(folder, ignore_errors=True)
+                remove_tree(folder, 'orphan')
         revisions = {**completed, **project_revisions}
         for backup in self.workbooks.glob('*.revision-*.bak'):
             job_id, revision = backup.stem.split('.revision-', 1)
             if job_id in revisions and revision.isdecimal() and revisions[job_id] < int(revision):
                 os.replace(backup, self.workbooks / f'{job_id}.xlsx')
+                cleanup('restore', removed=1)
             else:
                 self.remove_file(backup)
         for temporary in self.workbooks.glob('*.revision-*.tmp'):
             self.remove_file(temporary)
         for folder in self.pending.glob('ai_quote_*'):
-            shutil.rmtree(folder, ignore_errors=True)
+            remove_tree(folder, 'pending')
         for row in recovered:
             if row['project_id'] is not None or row['job_kind'] != 'quote':
                 continue
@@ -344,7 +497,7 @@ class JobStore:
             self.prune(user_id)
 
     def job_lock(self, job_id):
-        return self.job_locks[hash(job_id) % len(self.job_locks)]
+        return measured_lock(self.job_locks[hash(job_id) % len(self.job_locks)])
 
     @staticmethod
     def write_rates(connection, rates, user_id):
@@ -394,6 +547,7 @@ class JobStore:
                                  (user_id, project_id, kind)).fetchone()
         if row is None:
             raise pipeline.QuoteError(BOM_PROJECT_NOT_FOUND if kind == 'bom' else PROJECT_NOT_FOUND, 404)
+        obs.update(project_id=row['id'])
         return row
 
     @staticmethod
@@ -457,6 +611,7 @@ class JobStore:
                   critic_key, critic.label if critic else None, timestamp, timestamp, kind,
                   json_data({'modelKey': options.modelKey, 'criticModelKey': options.criticModelKey,
                              'reasoningEffort': options.reasoningEffort}) if bom else None)).fetchone()
+        obs.update(project_id=project_id)
         return self.project_view(row, [])
 
     @staticmethod
@@ -465,11 +620,21 @@ class JobStore:
         critic = None
         if depth == 'deep':
             critic = channel if critic_key == 'same' else pipeline.load_channel(critic_key)
+        obs.selection(model, critic_key, channel, critic, depth)
         return channel, critic
 
     def upload_project_item(self, user_id, project_id, files, metadata, *, kind='quote'):
-        with self.job_lock(project_id):
-            return self.upload_project_item_locked(user_id, project_id, files, metadata, kind=kind)
+        try:
+            with self.job_lock(project_id):
+                item, status = self.upload_project_item_locked(user_id, project_id, files, metadata, kind=kind)
+        except Exception as error:
+            obs.emit('project_item', 'rejected' if isinstance(error, pipeline.QuoteError) else 'failed',
+                     error=error, error_code=obs.capture_context().code or obs.code_of(error, 'project_conflict'),
+                     reason=obs.capture_context().revision_reason or 'status', http_status=getattr(error, 'status', 500))
+            raise
+        obs.update(job_id=item['id'])
+        obs.emit('project_item', reason='idempotent' if status == 200 else 'added', http_status=status)
+        return item, status
 
     def upload_project_item_locked(self, user_id, project_id, files, metadata, *, kind='quote'):
         client_id, order, part, title, notes, per_set, quantity, included = metadata
@@ -486,13 +651,16 @@ class JobStore:
             if project['status'] != 'draft':
                 raise pipeline.QuoteError('仅草稿项目可以上传子图。', 409)
             if len(items) >= 30:
+                obs.update(code='project_limit', revision_reason='order_limit')
                 raise pipeline.QuoteError('每个项目最多上传 30 张子图。', 400)
             if order is None:
                 greatest = max((row['item_order'] for row in items), default=0)
                 if greatest >= 1000000:
+                    obs.update(code='project_order', revision_reason='order')
                     raise pipeline.QuoteError('请指定有效的子图顺序。', 400)
                 order = greatest + 1
             if any(row['item_order'] == order for row in items):
+                obs.update(code='project_order', revision_reason='order')
                 raise pipeline.QuoteError('该子图顺序已被占用。', 409)
             if not files:
                 raise pipeline.QuoteError('请上传至少一份子图文件。', 400)
@@ -506,14 +674,17 @@ class JobStore:
             with tempfile.TemporaryDirectory(prefix='ai_quote_', dir=self.pending) as folder:
                 rendered = Path(folder) / 'rendered'
                 rendered.mkdir()
-                with render_lock:
-                    pages = pipeline.render_pages(files, rendered)
+                pages = pipeline.render_locked(render_lock, files, rendered)
                 with self.connection() as connection:
-                    connection.execute('BEGIN IMMEDIATE')
+                    begin_write(connection)
                     project, items, order, existing = check_upload(connection)
                     if existing:
                         return project_item(existing), 200
-                    rendered.replace(target)
+                    try:
+                        rendered.replace(target)
+                    except OSError:
+                        obs.update(code='project_move', revision_reason='move')
+                        raise
                     moved = True
                     timestamp = now()
                     row = connection.execute("""
@@ -530,13 +701,13 @@ class JobStore:
             return project_item(row), 201
         except BaseException:
             if moved:
-                shutil.rmtree(target, ignore_errors=True)
+                remove_tree(target, 'publish')
             raise
 
     def remove_project_item(self, user_id, project_id, job_id, *, kind='quote'):
         with self.job_lock(project_id):
             with self.connection() as connection:
-                connection.execute('BEGIN IMMEDIATE')
+                begin_write(connection)
                 project = self.project_row(connection, user_id, project_id, kind)
                 if job_id not in {item['id'] for item in self.project_items(connection, project)}:
                     raise pipeline.QuoteError(BOM_PROJECT_NOT_FOUND if kind == 'bom' else PROJECT_NOT_FOUND, 404)
@@ -548,10 +719,13 @@ class JobStore:
                                    (job_id, project_id, user_id, kind))
                 connection.execute('UPDATE ai_quote_projects SET item_count = item_count - 1, updated_at = ? WHERE id = ? AND job_kind = ?',
                                    (now(), project_id, kind))
-            shutil.rmtree(self.pages / job_id, ignore_errors=True)
+            obs.update(job_id=job_id)
+            if kind == 'bom':
+                obs.emit('cache_event', op='forget', reason='delete')
+            remove_tree(self.pages / job_id, 'delete')
             return self.get_project(user_id, project_id, kind=kind)
 
-    def check_quota(self, connection, user_id, kind='quote'):
+    def check_quota(self, connection, user_id, kind='quote', op='reserve'):
         internal_bom = kind == 'bom' and user_id.startswith('internal:')
         total, own = connection.execute("""
             SELECT COUNT(*), COUNT(CASE WHEN user_id = ? THEN 1 END) FROM (
@@ -561,11 +735,14 @@ class JobStore:
         """, (user_id, internal_bom)).fetchone()
         if internal_bom:
             if total + self.internal_reserved >= self.internal_active_limit:
+                quota('internal', total, self.internal_reserved, self.internal_active_limit, op)
                 raise pipeline.QuoteError('内部 BOM 任务队列已满，请稍后再提交。', 429)
             return
         if own + self.reserved[user_id] >= self.user_limit:
+            quota('user', own, self.reserved[user_id], self.user_limit, op)
             raise pipeline.QuoteError('你的拆图任务已达并发上限，请等待完成或取消后再提交。', 429)
         if total + self.reserved.total() >= self.active_limit:
+            quota('global', total, self.reserved.total(), self.active_limit, op)
             raise pipeline.QuoteError('拆图任务队列已满，请稍后再提交。', 429)
 
     def start_project(self, user_id, project_id, snapshot=None, retry=False, job_id=None, effort=None, *, kind='quote', bypass_cache=False):
@@ -609,13 +786,13 @@ class JobStore:
                 settings_json = json_data(settings)
                 worker, args = self.run_project, (channel, critic, settings, catalog, historical, self.extended_rates())
             event = Event()
-            with self.admission_lock, self.connection() as connection:
-                connection.execute('BEGIN IMMEDIATE')
+            with measured_lock(self.admission_lock), self.connection() as connection:
+                begin_write(connection)
                 current = self.project_row(connection, user_id, project_id, kind)
                 current_items = self.project_items(connection, current)
                 if current['status'] != project['status'] or [tuple(row) for row in current_items] != [tuple(row) for row in items]:
                     raise pipeline.QuoteError('项目已更新，请刷新后重试。', 409)
-                self.check_quota(connection, user_id, kind)
+                self.check_quota(connection, user_id, kind, 'admission')
                 timestamp = now()
                 connection.execute("""
                     UPDATE ai_quote_projects SET status='queued',stage='queued',error=NULL,finished_at=NULL,
@@ -640,13 +817,18 @@ class JobStore:
                             reasoning_effort=?
                         WHERE id=? AND job_kind='bom'
                     """, [(*model_fields, row['id']) for row in selected])
+            snapshot_ctx = self.schedule(user_id, kind, current, [dict(item, reasoning_effort=effort, model_key=channel.key) for item in selected])
+            obs.emit('quota_event', scope='internal' if user_id.startswith('internal:') else 'user', op='admission')
             try:
                 with self.futures_changed:
                     self.cancel_events[project_id] = event
-                    future = self.executor.submit(worker, user_id, project_id, *args, event)
+                    future = self.executor.submit(self.worker(snapshot_ctx, worker), user_id, project_id, *args, event)
                     self.futures[project_id] = future
-                future.add_done_callback(lambda finished: self.finish_project(finished, project_id))
-            except RuntimeError:
+                future.add_done_callback(obs.bound(snapshot_ctx, lambda finished: self.finish_project(finished, project_id)))
+            except RuntimeError as error:
+                obs.emit('dispatch_failed', 'failed', context=snapshot_ctx, scope='project',
+                         error_code='dispatch_failed', error=error)
+                obs.annotate(error, 'dispatch_failed')
                 with self.futures_changed:
                     self.cancel_events.pop(project_id, None)
                 self.fail_project(user_id, project_id, BOM_FAILURE_ERROR if bom else FAILURE_ERROR, kind=kind)
@@ -662,14 +844,21 @@ class JobStore:
             self.futures.pop(project_id, None)
             self.futures_changed.notify_all()
         if not future.cancelled() and (error := future.exception()) is not None:
-            logger.error('AI quote project worker failed (%s)', type(error).__name__)
+            obs.unhandled(error, 'callback', 'callback')
+            obs.emit('state_unknown', 'unknown', scope='project', error_code='state_unknown')
+            logger.error('AI quote project worker failed (%s)', obs.exception_type(error))
 
     def project_stage(self, user_id, project_id, stage, *, kind='quote'):
         with self.connection() as connection:
-            return connection.execute("""
+            changed = connection.execute("""
                 UPDATE ai_quote_projects SET stage=?, status='running', started_at=COALESCE(started_at,?), updated_at=?
                 WHERE id=? AND user_id=? AND job_kind=? AND status IN ('queued','running')
             """, (stage, now(), now(), project_id, user_id, kind)).rowcount == 1
+        if changed:
+            obs.safe(lambda: self.work.change(project_id, stage))
+        else:
+            obs.emit('transition_lost', 'unknown', scope='project', reason='unknown', error_code='transition_lost')
+        return changed
 
     def project_paths(self, items):
         return {item['id']: sorted((self.pages / item['id']).glob('page-*.png')) for item in items}
@@ -701,6 +890,7 @@ class JobStore:
                     self.transition(row, 'running', "stage='researching'")
                     return row, drawing, preparation, notes, qty
                 except pipeline.JobCancelled:
+                    obs.emit('cancel_event', 'cancelled', source='stage')
                     return None
                 except Exception as error:
                     self.fail(row, str(error) if isinstance(error, pipeline.QuoteError) else FAILURE_ERROR, 'analyzing')
@@ -708,13 +898,14 @@ class JobStore:
                     return None
 
             with ThreadPoolExecutor(max_workers=self.project_concurrency) as pool:
-                for extracted in pool.map(extract_item, [row for row in items if row['status'] == 'queued']):
+                for extracted in pool.map(self.item_worker(extract_item), [row for row in items if row['status'] == 'queued']):
                     if extracted:
                         prepared[extracted[0]['id']] = extracted
                 if not self.project_stage(user_id, project_id, 'researching'):
                     return
                 combined, search = {}, None
                 route = bom_rules.decide_routing('quote', project['analysis_depth'], project['reasoning_effort'], pricing=pricing)
+                obs.routing(route)
                 if route['research'] and prepared:
                     demand = []
                     for row in items:
@@ -742,24 +933,27 @@ class JobStore:
                         result, _ = pipeline.finish_project_drawing(
                             drawing, preparation, pages[row['id']], notes, qty, pricing, settings, channel.label,
                             row['reasoning_effort'], project['analysis_depth'], critic, snippets, search, event)
+                        obs.safe(lambda: self.work.record(row['id'], result, 'visual'))
                         self.transition(row, 'running', """status='completed',stage='completed',
                             result_json=?,settings_json=?,finished_at=?""",
                             (json_data(result), json_data(settings), now()))
                     except pipeline.JobCancelled:
+                        obs.emit('cancel_event', 'cancelled', source='stage')
                         return
                     except Exception as error:
                         self.fail(row, str(error) if isinstance(error, pipeline.QuoteError) else FAILURE_ERROR, 'auditing')
                     self.refresh_project_counts(project_id)
 
-                list(pool.map(audit_item, prepared.values()))
+                list(pool.map(self.item_worker(audit_item, True), prepared.values()))
             pipeline.check_cancelled(event)
             if self.project_stage(user_id, project_id, 'building'):
                 with self.job_lock(project_id):
                     self.publish_project(user_id, project_id, worker=True)
         except pipeline.JobCancelled:
+            obs.emit('cancel_event', 'cancelled', source='stage')
             return
         except Exception as error:
-            logger.error('AI quote project processing failed (%s)', type(error).__name__)
+            logger.error('AI quote project processing failed (%s)', obs.exception_type(error))
             self.fail_project(user_id, project_id, FAILURE_ERROR)
 
     def run_bom_project(self, user_id, project_id, channel, critic, bypass_cache, event):
@@ -780,10 +974,10 @@ class JobStore:
                 self.refresh_project_counts(project_id, kind='bom')
 
             with ThreadPoolExecutor(max_workers=self.project_concurrency) as pool:
-                list(pool.map(run_item, [row for row in items if row['status'] == 'queued']))
+                list(pool.map(self.item_worker(run_item), [row for row in items if row['status'] == 'queued']))
             pipeline.check_cancelled(event)
             with self.job_lock(project_id), self.connection() as connection:
-                connection.execute('BEGIN IMMEDIATE')
+                begin_write(connection)
                 project = self.project_row(connection, user_id, project_id, 'bom')
                 if project['status'] not in ACTIVE:
                     return
@@ -800,10 +994,13 @@ class JobStore:
                         error=?,finished_at=?,updated_at=? WHERE id=? AND user_id=? AND job_kind='bom'
                 """, (status, status, summary['completedCount'], summary['failedCount'],
                       error, timestamp, timestamp, project_id, user_id))
+            self.terminal(project_id, status, project=True, item_count=summary['itemCount'],
+                          completed_count=summary['completedCount'], failed_count=summary['failedCount'],
+                          included_count=summary.get('includedCount'))
         except pipeline.JobCancelled:
             return
         except Exception as error:
-            logger.error('Internal BOM project worker failed (%s)', type(error).__name__)
+            logger.error('Internal BOM project worker failed (%s)', obs.exception_type(error))
             self.fail_project(user_id, project_id, BOM_FAILURE_ERROR, kind='bom')
 
     def store_bom_summary(self, connection, project):
@@ -827,11 +1024,12 @@ class JobStore:
     def fail_project(self, user_id, project_id, error, *, kind='quote'):
         with self.connection() as connection:
             timestamp = now()
-            connection.execute("""
+            jobs = connection.execute("""
                 UPDATE ai_quote_jobs SET status='failed',failed_stage=stage,stage='failed',error=?,finished_at=?,updated_at=?
                 WHERE project_id=? AND user_id=? AND job_kind=? AND status IN ('queued','running')
-            """, (error, timestamp, timestamp, project_id, user_id, kind))
-            connection.execute("""
+                RETURNING id, failed_stage
+            """, (error, timestamp, timestamp, project_id, user_id, kind)).fetchall()
+            changed = connection.execute("""
                 UPDATE ai_quote_projects SET
                     status=CASE WHEN EXISTS (SELECT 1 FROM ai_quote_jobs WHERE project_id=? AND job_kind=? AND status='completed')
                                   THEN 'partial_failed' ELSE 'failed' END,
@@ -839,40 +1037,60 @@ class JobStore:
                     completed_count=(SELECT COUNT(*) FROM ai_quote_jobs WHERE project_id=? AND job_kind=? AND status='completed'),
                     failed_count=(SELECT COUNT(*) FROM ai_quote_jobs WHERE project_id=? AND job_kind=? AND status='failed')
                 WHERE id=? AND user_id=? AND job_kind=? AND status IN ('queued','running')
-            """, (project_id, kind, error, timestamp, timestamp, project_id, kind, project_id, kind, project_id, user_id, kind))
+                RETURNING status, item_count, completed_count, failed_count
+            """, (project_id, kind, error, timestamp, timestamp, project_id, kind, project_id, kind, project_id, user_id, kind)).fetchone()
+        cause = sys.exception()
+        code = obs.code_of(cause, 'project_failed')
+        for job in jobs:
+            self.terminal(job['id'], 'failed', parent=project_id, code=code, failed_stage=job['failed_stage'])
+        if changed:
+            self.terminal(project_id, changed['status'], project=True, code=code, error=cause,
+                          item_count=changed['item_count'], completed_count=changed['completed_count'],
+                          failed_count=changed['failed_count'])
 
     def cancel_project(self, user_id, project_id, *, kind='quote'):
         with self.job_lock(project_id):
             with self.connection() as connection:
-                connection.execute('BEGIN IMMEDIATE')
+                begin_write(connection)
                 project = self.project_row(connection, user_id, project_id, kind)
                 if project['status'] not in (*ACTIVE, 'draft'):
+                    obs.emit('cancel_event', 'skipped', source='finished')
                     return self.project_view(project, self.project_items(connection, project))
                 timestamp = now()
-                connection.execute("""
+                cancelled = connection.execute("""
                     UPDATE ai_quote_jobs SET status='cancelled',stage='cancelled',finished_at=?,updated_at=?
                     WHERE project_id=? AND user_id=? AND job_kind=? AND status IN ('draft','queued','running')
-                """, (timestamp, timestamp, project_id, user_id, kind))
-                connection.execute("""
+                    RETURNING id
+                """, (timestamp, timestamp, project_id, user_id, kind)).fetchall()
+                changed = connection.execute("""
                     UPDATE ai_quote_projects SET status='cancelled',stage='cancelled',finished_at=?,updated_at=?,
                         completed_count=(SELECT COUNT(*) FROM ai_quote_jobs WHERE project_id=? AND job_kind=? AND status='completed'),
                         failed_count=(SELECT COUNT(*) FROM ai_quote_jobs WHERE project_id=? AND job_kind=? AND status='failed')
                     WHERE id=? AND user_id=? AND job_kind=?
-                """, (timestamp, timestamp, project_id, kind, project_id, kind, project_id, user_id, kind))
+                    RETURNING completed_count, failed_count
+                """, (timestamp, timestamp, project_id, kind, project_id, kind, project_id, user_id, kind)).fetchone()
                 if kind == 'bom' and project['status'] in ACTIVE:
                     self.store_bom_summary(connection, project)
+            cancel = obs.capture_context().request_id
+            origin = 'draft' if project['status'] == 'draft' else 'run'
+            for job in cancelled:
+                self.terminal(job['id'], 'cancelled', parent=project_id, cancel=cancel, origin=origin)
+            self.terminal(project_id, 'cancelled', project=True, cancel=cancel, origin=origin,
+                          item_count=project['item_count'], completed_count=changed['completed_count'],
+                          failed_count=changed['failed_count'], cancelled_count=len(cancelled))
             with self.futures_changed:
                 future = self.futures.get(project_id)
                 if event := self.cancel_events.get(project_id):
                     event.set()
-            if future:
-                future.cancel()
+            stopped = future.cancel() if future else False
+            obs.emit('cancel_event', 'cancelled', source='queue' if stopped else 'running' if event else 'request',
+                     future_cancelled=stopped, signal_set=event is not None)
             return self.get_project(user_id, project_id, kind=kind)
 
     def delete_project(self, user_id, project_id, *, kind='quote'):
         with self.job_lock(project_id):
             with self.connection() as connection:
-                connection.execute('BEGIN IMMEDIATE')
+                begin_write(connection)
                 project = self.project_row(connection, user_id, project_id, kind)
                 if project['status'] in ACTIVE or self.project_worker_active(project_id):
                     raise pipeline.QuoteError('请等待项目停止后再删除。', 409)
@@ -886,7 +1104,8 @@ class JobStore:
                                    (project_id, user_id, kind))
             for row in rows:
                 if kind == 'bom':
-                    shutil.rmtree(self.pages / row['id'], ignore_errors=True)
+                    obs.emit('cache_event', op='forget', reason='delete', job_id=row['id'])
+                    remove_tree(self.pages / row['id'], 'delete')
                 else:
                     self.remove_workbook(row)
             if kind == 'quote':
@@ -922,15 +1141,19 @@ class JobStore:
         with self.job_lock(project_id):
             project = self.get_project(user_id, project_id)
             if not project['hasWorkbook']:
+                with obs.workbook('read', 'batch', reason='missing'):
+                    pass
                 raise pipeline.QuoteError('项目工作簿尚未生成。', 404)
             try:
-                data = (self.workbooks / f'project-{project_id}.xlsx').read_bytes()
+                with obs.workbook('read', 'batch'):
+                    data = (self.workbooks / f'project-{project_id}.xlsx').read_bytes()
             except FileNotFoundError:
                 raise pipeline.QuoteError('未找到该项目工作簿。', 404) from None
             name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', '_', project['name'])
             quantity = f"_{project['setQuantity']}套" if project['quantityMode'] == 'set' else ''
             return io.BytesIO(data), f"{name}{quantity}_内部复核_v{project['revisionCount']}.xlsx"
 
+    @obs.revision('quote_project')
     def revise_project(self, user_id, project_id, payload):
         try:
             revision = ProjectRevision.model_validate(payload)
@@ -949,16 +1172,20 @@ class JobStore:
         temporary = backup = None
         try:
             with self.connection() as connection:
-                connection.execute('BEGIN IMMEDIATE')
+                begin_write(connection)
                 project = dict(self.project_row(connection, user_id, project_id))
                 if worker and project['status'] != 'running':
                     return None
                 if not worker and (project['status'] in (*ACTIVE,'draft') or self.project_worker_active(project_id)):
+                    obs.update(revision_reason='in_flight')
                     raise pipeline.QuoteError('请等待项目结束后再操作。', 409)
                 items = [dict(row) for row in self.project_items(connection, project)]
+                if revision:
+                    obs.update(current_revision=project['revision_count'])
                 if revision and revision.expectedRevision != project['revision_count']:
                     raise pipeline.QuoteError('项目已更新，请刷新后重试。', 409)
                 if not project['settings_json']:
+                    obs.update(revision_reason='settings')
                     raise pipeline.QuoteError('项目尚未完成拆图。', 409)
                 settings = json.loads(project['settings_json'])
                 pages = self.project_paths(items)
@@ -967,10 +1194,12 @@ class JobStore:
                 snapshot = json.loads(project['summary_json'] or '{}')
                 visible = {g.get('materialKey') for g in snapshot.get('aggregatedBom', [])}
                 if revision and any(p.materialKey not in visible for p in revision.updates):
+                    obs.update(revision_reason='items')
                     raise pipeline.QuoteError('物料列表已变化，请刷新后重试。', 409)
                 if any(not g.get('materialKey', '').startswith(material_identity.KEY_PREFIX)
                        for g in snapshot.get('aggregatedBom', [])):
                     if revision or child_revision:
+                        obs.update(revision_reason='identifier')
                         raise pipeline.QuoteError('旧项目须先重建工作簿并核对分色单价。', 409)
                     for result in results.values():
                         for row in result['materials']:
@@ -981,9 +1210,11 @@ class JobStore:
                 if child_revision:
                     job_id, payload = child_revision
                     if job_id not in results:
+                        obs.update(revision_reason='status')
                         raise pipeline.QuoteError('只有已完成的子图可以修订。', 409)
                     child = next(item for item in items if item['id'] == job_id)
                     result = results[job_id]
+                    obs.update(current_revision=child['revision_count'])
                     if not isinstance(payload, dict) or payload.get('expectedRevision') != child['revision_count']:
                         raise pipeline.QuoteError('子图复核稿已更新，请刷新后重试。', 409)
                     if type(payload.get('expectedRevision')) is not int:
@@ -1015,14 +1246,17 @@ class JobStore:
                     if json_data(result) != old or result['quantity'] != qty:
                         if not child_revision or child_revision[0] != item['id']:
                             result['revisionCount'] += 1
-                        pipeline.refresh_project_result(result, qty, pages[item['id']], settings)
+                        with obs.bind_context(job_id=item['id']):
+                            pipeline.refresh_project_result(result, qty, pages[item['id']], settings)
                 summary, contents = pipeline.compile_project(project, items, results, pages, settings)
                 version = project['revision_count'] + 1
                 temporary = target.with_suffix(f'.revision-{version}.tmp')
                 backup = target.with_suffix(f'.revision-{version}.bak')
-                temporary.write_bytes(contents)
+                with obs.workbook('save', 'batch', reason='temporary'):
+                    temporary.write_bytes(contents)
                 if target.exists():
-                    os.link(target, backup)
+                    with obs.workbook('publish', 'batch', reason='hardlink'):
+                        os.link(target, backup)
                 timestamp = now()
                 for item in items:
                     result = results.get(item['id'])
@@ -1042,12 +1276,18 @@ class JobStore:
                     WHERE id=? AND user_id=? AND job_kind='quote'
                 """, (project['quantity_mode'],project['set_quantity'],status,status,complete,failed,json_data(summary),
                       target.name,version,timestamp,timestamp,project_id,user_id))
-                os.replace(temporary, target)
+                with obs.workbook('publish', 'batch'):
+                    os.replace(temporary, target)
                 replaced = True
+            if worker:
+                self.terminal(project_id, status, project=True, item_count=len(items),
+                              completed_count=complete, failed_count=failed,
+                              included_count=sum(bool(item['included']) for item in items))
         except BaseException:
             if replaced:
                 if backup.exists():
-                    os.replace(backup, target)
+                    with obs.workbook('restore', 'batch'):
+                        os.replace(backup, target)
                 else:
                     self.remove_file(target)
             raise
@@ -1149,12 +1389,13 @@ class JobStore:
             raise pipeline.QuoteError('物料列表已变化，请刷新后重试。', 409)
 
     def reserve(self, user_id, kind='quote'):
-        with self.admission_lock, self.connection() as connection:
+        with measured_lock(self.admission_lock), self.connection() as connection:
             self.check_quota(connection, user_id, kind)
             if kind == 'bom' and user_id.startswith('internal:'):
                 self.internal_reserved += 1
             else:
                 self.reserved[user_id] += 1
+            obs.emit('quota_event', scope='internal' if user_id.startswith('internal:') else 'user', op='reserve')
 
     def submit(self, user_id, files, model_key, channel, reasoning_effort, notes, quantity, mode, settings,
                catalog_prices=(), extended_rates=None, analysis_depth=pipeline.DEFAULT_ANALYSIS_DEPTH,
@@ -1167,12 +1408,11 @@ class JobStore:
         folder = future = None
         try:
             folder = Path(tempfile.mkdtemp(prefix='ai_quote_', dir=self.pending))
-            with render_lock:
-                pages = pipeline.render_pages(files, folder)
+            pages = pipeline.render_locked(render_lock, files, folder)
             job_id = uuid4().hex
             file_names = [str(upload.filename) for upload in files]
             timestamp = now()
-            with self.admission_lock:
+            with measured_lock(self.admission_lock):
                 with self.connection() as connection:
                     row = connection.execute("""
                         INSERT INTO ai_quote_jobs (
@@ -1186,32 +1426,36 @@ class JobStore:
                           critic_model_key, critic_channel.label if critic_channel else None, timestamp, timestamp, kind)).fetchone()
                 self.release_reservation(user_id, kind)
                 reserved = False
+            obs.update(job_id=job_id)
+            snapshot = self.schedule(user_id, kind, row)
             try:
                 cancel_event = Event()
                 with self.futures_changed:
                     self.cancel_events[job_id] = cancel_event
                     if bom:
-                        future = self.executor.submit(self.run_bom_job, row, pages, channel, critic_channel, cancel_event,
+                        future = self.executor.submit(self.worker(snapshot, self.run_bom_job), row, pages, channel, critic_channel, cancel_event,
                                                       selection=selection, bypass_cache=bypass_cache)
                     else:
-                        future = self.executor.submit(self.run, row, pages, channel, settings, catalog_prices,
+                        future = self.executor.submit(self.worker(snapshot, self.run), row, pages, channel, settings, catalog_prices,
                                                       extended_rates, critic_channel, historical_prices, cancel_event)
                     self.futures[job_id] = future
-            except RuntimeError:
+            except RuntimeError as error:
+                obs.emit('dispatch_failed', 'failed', context=snapshot, scope='single', error_code='dispatch_failed', error=error)
+                obs.annotate(error, 'dispatch_failed')
                 with self.futures_changed:
                     self.cancel_events.pop(job_id, None)
                 self.fail(row, BOM_FAILURE_ERROR if bom else FAILURE_ERROR, failed_stage='queued')
                 return self.get(user_id, job_id, kind=kind)
             if bom:
-                future.add_done_callback(lambda finished: self.finish(finished, user_id, job_id, folder, kind=kind))
+                future.add_done_callback(obs.bound(snapshot, lambda finished: self.finish(finished, user_id, job_id, folder, kind=kind)))
             else:
-                future.add_done_callback(lambda finished: self.finish(finished, user_id, job_id, folder))
+                future.add_done_callback(obs.bound(snapshot, lambda finished: self.finish(finished, user_id, job_id, folder)))
         finally:
             if reserved:
-                with self.admission_lock:
+                with measured_lock(self.admission_lock):
                     self.release_reservation(user_id, kind)
             if folder is not None and future is None:
-                shutil.rmtree(folder, ignore_errors=True)
+                remove_tree(folder, 'pending')
         return serialize(row, detail=True)
 
     def submit_bom_job(self, caller_user_id, files, notes, model_key, channel, reasoning_effort,
@@ -1221,6 +1465,7 @@ class JobStore:
                            critic_channel=critic_channel, kind='bom', selection=selection, bypass_cache=bypass_cache)
 
     def release_reservation(self, user_id, kind='quote'):
+        obs.emit('quota_event', scope='internal' if user_id.startswith('internal:') else 'user', op='release')
         if kind == 'bom' and user_id.startswith('internal:'):
             self.internal_reserved -= 1
             return
@@ -1230,17 +1475,34 @@ class JobStore:
 
     def transition(self, row, current, assignments, values=()):
         with self.connection() as connection:
-            return connection.execute(f"""
+            changed = connection.execute(f"""
                 UPDATE ai_quote_jobs SET {assignments}, updated_at = ?
                 WHERE id = ? AND user_id = ? AND status = ? AND job_kind = ?
             """, (*values, now(), row['id'], row['user_id'], current, row['job_kind'])).rowcount == 1
+        scope = 'item' if row['project_id'] else 'single'
+        if not changed:
+            obs.emit('transition_lost', 'unknown', error_code='transition_lost', scope=scope, reason='unknown')
+            if 'completed' in assignments:
+                obs.emit('cancel_event', 'skipped', source='late_result')
+            return False
+        # Only service-owned assignment literals are inspected, never SQL values.
+        stage = re.search(r"stage\s*=\s*'([a-z]+)'", assignments)
+        if stage:
+            stage = stage[1]
+            obs.safe(lambda: self.work.change(row['id'], stage))
+            if stage in ('failed', 'completed'):
+                cause = sys.exception() if stage == 'failed' else None
+                self.terminal(row['id'], stage, parent=row['project_id'], error=cause,
+                              code=obs.code_of(cause, 'job_failed') if stage == 'failed' else None,
+                              failed_stage=values[-1] if stage == 'failed' else None)
+        return True
 
     def fail(self, row, message, failed_stage=None):
         for status in ACTIVE:
             if self.transition(row, status,
                                "status = 'failed', stage = 'failed', error = ?, finished_at = ?, failed_stage = ?",
                                (message, now(), failed_stage)):
-                logger.warning('AI quote job failed (stage=%s)', failed_stage or 'unknown')
+                logger.warning('AI quote job failed (stage=%s)', obs.legacy(failed_stage, obs.STAGES))
                 break
 
     def run(self, row, pages, channel, settings, catalog_prices, extended_rates, critic_channel, historical_prices,
@@ -1258,6 +1520,7 @@ class JobStore:
             pricing = row['mode'] == 'estimate'
             depth = row['analysis_depth']
             route = bom_rules.decide_routing('quote', depth, effort, pricing=pricing)
+            obs.routing(route)
             drawing, prepared = pipeline.extract_and_prepare(
                 pages, notes, quantity, pricing, channel, route['extractionEffort'], settings,
                 catalog_prices, extended_rates, historical_prices, cancel_event)
@@ -1277,6 +1540,7 @@ class JobStore:
                                                        pricing, critic_channel, effort, cancel_event=cancel_event, state=prepared[3])
                 except pipeline.QuoteError as error:
                     pipeline.check_cancelled(cancel_event)
+                    obs.critic(error, critic_channel)
                     logger.warning('AI quote critic audit degraded (status=%s)', error.status)
                     audit_error = str(error)
             if not self.transition(row, 'running', "stage = 'building'"):
@@ -1294,8 +1558,11 @@ class JobStore:
                 (pages[0].parent / pdf_extract.FILE).replace(page_directory / pdf_extract.FILE)
             for page in pages:
                 page.replace(page_directory / page.name)
-            temporary.write_bytes(contents)
-            os.replace(temporary, workbook)
+            with obs.workbook('save', 'single', reason='temporary'):
+                temporary.write_bytes(contents)
+            with obs.workbook('publish', 'single'):
+                os.replace(temporary, workbook)
+            obs.safe(lambda: self.work.record(job_id, result, 'visual'))
             completed = self.transition(
                 row, 'running',
                 """status = 'completed', stage = 'completed', title = ?, result_json = ?, workbook_name = ?,
@@ -1304,17 +1571,18 @@ class JobStore:
                  json.dumps({'techRequirements': result.get('techRequirements', [])}, ensure_ascii=False)),
             )
         except pipeline.JobCancelled:
+            obs.emit('cancel_event', 'cancelled', source='stage')
             return
         except pipeline.QuoteError as error:
             self.fail(row, str(error), failed_stage=current_stage)
         except Exception as error:
-            logger.error('AI quote processing failed (%s)', type(error).__name__)
+            logger.error('AI quote processing failed (%s)', obs.exception_type(error))
             self.fail(row, FAILURE_ERROR, failed_stage=current_stage)
         finally:
             self.remove_file(temporary)
             if not completed:
                 self.remove_file(workbook)
-                shutil.rmtree(page_directory, ignore_errors=True)
+                remove_tree(page_directory, 'publish')
 
     def run_bom_job(self, row, pages, channel, critic, cancel_event, *, notes=None, selection=None, bypass_cache=False):
         stage = 'analyzing'
@@ -1336,6 +1604,7 @@ class JobStore:
 
             context = pdf_extract.load_page_context(pages)
             depth, user = row['analysis_depth'], row['user_id']
+            obs.update(direct_reason='bypass' if bypass_cache else 'exception')
             result = None if bypass_cache else bom_extract.try_direct_bom(
                 context, notes, effort, depth, cancel_event, row['id'])
             key = bom_cache.cache_key(user, selection, channel, critic, depth, effort, notes, pages, context)
@@ -1345,6 +1614,11 @@ class JobStore:
             pipeline.check_cancelled(cancel_event)
             meta = dict(cacheKey=key, manual=False)
             visual = result is None
+            path = 'visual' if visual else 'cache' if result.get('routing', {}).get('cacheHit') else 'direct'
+            obs.emit('bom_decision', path=path, direct_reason=obs.capture_context().direct_reason,
+                     direct_attempted=not bypass_cache, cache_hit=path == 'cache')
+            if not visual:
+                obs.routing(result['routing'], path)
             if visual:
                 result = bom_extract.analyze(pages, notes, channel, critic, effort, depth,
                                              cancel_event, row['id'], on_audit, private=meta)
@@ -1357,6 +1631,7 @@ class JobStore:
             if row['project_id'] is None and context:
                 meta.update(contextVersion=1, context=context, contextDigest=bom_cache.digest(context))
             pipeline.check_cancelled(cancel_event)
+            obs.safe(lambda: self.work.record(row['id'], result, path))
             completed = self.transition(row, 'running', """status='completed',stage='completed',title=?,result_json=?,
                                         finished_at=?,critic_model_label=?,meta_json=?""",
                                         (result['title'] if row['project_id'] is None else row['title'], json_data(result),
@@ -1365,24 +1640,30 @@ class JobStore:
                 pipeline.check_cancelled(cancel_event)
                 bom_cache.publish(self, row, key, context, now(), cancel_event)
         except pipeline.JobCancelled:
+            obs.emit('cancel_event', 'cancelled', source='stage')
             return
         except pipeline.QuoteError as error:
             self.fail(row, str(error), failed_stage=stage)
         except Exception as error:
-            logger.error('Internal BOM processing failed (%s)', type(error).__name__)
+            logger.error('Internal BOM processing failed (%s)', obs.exception_type(error))
             self.fail(row, BOM_FAILURE_ERROR, failed_stage=stage)
 
     def finish(self, future, user_id, job_id, folder, *, kind='quote'):
         try:
-            shutil.rmtree(folder, ignore_errors=True)
+            remove_tree(folder, 'pending')
             if kind == 'quote':
                 self.prune(user_id)
             elif not user_id.startswith('internal:'):
                 self.prune(user_id, kind='bom')
             if not future.cancelled() and (error := future.exception()) is not None:
-                logger.error('AI quote worker failed (%s)', type(error).__name__)
+                obs.unhandled(error, 'callback', 'callback')
+                obs.emit('state_unknown', 'unknown', scope='single', error_code='state_unknown')
+                logger.error('AI quote worker failed (%s)', obs.exception_type(error))
         except Exception as error:
-            logger.error('AI quote cleanup failed (%s)', type(error).__name__)
+            obs.unhandled(error, 'cleanup', 'cleanup')
+            if not future.cancelled() and (worker_error := future.exception()) is not None:
+                obs.unhandled(worker_error, 'callback', 'worker')
+            logger.error('AI quote cleanup failed (%s)', obs.exception_type(error))
         finally:
             with self.futures_changed:
                 self.futures.pop(job_id, None)
@@ -1404,6 +1685,8 @@ class JobStore:
             ).fetchone()
         if row and kind == 'bom' and row['project_id']:
             return None
+        if row:
+            obs.update(job_id=row['id'], project_id=row['project_id'])
         return (project_item(row) if row['project_id'] else serialize(row, detail=True)) if row else None
 
     def cancel(self, user_id, job_id, *, kind='quote'):
@@ -1417,36 +1700,46 @@ class JobStore:
             """, (timestamp, timestamp, job_id, user_id, kind)).fetchone()
         if not row:
             job = self.get(user_id, job_id, kind=kind)
+            obs.emit('cancel_event', 'skipped', source='finished')
             return job if job and not job.get('projectId') else None
+        obs.update(job_id=row['id'])
+        self.terminal(job_id, 'cancelled', cancel=obs.capture_context().request_id)
         with self.futures_changed:
             future = self.futures.get(job_id)
             if cancel_event := self.cancel_events.get(job_id):
                 cancel_event.set()
-        if future is not None:
-            future.cancel()
+        stopped = future.cancel() if future is not None else False
+        obs.emit('cancel_event', 'cancelled', source='queue' if stopped else 'running' if cancel_event else 'request',
+                 future_cancelled=stopped, signal_set=cancel_event is not None)
         return serialize(row, detail=True)
 
+    @obs.revision('bom_job')
     def revise_bom_job(self, user_id, revision):
         job_id, parent = revision.jobId, revision.projectId
         conflict = '任务状态或版本已更新，请刷新后重新修订。'
         with self.job_lock(parent or job_id), self.connection() as db:
-            db.execute('BEGIN IMMEDIATE')
+            begin_write(db)
             project = self.project_row(db, user_id, parent, 'bom') if parent else None
             row = db.execute("""SELECT * FROM ai_quote_jobs WHERE id=? AND user_id=? AND job_kind='bom'
                                 AND project_id IS ?""", (job_id, user_id, parent)).fetchone()
             if row is None:
                 raise pipeline.QuoteError(BOM_PROJECT_NOT_FOUND, 404)
+            obs.update(job_id=row['id'], current_revision=row['revision_count'])
             if (row['status'] != 'completed' or not row['result_json']
                     or row['revision_count'] != revision.expectedRevision
                     or parent and (project['status'] not in ('completed', 'partial_failed')
                                    or self.project_worker_active(parent))):
+                obs.update(revision_reason='version' if row['revision_count'] != revision.expectedRevision else
+                           'in_flight' if parent and project['status'] in ACTIVE else 'status')
                 raise pipeline.QuoteError(conflict, 409)
             previous = bom_extract.assert_pure(json.loads(row['result_json']))
             try:
                 meta = json.loads(row['meta_json'] or '{}')
                 if not isinstance(meta, dict):
+                    obs.missing('bom_job', 'meta_type')
                     meta = {}
             except (ValueError, RecursionError):
+                obs.missing('bom_job', 'meta')
                 meta = {}
             context = []
             notes = row['notes']
@@ -1456,42 +1749,60 @@ class JobStore:
             elif meta.get('contextVersion') == 1:
                 try:
                     saved = meta['context']
-                    if (isinstance(saved, list) and len(saved) == row['page_count']
-                            and len(pdf_extract.encoded(saved).encode()) <= pdf_extract.LIMIT
-                            and bom_cache.digest(saved) == meta['contextDigest']):
+                    if not isinstance(saved, list) or len(saved) != row['page_count']:
+                        obs.missing('bom_job', 'length_mismatch')
+                    elif len(pdf_extract.encoded(saved).encode()) > pdf_extract.LIMIT:
+                        obs.missing('bom_job', 'size_mismatch')
+                    elif bom_cache.digest(saved) != meta['contextDigest']:
+                        obs.missing('bom_job', 'digest')
+                    else:
                         context = saved
                 except (ValueError, TypeError, KeyError, RecursionError):
-                    pass
+                    obs.missing('bom_job', 'meta')
+            else:
+                obs.missing('bom_job', 'version')
             if len(context) != row['page_count']:
+                if parent:
+                    obs.missing('bom_job', 'pages')
                 context = []
+            obs.update(revision_reason='recalculate')
             result = bom_extract.revised_result(previous, revision, context, notes,
                                                 f'{job_id}:{revision.expectedRevision+1}',
                                                 meta.get('manual', previous['manualReview']))
             timestamp = now()
+            obs.update(revision_reason='history')
             db.execute('INSERT INTO ai_bom_revisions VALUES (?,?,?,?,?)',
                        (user_id, job_id, revision.expectedRevision, row['result_json'], timestamp))
+            obs.update(revision_reason='invalidate')
             if isinstance(meta.get('cacheKey'), str):
                 bom_cache.invalidate(db, user_id, meta['cacheKey'])
             else:
                 db.execute('DELETE FROM ai_bom_result_cache WHERE user_id=? AND source_job_id=?', (user_id, job_id))
+            obs.update(revision_reason='conditional')
             updated = db.execute("""UPDATE ai_quote_jobs SET result_json=?,title=?,revision_count=revision_count+1,
                                     updated_at=? WHERE id=? AND user_id=? AND job_kind='bom' AND project_id IS ?
                                     AND status='completed' AND revision_count=?""",
                                  (json_data(result), row['title'] if parent else result['title'], timestamp,
                                   job_id, user_id, parent, revision.expectedRevision))
             if updated.rowcount != 1:
+                obs.update(revision_reason='conditional')
                 raise pipeline.QuoteError(conflict, 409)
             if parent:
+                obs.update(revision_reason='recalculate')
                 self.store_bom_summary(db, project)
+                obs.update(revision_reason='parent')
                 if db.execute("""UPDATE ai_quote_projects SET revision_count=revision_count+1,updated_at=?
                                  WHERE id=? AND user_id=? AND job_kind='bom' AND revision_count=?""",
                               (timestamp, parent, user_id, project['revision_count'])).rowcount != 1:
+                    obs.update(revision_reason='parent')
                     raise pipeline.QuoteError(conflict, 409)
                 project = self.project_row(db, user_id, parent, 'bom')
                 response = self.project_view(project, self.project_items(db, project))
             else:
                 response = serialize(db.execute('SELECT * FROM ai_quote_jobs WHERE id=?', (job_id,)).fetchone(), True)
+            obs.update(revision_reason='transaction')
             bom_extract.assert_pure(response)
+        obs.emit('cache_event', op='invalidate', reason='revision')
         return response
 
     def list_bom_jobs(self, caller_user_id, limit):
@@ -1536,13 +1847,17 @@ class JobStore:
         if row and (path := self.workbook_path(row['workbook_name'], job_id)):
             try:
                 # Release the file handle before sending so history can be deleted on Windows.
-                contents = io.BytesIO(path.read_bytes())
+                with obs.workbook('read', 'single'):
+                    contents = io.BytesIO(path.read_bytes())
             except FileNotFoundError:
                 return None
             kind = '估价' if row['mode'] == 'estimate' else 'BOM'
             return contents, f"线束{kind}-内部复核-{row['quantity']}件-{row['model_key']}.xlsx"
+        with obs.workbook('read', 'single', reason='missing'):
+            pass
         return None
 
+    @obs.revision('quote_job')
     def revise(self, user_id, job_id, payload, fallback_settings):
         job = self.get(user_id, job_id)
         if job and (project_id := job.get('projectId')):
@@ -1555,25 +1870,34 @@ class JobStore:
                 ).fetchone()
             if not row:
                 raise pipeline.QuoteError('未找到该拆图任务。', 404)
+            obs.update(current_revision=row['revision_count'])
             if row['status'] != 'completed':
+                obs.update(revision_reason='status')
                 raise pipeline.QuoteError('只有已完成的拆图任务可以修订。', 409)
             if not (workbook := self.workbook_path(row['workbook_name'], job_id)):
+                obs.update(revision_reason='workbook_path')
                 raise pipeline.QuoteError('该任务的工作簿路径无效。', 409)
+            if not row['settings_json']:
+                obs.missing('quote_job', 'settings')
             settings = json.loads(row['settings_json']) if row['settings_json'] else fallback_settings()
             original = json.loads(row['result_json'])
             original['revisionCount'] = row['revision_count']
             if row['meta_json']:
                 original.update(json.loads(row['meta_json']))
             pages = sorted((self.pages / job_id).glob('page-*.png'))
+            if not pages:
+                obs.missing('quote_job', 'pages')
             result, contents = pipeline.rebuild_quote(payload, original, pages, settings, self.extended_rates())
             revision = result['revisionCount']
             temporary = workbook.with_suffix(f'.revision-{revision}.tmp')
             backup = workbook.with_suffix(f'.revision-{revision}.bak')
             replaced = False
             try:
-                temporary.write_bytes(contents)
+                with obs.workbook('save', 'single', reason='temporary'):
+                    temporary.write_bytes(contents)
                 if workbook.exists():
-                    os.link(workbook, backup)
+                    with obs.workbook('publish', 'single', reason='hardlink'):
+                        os.link(workbook, backup)
                 with self.connection() as connection:
                     updated = connection.execute("""
                         UPDATE ai_quote_jobs SET title = ?, quantity = ?, result_json = ?, revision_count = ?,
@@ -1581,12 +1905,14 @@ class JobStore:
                         WHERE id = ? AND user_id = ? AND job_kind = 'quote' RETURNING *
                     """, (result['title'], result['quantity'], json.dumps(result, ensure_ascii=False),
                           revision, now(), json.dumps(settings), job_id, user_id)).fetchone()
-                    os.replace(temporary, workbook)
+                    with obs.workbook('publish', 'single'):
+                        os.replace(temporary, workbook)
                     replaced = True
             except Exception:
                 if replaced:
                     if backup.exists():
-                        os.replace(backup, workbook)
+                        with obs.workbook('restore', 'single'):
+                            os.replace(backup, workbook)
                     else:
                         self.remove_file(workbook)
                 self.remove_file(backup)
@@ -1612,6 +1938,9 @@ class JobStore:
                 """, (job_id, user_id, kind)).fetchone() else 404
             if kind == 'bom':
                 bom_cache.forget(connection, user_id, job_id)
+        obs.update(job_id=row['id'])
+        if kind == 'bom':
+            obs.emit('cache_event', op='forget', reason='delete')
         if kind == 'quote':
             self.remove_workbook(row)
         return 200
@@ -1624,20 +1953,28 @@ class JobStore:
                 ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 50
             """, (user_id, kind)).fetchall()
         for row in rows:
-            self.delete(user_id, row['id'], kind=kind)
+            with obs.bind_context(job_id=row['id']):
+                removed = self.delete(user_id, row['id'], kind=kind) == 200
+                cleanup('prune', removed=int(removed), failed=int(not removed))
 
     def remove_workbook(self, row):
         path = self.workbook_path(row['workbook_name'], row['id'])
         if path:
             self.remove_file(path)
-        shutil.rmtree(self.pages / row['id'], ignore_errors=True)
+        remove_tree(self.pages / row['id'], 'pages')
 
     @staticmethod
     def remove_file(path):
+        kind = 'temporary' if path.suffix == '.tmp' else 'backup' if path.suffix == '.bak' else 'workbooks'
         try:
-            path.unlink(missing_ok=True)
+            path.unlink()
+        except FileNotFoundError:
+            cleanup(kind, missing=1)
         except OSError as error:
-            logger.error('AI quote file cleanup failed (%s)', type(error).__name__)
+            cleanup(kind, failed=1, error=error)
+            logger.error('AI quote file cleanup failed (%s)', obs.exception_type(error))
+        else:
+            cleanup(kind, removed=1)
 
     def wait_for_idle(self, timeout=10):
         with self.futures_changed:
@@ -1645,3 +1982,5 @@ class JobStore:
 
     def close(self):
         self.executor.shutdown(wait=True)
+        obs.release(self.sink)
+        self.sink = None

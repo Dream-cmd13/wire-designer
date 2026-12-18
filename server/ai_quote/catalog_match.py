@@ -63,25 +63,44 @@ class HistoricalPriceEntry:
     color: str = ''
 
 
+from . import observability as obs
+
+
 def fetch_pages(client, table, params):
-    rows = []
-    for index in range(MAX_PAGES):
-        start = index * PAGE_SIZE
-        response = client.get(f'/rest/v1/{table}', params={**params, 'order': 'id.asc'},
-                              headers={'Range': f'{start}-{start + PAGE_SIZE - 1}', 'Prefer': 'count=exact'})
-        response.raise_for_status()
-        page = response.json()
-        if not isinstance(page, list) or any(not isinstance(row, dict) for row in page):
-            raise ValueError('invalid catalog response')
-        rows.extend(page)
-        total = response.headers.get('Content-Range', '').rsplit('/', 1)[-1]
-        if total.isdecimal():
-            if len(rows) >= int(total):
+    dep = {'catalog_items': 'catalog', 'material_prices': 'prices'}.get(table, 'historical')
+    started, reason, status, pages = obs.clock(), 'empty', None, 0
+    try:
+        rows = []
+        for index in range(MAX_PAGES):
+            start = index * PAGE_SIZE
+            reason, pages, status = 'transport', index+1, None
+            response = client.get(f'/rest/v1/{table}', params={**params, 'order': 'id.asc'},
+                                  headers={'Range': f'{start}-{start + PAGE_SIZE - 1}', 'Prefer': 'count=exact'})
+            status = response.status_code
+            response.raise_for_status()
+            reason = 'invalid_page'
+            page = response.json()
+            if not isinstance(page, list) or any(not isinstance(row, dict) for row in page):
+                raise ValueError('invalid catalog response')
+            rows.extend(page)
+            reason = 'completed' if rows else 'empty'
+            total = response.headers.get('Content-Range', '').rsplit('/', 1)[-1]
+            if total.isdecimal():
+                if len(rows) >= int(total):
+                    return rows
+            elif len(page) < PAGE_SIZE:
                 return rows
-        elif len(page) < PAGE_SIZE:
-            return rows
-    # Never use a partial index to prove that a match is unique.
-    raise ValueError('catalog pagination limit reached')
+        # Never use a partial index to prove that a match is unique.
+        reason = 'page_limit'
+        raise ValueError('catalog pagination limit reached')
+    except Exception as error:
+        obs.emit('dependency_event', 'degraded', dep=dep, op='fetch', reason=reason, pages=pages,
+                 rows=len(rows), http_status=status, error_code=dep+'_failed', error=error, start=started)
+        raise
+    finally:
+        if reason in ('completed', 'empty'):
+            obs.emit('dependency_event', dep=dep, op='fetch', reason=reason, pages=pages, rows=len(rows),
+                     http_status=status, start=started)
 
 
 def fetch_catalog_prices(client):
@@ -114,9 +133,13 @@ def fetch_catalog_prices(client):
                 item.get('model') or '', item.get('spec') or {}, row['unit'], price,
                 row.get('source_name') or '', specification, row.get('name') or '',
             ))
+        obs.emit('dependency_event', dep='prices', op='summary', accepted=len(entries),
+                 skipped=len(prices)-len(entries), reason='filtered' if len(entries) < len(prices) else 'completed')
         return entries
     except (httpx.HTTPError, AttributeError, KeyError, TypeError, ValueError, OverflowError) as error:
-        logger.warning('AI quote purchasing catalog unavailable (%s)', type(error).__name__)
+        if 'prices' in locals():
+            obs.emit('dependency_event', 'degraded', dep='prices', reason='format', error=error, error_code='prices_failed')
+        logger.warning('AI quote purchasing catalog unavailable (%s)', obs.exception_type(error))
         return []
 
 
@@ -128,14 +151,16 @@ def fetch_historical_bom_prices(client):
             'select': 'platform_no,source_excel_file,bom_items',
         })
     except (httpx.HTTPError, AttributeError, TypeError, ValueError) as error:
-        logger.warning('AI quote historical catalog unavailable (%s)', type(error).__name__)
+        logger.warning('AI quote historical catalog unavailable (%s)', obs.exception_type(error))
         return []
     entries = []
+    candidates = 0
     for row in rows:
         items = row.get('bom_items')
         if not isinstance(items, list):
             continue
         for item in items:
+            candidates += 1
             if not isinstance(item, dict) or isinstance(item.get('unitPrice'), bool):
                 continue
             try:
@@ -152,6 +177,7 @@ def fetch_historical_bom_prices(client):
                     str(row.get('platform_no') or ''), str(row.get('source_excel_file') or ''),
                     category, spec, str(item.get('brand') or ''), unit, price, str(item.get('colorOrCode') or ''),
                 ))
+    obs.emit('dependency_event', dep='historical', op='summary', accepted=len(entries), skipped=candidates-len(entries))
     return entries
 
 

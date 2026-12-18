@@ -1,3 +1,4 @@
+import { aiRequestError } from './aiRequestError';
 import { supabase } from './supabaseClient';
 
 export const AI_QUOTE_MODEL_LABELS = { gemini: 'Gemini', gpt: 'GPT' } as const;
@@ -232,7 +233,7 @@ async function requestQuote(userId: string, options: RequestInit) {
   }
   if (!response.ok) {
     const body = await response.json().catch(() => null);
-    throw Object.assign(new Error(body?.error || '拆图服务暂不可用，请联系管理员检查云端服务。'), { status: response.status });
+    throw aiRequestError(response, body?.error || '拆图服务暂不可用，请联系管理员检查云端服务。');
   }
   return response;
 }

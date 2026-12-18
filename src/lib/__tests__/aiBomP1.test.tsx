@@ -68,10 +68,11 @@ it('validates drafts, synchronizes supply, and cancels without changing saved ro
 });
 
 it('preserves a conflicting draft until explicit reload', async () => {
-  await open(async () => Response.json({ error: '冲突' }, { status: 409 }));
+  await open(async () => Response.json({ error: '冲突' }, { status: 409, headers: { 'X-Request-Id': '0123456789abcdef' } }));
   fireEvent.change(screen.getByLabelText('标题'), { target: { value: '修改中' } });
   fireEvent.click(screen.getByText('保存并复验'));
-  expect(await screen.findByText(/版本冲突/)).toBeTruthy();
+  const warning = await screen.findByText('版本冲突，草稿已保留。重新加载将放弃当前修改。（追踪码 0123456789abcdef）');
+  expect(warning.textContent?.match(/追踪码/g)).toHaveLength(1);
   expect(screen.getByDisplayValue('修改中')).toBeTruthy();
   fireEvent.click(screen.getByText('重新加载'));
   expect(await screen.findByDisplayValue('样例 A')).toBeTruthy();

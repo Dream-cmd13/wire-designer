@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from PIL import Image
 
+from . import observability as obs
 from . import bom_extract as bom, bom_rules, pdf_extract, pipeline
 
 logger = logging.getLogger(__name__)
@@ -28,11 +29,21 @@ def model_key(channel):
             os.getenv(f'AI_QUOTE_{channel.key.upper()}_CHANNEL_VERSION', '1')]
 
 
+def event_log(op, reason, error=None, evicted_count=None):
+    degraded = error is not None or reason in ('metadata', 'digest', 'revalidate', 'source_changed')
+    outcome = 'degraded' if degraded else 'ok' if reason in ('hit', 'completed', 'expired', 'user', 'global', 'bypass') else 'skipped'
+    obs.emit('cache_event', outcome, op=op, reason=reason, error=error,
+             error_code='cache_invalid' if degraded else None, evicted_count=evicted_count)
+
+
+
 def cache_key(user, selection, channel, critic, depth, effort, notes, pages, context):
     internal = user.startswith('internal:')
     if internal and user[9:] not in os.getenv('AI_QUOTE_BOM_CACHE_CALLERS', '').split(','):
+        event_log('key', 'internal')
         return None
     if not context or not selection or not all(selection) or len(context) != len(pages):
+        event_log('key', 'context' if not context or len(context) != len(pages) else 'selection')
         return None
     try:
         for page, path in zip(context, pages):
@@ -40,20 +51,26 @@ def cache_key(user, selection, channel, critic, depth, effort, notes, pages, con
                     or not page['fileDigest'] or not page['inspectionDigest'] or type(page['graphicRisk']) is not bool
                     or not {'rotation', 'cropBox', 'imageCount'} <= page.keys()
                     or set(page['reasons']) - {'no_header', 'no_table', 'no_engineering_marker', 'no_text'}):
+                event_log('key', 'ineligible')
                 return None
             with Image.open(path) as image:
                 if all(a == b for a, b in image.convert('RGB').getextrema()):
+                    event_log('key', 'solid')
                     return None
         route = bom_rules.decide_routing('bom', depth, effort, context, notes)
-        return digest(dict(user=user, entry='internal' if internal else 'login', kind='bom',
-                           policy=VERSIONS, approvals=[bom.TABLE_VERSION, bom.APPROVED_TABLES],
-                           schema=[bom.BomDrawing.model_json_schema(), bom.BomAuditReview.model_json_schema()],
-                           prompts=[pipeline.AUDIT, bom_rules.ENGINEERING, bom_rules.PATCH_PROMPT],
-                           selection=selection, channel=model_key(channel), critic=model_key(critic),
-                           notes=notes, route=route,
-                           pages=[{k: v for k, v in p.items() if k not in ('elapsedMs', 'png')} for p in context],
-                           rois=[entry for entry, _ in pdf_extract.load_rois(pages, context)]))
-    except (KeyError, TypeError, ValueError, OSError, ArithmeticError, AttributeError, RecursionError):
+        with obs.bind_context(purpose='cache'):
+            key = digest(dict(user=user, entry='internal' if internal else 'login', kind='bom',
+                               policy=VERSIONS, approvals=[bom.TABLE_VERSION, bom.APPROVED_TABLES],
+                               schema=[bom.BomDrawing.model_json_schema(), bom.BomAuditReview.model_json_schema()],
+                               prompts=[pipeline.AUDIT, bom_rules.ENGINEERING, bom_rules.PATCH_PROMPT],
+                               selection=selection, channel=model_key(channel), critic=model_key(critic),
+                               notes=notes, route=route,
+                               pages=[{k: v for k, v in p.items() if k not in ('elapsedMs', 'png')} for p in context],
+                               rois=[entry for entry, _ in pdf_extract.load_rois(pages, context)]))
+        event_log('key', 'completed')
+        return key
+    except (KeyError, TypeError, ValueError, OSError, ArithmeticError, AttributeError, RecursionError) as error:
+        event_log('key', 'exception', error)
         return None
 
 
@@ -107,24 +124,32 @@ def lookup(store, user, key, bypass, context, timestamp):
             db.execute('BEGIN IMMEDIATE')
             if bypass:
                 invalidate(db, user, key)
-                return None
-            row = db.execute("""
-                SELECT j.result_json, j.meta_json FROM ai_bom_result_cache c
-                JOIN ai_quote_jobs j ON j.id=c.source_job_id AND j.user_id=c.user_id
-                WHERE c.user_id=? AND c.cache_key=? AND c.created_at>? AND j.job_kind='bom'
-                AND j.status='completed' AND j.revision_count=0
-            """, (user, key, expires())).fetchone()
-            if not row:
-                return None
-            result, meta = json.loads(row['result_json']), json.loads(row['meta_json'])
-            if (meta['cacheKey'] != key or meta['visualDigest'] != digest(result)
-                    or not eligible(result, context)):
-                return None
-            db.execute('UPDATE ai_bom_result_cache SET last_hit_at=? WHERE user_id=? AND cache_key=?',
-                       (timestamp, user, key))
-            result['routing'].update(cacheHit=True, criticExecuted=False)
+                result, reason = None, 'bypass'
+            else:
+                row = db.execute("""
+                    SELECT j.result_json, j.meta_json FROM ai_bom_result_cache c
+                    JOIN ai_quote_jobs j ON j.id=c.source_job_id AND j.user_id=c.user_id
+                    WHERE c.user_id=? AND c.cache_key=? AND c.created_at>? AND j.job_kind='bom'
+                    AND j.status='completed' AND j.revision_count=0
+                """, (user, key, expires())).fetchone()
+                result, reason = None, 'no_eligible_row'
+                if row:
+                    candidate, meta = json.loads(row['result_json']), json.loads(row['meta_json'])
+                    if meta['cacheKey'] != key:
+                        reason = 'metadata'
+                    elif meta['visualDigest'] != digest(candidate):
+                        reason = 'digest'
+                    elif not eligible(candidate, context):
+                        reason = 'revalidate'
+                    else:
+                        result, reason = candidate, 'hit'
+                        db.execute('UPDATE ai_bom_result_cache SET last_hit_at=? WHERE user_id=? AND cache_key=?',
+                                   (timestamp, user, key))
+                        result['routing'].update(cacheHit=True, criticExecuted=False)
+        event_log('invalidate' if bypass else 'lookup', reason)
         return result
-    except Exception:
+    except Exception as error:
+        event_log('invalidate' if bypass else 'lookup', 'exception', error)
         logger.info('BOM cache unavailable (lookup)')
         return None
 
@@ -138,26 +163,39 @@ def publish(store, row, key, context, timestamp, event):
                                  AND job_kind='bom' AND status='completed' AND revision_count=0""",
                                  (row['id'], user)).fetchone()
             if not current:
+                event_log('publish', 'source_changed')
                 return
             result, meta = json.loads(current['result_json']), json.loads(current['meta_json'])
-            if meta.get('cacheKey') != key or meta.get('visualDigest') != digest(result) or not eligible(result, context):
+            if meta.get('cacheKey') != key:
+                event_log('publish', 'metadata')
+                return
+            if meta.get('visualDigest') != digest(result):
+                event_log('publish', 'digest')
+                return
+            if not eligible(result, context):
+                event_log('publish', 'ineligible')
                 return
             pipeline.check_cancelled(event)
-            db.execute('DELETE FROM ai_bom_result_cache WHERE created_at<=?', (expires(),))
+            expired = db.execute('DELETE FROM ai_bom_result_cache WHERE created_at<=?', (expires(),))
             db.execute("""INSERT INTO ai_bom_result_cache VALUES (?,?,?,?,?)
                           ON CONFLICT(user_id,cache_key) DO UPDATE SET source_job_id=excluded.source_job_id,
                           created_at=excluded.created_at,last_hit_at=excluded.last_hit_at""",
                        (user, key, row['id'], timestamp, timestamp))
-            db.execute("""DELETE FROM ai_bom_result_cache WHERE rowid IN
+            per_user = db.execute("""DELETE FROM ai_bom_result_cache WHERE rowid IN
                           (SELECT rowid FROM ai_bom_result_cache WHERE user_id=?
                            ORDER BY last_hit_at DESC, cache_key LIMIT -1 OFFSET 50)""", (user,))
-            db.execute("""DELETE FROM ai_bom_result_cache WHERE rowid IN
+            global_rows = db.execute("""DELETE FROM ai_bom_result_cache WHERE rowid IN
                           (SELECT rowid FROM ai_bom_result_cache
                            ORDER BY last_hit_at DESC, cache_key, user_id LIMIT -1 OFFSET 500)""")
             pipeline.check_cancelled(event)
+        event_log('publish', 'completed')
+        for reason, cursor in (('expired', expired), ('user', per_user), ('global', global_rows)):
+            if cursor.rowcount > 0:
+                event_log('publish', reason, evicted_count=cursor.rowcount)
     except pipeline.JobCancelled:
         raise
-    except Exception:
+    except Exception as error:
+        event_log('publish', 'exception', error)
         logger.info('BOM cache unavailable (publish)')
 
 
@@ -166,5 +204,6 @@ def forget(db, user, job):
     try:
         db.execute('DELETE FROM ai_bom_result_cache WHERE user_id=? AND source_job_id=?', (user, job))
     except sqlite3.OperationalError as error:
+        event_log('forget', 'exception', error)
         if 'no such table' not in str(error):
             raise

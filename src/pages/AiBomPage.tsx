@@ -1,3 +1,4 @@
+import { withRequestId } from '@/lib/aiRequestError';
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, useTransition, type FormEvent } from 'react';
 import {
   AlertTriangle,
@@ -1171,7 +1172,8 @@ function BomWorkspace({ userId }: { userId: string }) {
       setCopiedId(null);
     } catch (error) {
       if (selectionSeqRef.current === seq) setRevisionError(error instanceof Error && 'status' in error && error.status === 409
-        ? '版本冲突，草稿已保留。重新加载将放弃当前修改。' : errorMessage(error));
+        ? withRequestId('版本冲突，草稿已保留。重新加载将放弃当前修改。', 'requestId' in error ? error.requestId : null)
+        : errorMessage(error));
     } finally {
       if (selectionSeqRef.current === seq) setSaving(false);
     }
