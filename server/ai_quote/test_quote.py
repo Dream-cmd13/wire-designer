@@ -97,7 +97,7 @@ class QuoteTest(TestCase):
         reset_store(self.store)
         self.addCleanup(reset_store)
         self.settings_reads = 0
-        self.audit = {'overallVerdict': 'pass', 'summary': '审核通过', 'findings': [], 'marketPrices': []}
+        self.audit = {'patches': [], 'overallVerdict': 'pass', 'summary': '审核通过', 'findings': [], 'marketPrices': []}
         self.historical_rows = []
         self.market_response = lambda request: httpx.Response(503)
         self.catalog_rows = []
@@ -302,6 +302,72 @@ class QuoteTest(TestCase):
         self.assertIn('IF(D7=', quote['F7'].value)
         self.assertEqual(self.project_action('download-project', project_id, token='other').status_code, 404)
 
+    def test_default_depth_and_quote_smart_rejected(self):
+        self.assertEqual(self.submit(analysisDepth='smart').status_code, 400)
+        self.assertEqual(self.project_action('create-project', name='报价', analysisDepth='smart').status_code, 400)
+        job = self.client.post('/api/ai-quote', headers={'Authorization': 'Bearer test'}, data={
+            'drawings': [image()], 'quantity': '100', 'mode': 'bom', 'modelKey': 'gpt'})
+        self.assertEqual(job.status_code, 202)
+        self.assertTrue(self.store.wait_for_idle())
+        detail = self.request(jobId=job.json['id']).json
+        self.assertEqual(detail['analysisDepth'], 'deep')
+        self.assertEqual(detail['result']['evidenceSummary']['audit']['status'], 'completed')
+
+    def test_multicolor_legacy_rebuild_and_publication_rollback(self):
+        from contextlib import contextmanager
+        base = self.result['bomItems'][0]
+        self.result['bomItems'] = [dict(base, spec='UL1332 28AWG', colorOrCode=color, unitPrice=value)
+                                   for color, value in [('WH', 2), ('BU', 3)]]
+        project = self.project_action('create-project', name='分色', modelKey='gpt', analysisDepth='fast').json['id']
+        self.project_upload(project, 1)
+        self.project_upload(project, 2, included='false')
+        self.project_action('start-project', project)
+        self.assertTrue(self.store.wait_for_idle(20))
+
+        def get():
+            return self.project_action('get-project', project).json
+
+        def update(version, key):
+            return self.project_action('revise-project-prices', project, expectedRevision=version,
+                                       updates=[{'materialKey': key, 'unitPrice': 9}])
+
+        current = get()
+        self.assertEqual([(r['colorOrCode'], r['unitPrice']) for r in current['aggregatedBom']], [('WH', 2), ('BU', 3)])
+        old = current['summary']
+        old['aggregatedBom'][0]['materialKey'] = 'legacy'
+        with self.store.connection() as conn:
+            conn.execute('UPDATE ai_quote_projects SET summary_json=? WHERE id=?', (json.dumps(old), project))
+        version = current['revisionCount']
+        self.assertEqual(update(version, 'legacy').status_code, 409)
+        rebuilt = self.project_action('rebuild-project-workbook', project).json
+        self.assertEqual(rebuilt['revisionCount'], version + 1)
+        self.assertTrue(rebuilt['summary']['totals']['hasHoldItems'])
+        self.assertEqual(update(version + 1, 'legacy').status_code, 409)
+        key = rebuilt['aggregatedBom'][1]['materialKey']
+        self.assertTrue(key.startswith('v2:'))
+        previous = self.project_action('download-project', project).data
+        connection = self.store.connection
+
+        @contextmanager
+        def fail_commit():
+            with connection() as conn:
+                yield conn
+                if conn.in_transaction:
+                    raise sqlite3.OperationalError('injected commit failure')
+
+        with patch.object(self.store, 'connection', fail_commit):
+            response = update(version + 1, key)
+        self.assertGreaterEqual(response.status_code, 500)
+        self.assertEqual(get(), rebuilt)
+        self.assertEqual(self.project_action('download-project', project).data, previous)
+        revised = update(version + 1, key).json
+        self.assertEqual([[r['unitPrice'] for r in child['result']['materials']] for child in revised['items']],
+                         [[2, 9], [2, 3]])
+        book = openpyxl.load_workbook(io.BytesIO(self.project_action('download-project', project).data))
+        self.assertEqual((book['整套汇总BOM']['F5'].value, book['整套汇总BOM']['K5'].value), ('BU', 9))
+        self.assertEqual(book['单图明细BOM']['N7'].value, 3)
+        book.close()
+
     def test_project_retry_cancel_quota_and_rollback(self):
         project_id = self.project_action('create-project', name='恢复', modelKey='gpt', analysisDepth='fast').json['id']
         first = self.project_upload(project_id, 1, notes='fail-once').json['id']
@@ -446,7 +512,7 @@ class QuoteTest(TestCase):
             drawing = pipeline.extract([], '', 1, True, channel)
         instructions = model.call_args.args[2]
         for phrase in ('drawingQty 原样抄录', '图纸未列', '隐含辅料', 'style="warn"', 'style="muted"',
-                       '无铅焊锡丝，单位用 G', 'UV 胶统一用 G', '版本A'):
+                       '不得虚构用量', '保留原单位', '版本A'):
             self.assertIn(phrase, instructions)
 
         with patch.object(pipeline, 'call_model_json', return_value=json.dumps(self.audit)) as model:

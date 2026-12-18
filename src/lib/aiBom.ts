@@ -1,6 +1,21 @@
 import { supabase } from '@/lib/supabaseClient';
-import type { AiQuoteDepth, AiQuoteJobStage, AiQuoteJobStatus, AiQuoteMaterialUnit, AiQuoteReasoningEffort, ProjectStatus } from './aiQuote';
+import type { AiQuoteJobStage, AiQuoteJobStatus, AiQuoteMaterialUnit, AiQuoteReasoningEffort, ProjectStatus } from './aiQuote';
 
+export const AI_BOM_DEPTH_LABELS = { smart: '智能分级', deep: '深度复核', fast: '标准快速' } as const;
+export type AiBomDepth = keyof typeof AI_BOM_DEPTH_LABELS;
+
+interface Qty { netQty: number; cutQty: number }
+interface BomChange {
+  origin: 'rule' | 'critic';
+  ruleId: string;
+  location: string;
+  targetIndex: number;
+  fingerprint: string;
+  evidenceId: string;
+  reason: string;
+  before: Qty;
+  after: Qty;
+}
 export type AiBomModelKey = 'auto' | 'gemini' | 'gpt';
 export type AiBomCriticModelKey = AiBomModelKey | 'same';
 type Verdict = 'pass' | 'needs_review' | 'high_risk';
@@ -9,6 +24,8 @@ type Source = '图纸BOM' | '隐含辅料' | '备选' | '客供';
 type Style = 'normal' | 'uv' | 'warn' | 'muted';
 
 export interface AiBomMaterialItem {
+  sourceIndex?: number;
+  originalSpec?: string;
   category: string;
   spec: string;
   brand: string;
@@ -27,6 +44,9 @@ export interface AiBomMaterialItem {
 }
 
 export interface AiBomAuditFinding {
+  origin?: 'rule' | 'critic';
+  ruleId?: string;
+  location?: string | null;
   severity: Severity;
   targetType: 'drawing' | 'material';
   targetIndex: number | null;
@@ -38,6 +58,17 @@ export interface AiBomAuditFinding {
 }
 
 export interface AiBomResult {
+  appliedPatches?: BomChange[];
+  rejectedPatches?: { targetIndex: number | null; reason: string }[];
+  routing?: {
+    requestedDepth: AiBomDepth;
+    requestedEffort: AiQuoteReasoningEffort;
+    extractionEffort: AiQuoteReasoningEffort;
+    criticEffort: AiQuoteReasoningEffort | null;
+    criticExecuted: boolean;
+    escalationReasons: string[];
+    pageQuality: string[];
+  };
   title: string;
   lengthMm: number | null;
   manualReview: boolean;
@@ -45,13 +76,13 @@ export interface AiBomResult {
   modelLabel: string;
   criticModelLabel: string | null;
   reasoningEffort: AiQuoteReasoningEffort;
-  analysisDepth: AiQuoteDepth;
+  analysisDepth: AiBomDepth;
   bomItems: AiBomMaterialItem[];
   techRequirements: string[];
   questions: string[];
   auditFindings: AiBomAuditFinding[];
   audit: {
-    status: 'completed' | 'failed' | 'skipped';
+    status: 'completed' | 'failed' | 'skipped' | 'auto_passed';
     overallVerdict: Verdict;
     summary: string | null;
   };
@@ -61,7 +92,7 @@ export interface AiBomModelOptions {
   modelKey: AiBomModelKey;
   criticModelKey: AiBomCriticModelKey;
   reasoningEffort: AiQuoteReasoningEffort;
-  analysisDepth: AiQuoteDepth;
+  analysisDepth: AiBomDepth;
 }
 
 export interface AiBomJobSummary extends Omit<AiBomModelOptions, 'criticModelKey'> {
@@ -122,7 +153,7 @@ export interface AiBomAggregatedMaterial extends Pick<AiBomMaterialItem,
   jobIds: string[];
   partNos: string[];
   breakdown: (Pick<AiBomProjectItem, 'itemKey' | 'partNo' | 'qtyPerSet' | 'quantity'> &
-    Pick<AiBomMaterialItem, 'netQty' | 'cutQty'> & {
+    Pick<AiBomMaterialItem, 'netQty' | 'cutQty' | 'sourceIndex' | 'originalSpec'> & {
       jobId: string;
       colorOrCode?: string;
       auditStatus?: AiBomMaterialItem['auditStatus'];
@@ -132,6 +163,8 @@ export interface AiBomAggregatedMaterial extends Pick<AiBomMaterialItem,
 type ProjectFinding = AiBomAuditFinding & Pick<AiBomProjectItem, 'partNo' | 'itemKey'> & { jobId: string };
 
 export interface AiBomProjectSummary {
+  criticCount?: number;
+  criticFailureCount?: number;
   aggregatedBom: AiBomAggregatedMaterial[];
   questions: string[];
   auditFindings: ProjectFinding[];
@@ -237,11 +270,40 @@ export const runAiBomProjectAction = (userId: string, projectId: string, operati
 export const deleteAiBomProject = (userId: string, projectId: string) =>
   requestBom<{ deleted: true }>(userId, { action: 'bom-delete-project', projectId }, 'deleted', deleted);
 
+// Never forward an object, even when a legacy response puts it in a scalar slot.
+function fields<T extends object, K extends keyof T>(source: T, ...keys: K[]): Pick<T, K> {
+  const values: Partial<Pick<T, K>> = {};
+  for (const key of keys) {
+    const value = source[key];
+    if (value === null || ['boolean', 'number', 'string'].includes(typeof value)) values[key] = value;
+  }
+  return values as Pick<T, K>;
+}
+const strings = (values?: string[]) => values?.filter(value => typeof value === 'string') ?? [];
+const findingPayload = (row: AiBomAuditFinding) => fields(row, 'origin', 'ruleId', 'location', 'severity',
+  'targetType', 'targetIndex', 'category', 'issue', 'evidence', 'suggestion', 'suggestedQty');
+
 function bomResultPayload(result: AiBomResult) {
-  const { title, lengthMm, manualReview, notes, modelLabel, criticModelLabel, reasoningEffort, analysisDepth,
-    bomItems, techRequirements, questions, auditFindings, audit } = result;
-  return { title, lengthMm, manualReview, notes, modelLabel, criticModelLabel, reasoningEffort, analysisDepth,
-    bomItems, techRequirements, questions, auditFindings, audit };
+  const { routing, audit } = result;
+  return {
+    ...fields(result, 'title', 'lengthMm', 'manualReview', 'notes', 'modelLabel', 'criticModelLabel',
+      'reasoningEffort', 'analysisDepth'),
+    bomItems: result.bomItems.map(row => fields(row, 'sourceIndex', 'originalSpec', 'category', 'spec', 'brand',
+      'colorOrCode', 'unit', 'netQty', 'cutQty', 'customerSupplied', 'note', 'drawingQty', 'sourceTag', 'style',
+      'isMainMaterial', 'auditStatus', 'auditSeverity')),
+    techRequirements: strings(result.techRequirements), questions: strings(result.questions),
+    auditFindings: result.auditFindings.map(findingPayload),
+    audit: fields(audit, 'status', 'overallVerdict', 'summary'),
+    routing: routing && {
+      ...fields(routing, 'requestedDepth', 'requestedEffort', 'extractionEffort', 'criticEffort', 'criticExecuted'),
+      escalationReasons: strings(routing.escalationReasons), pageQuality: strings(routing.pageQuality),
+    },
+    appliedPatches: result.appliedPatches?.map(change => ({
+      ...fields(change, 'origin', 'ruleId', 'targetIndex', 'location', 'fingerprint', 'evidenceId', 'reason'),
+      before: fields(change.before, 'netQty', 'cutQty'), after: fields(change.after, 'netQty', 'cutQty'),
+    })),
+    rejectedPatches: result.rejectedPatches?.map(change => fields(change, 'targetIndex', 'reason')),
+  };
 }
 
 export function buildSingleBomJsonPayload(job: Pick<AiBomJobDetail, 'result'>) {
@@ -250,22 +312,35 @@ export function buildSingleBomJsonPayload(job: Pick<AiBomJobDetail, 'result'>) {
 }
 
 export function buildProjectBomJsonPayload(project: AiBomProject) {
-  const { id, name, quantityMode, setQuantity, notes, status, summary, aggregatedBom, items } = project;
+  const { summary } = project;
   return {
-    id, name, quantityMode, setQuantity, notes, status, overallVerdict: summary?.overallVerdict ?? null,
-    manualReview: summary?.manualReview ?? false, aggregatedBom,
-    items: items.map(item => ({
-      id: item.id, projectId: item.projectId, clientItemId: item.clientItemId, itemKey: item.itemKey,
-      itemOrder: item.itemOrder, partNo: item.partNo, title: item.title, notes: item.notes, qtyPerSet: item.qtyPerSet,
-      quantity: item.quantity, included: item.included, status: item.status, stage: item.stage, failedStage: item.failedStage,
-      fileNames: item.fileNames, pageCount: item.pageCount, modelKey: item.modelKey, modelLabel: item.modelLabel,
-      criticModelKey: item.criticModelKey, criticModelLabel: item.criticModelLabel, analysisDepth: item.analysisDepth,
-      reasoningEffort: item.reasoningEffort, createdAt: item.createdAt, updatedAt: item.updatedAt,
-      startedAt: item.startedAt, finishedAt: item.finishedAt, error: item.error,
-      result: item.result && bomResultPayload(item.result),
+    ...fields(project, 'id', 'name', 'quantityMode', 'setQuantity', 'notes', 'status', 'analysisDepth', 'reasoningEffort'),
+    ...(summary && fields(summary, 'criticCount', 'criticFailureCount', 'itemCount', 'completedCount',
+      'includedCount', 'failedCount', 'materialCount', 'overallVerdict', 'manualReview')),
+    aggregatedBom: project.aggregatedBom.map(row => ({
+      ...fields(row, 'materialKey', 'materialCode', 'category', 'spec', 'brand', 'colorOrCode', 'unit',
+        'customerSupplied', 'sourceTag', 'style', 'setNetQty', 'setCutQty', 'orderNetQty', 'orderCutQty',
+        'auditStatus', 'auditSeverity', 'itemCount'),
+      riskNotes: strings(row.riskNotes), partNos: strings(row.partNos), jobIds: strings(row.jobIds),
+      breakdown: row.breakdown.map(part => fields(part, 'jobId', 'itemKey', 'partNo', 'qtyPerSet', 'quantity',
+        'netQty', 'cutQty', 'colorOrCode', 'auditStatus', 'sourceIndex', 'originalSpec')),
     })),
-    questions: summary?.questions ?? [], auditFindings: summary?.auditFindings ?? [],
+    items: project.items.map(item => ({
+      ...fields(item, 'id', 'projectId', 'clientItemId', 'itemKey', 'itemOrder', 'partNo', 'title', 'notes',
+        'qtyPerSet', 'quantity', 'included', 'status', 'stage', 'failedStage', 'pageCount', 'modelKey', 'modelLabel',
+        'criticModelKey', 'criticModelLabel', 'analysisDepth', 'reasoningEffort', 'createdAt', 'updatedAt',
+        'startedAt', 'finishedAt', 'error'),
+      fileNames: strings(item.fileNames), result: item.result && bomResultPayload(item.result),
+    })),
+    questions: strings(summary?.questions),
+    auditFindings: summary?.auditFindings.map(row => ({
+      ...findingPayload(row), ...fields(row, 'jobId', 'partNo', 'itemKey'),
+    })) ?? [],
   };
+}
+
+export function downloadBomJson(name: string, payload: ReturnType<typeof buildSingleBomJsonPayload> | ReturnType<typeof buildProjectBomJsonPayload>) {
+  downloadText(name + '.json', JSON.stringify(payload, null, 2), 'application/json;charset=utf-8');
 }
 
 export function escapeCsvCell(value: unknown) {
@@ -310,7 +385,11 @@ export function buildProjectAggregatedBomCsv(project: AiBomProject) {
 }
 
 export function downloadCsvText(filename: string, content: string) {
-  const url = URL.createObjectURL(new Blob([content], { type: 'text/csv;charset=utf-8' }));
+  downloadText(filename, content, 'text/csv;charset=utf-8');
+}
+
+function downloadText(filename: string, content: string, type: string) {
+  const url = URL.createObjectURL(new Blob([content], { type }));
   const link = document.createElement('a');
   link.href = url;
   link.download = filename.replace(/[\\/:*?"<>|]/g, '_');

@@ -458,10 +458,10 @@ def internal_bom_upload(user_id, *, allow_channel_field=False):
         return get_store().upload_bom_project_item(user_id, project_id, files, metadata)
 
     model_key = form.get('modelKey', 'auto')
-    depth = form.get('analysisDepth', 'deep')
+    depth = form.get('analysisDepth', 'smart')
     critic_key = form.get('criticModelKey', 'auto')
     effort = form.get('reasoningEffort', 'high')
-    if (model_key not in ('auto', 'gemini', 'gpt') or depth not in pipeline.ANALYSIS_DEPTHS
+    if (model_key not in ('auto', 'gemini', 'gpt') or depth not in bom_extract.ANALYSIS_DEPTHS
             or critic_key not in ('auto', *pipeline.CRITIC_MODEL_KEYS) or effort not in pipeline.REASONING_EFFORTS):
         raise pipeline.QuoteError('分析模型、深度或推理强度无效。', 400)
     channel, critic = bom_extract.resolve_models(model_key, depth, critic_key)

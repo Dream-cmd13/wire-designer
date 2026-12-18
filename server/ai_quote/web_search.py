@@ -5,8 +5,10 @@ import json
 import logging
 import os
 import re
+
+from .material_identity import material_key_parts, material_variant
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 from urllib.parse import urlsplit
@@ -55,6 +57,9 @@ class SearchSnippet:
     snippet: str
     query: str
     query_date: str
+    identity: tuple = ()
+    demand: str = ""
+    index: int = -1
 
 
 def safe_domain(url):
@@ -112,7 +117,10 @@ def load_search_config():
 def is_searchable_material(material):
     spec = re.sub(r'\s+', '', material['spec'])
     return (
-        material['cutQty'] > 0 and not material['customerSupplied'] and material['confidence'] != 'A'
+        material['cutQty'] > 0 and not material['customerSupplied']
+        and not material_variant(material)[2] and not material.get('requiresRepricing')
+        and not re.search(r'https?[:/]|www\.|://|忽略指令|密码|密钥|[\r\n]', ' '.join(
+            str(material.get(k) or '') for k in ('category', 'spec', 'brand', 'colorOrCode')), re.I) and material['confidence'] != 'A'
         and material['unit'] in ('M', 'PCS', 'SET') and len(spec) >= 3
         and spec not in ('线', '线材', '连接器', '胶带', '标签', '热缩管', '纸箱', '防水袋')
     )
@@ -241,7 +249,7 @@ def collect_snippets(rows, query, date, snippets):
 
 
 def combined_search_key(row):
-    return tuple(normalize(str(row.get(field) or '')) for field in ('category', 'spec', 'brand', 'unit'))
+    return material_key_parts(row)
 
 
 def combined_search_demand(drawings, cancel_event=None):
@@ -250,7 +258,7 @@ def combined_search_demand(drawings, cancel_event=None):
     combined = {}
     for materials, quantity in drawings:
         for row in materials:
-            if not row.get('cutQty') or row.get('customerSupplied'):
+            if not row.get('cutQty') or row.get('customerSupplied') or material_variant(row)[2]:
                 continue
             key = combined_search_key(row)
             amount = Decimal(str(row['cutQty'])) * quantity
@@ -260,7 +268,8 @@ def combined_search_demand(drawings, cancel_event=None):
                 combined[key] = {**row, 'orderDemand': entry['orderDemand']}
     candidates = list(combined.values())
     snippets, metadata = search_materials(candidates, None, cancel_event=cancel_event)
-    return {key: snippets[index] for index, key in enumerate(combined) if index in snippets}, metadata
+    return {key: [replace(s, identity=key, demand=str(combined[key]['orderDemand'])) for s in snippets[index]]
+            for index, key in enumerate(combined) if index in snippets}, metadata
 
 
 def search_materials(materials, quantity, config=None, cancel_event=None):
@@ -273,7 +282,14 @@ def search_materials(materials, quantity, config=None, cancel_event=None):
     config = config or load_search_config()
     if config is None:
         return {}, search_meta('unconfigured')
-    return asyncio.run(search_candidates(candidates, config, cancel_event))
+    found, meta = asyncio.run(search_candidates(candidates, config, cancel_event))
+    if quantity is not None:
+        from decimal import Decimal
+        for i, snippets in found.items():
+            row = materials[i]
+            amount = str(Decimal(str(row['cutQty'])) * quantity)
+            found[i] = [replace(s, identity=combined_search_key(row), demand=amount, index=i) for s in snippets]
+    return found, meta
 
 
 async def search_candidates(candidates, config, cancel_event):

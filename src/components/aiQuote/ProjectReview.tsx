@@ -49,6 +49,10 @@ export function ProjectReview({ project, busy, wide, toggleWide, onRetry, onCanc
         {!active && hasFailed && <button type="button" className={projectButton} disabled={busy} onClick={() => onRetry()}>重试全部失败项</button>}
         {!active && !project.hasWorkbook && complete.length > 0 && <button type="button" className={projectButton}
           disabled={busy} onClick={onRebuild}>重试生成 Excel</button>}
+        {!active && project.hasWorkbook && project.aggregatedBom.some(row => !row.materialKey.startsWith('v2:')) &&
+          <button type="button" className={projectButton} disabled={busy} onClick={onRebuild}>
+            旧版物料需重建工作簿并核对分色单价
+          </button>}
         {project.status === 'draft' && <button type="button" className={projectButton} disabled={busy || !project.itemCount} onClick={onStart}>启动草稿项目</button>}
       </div>
       {project.error && <p role="alert" className="text-sm text-red-700">{project.error}</p>}
@@ -134,7 +138,7 @@ export function ProjectReview({ project, busy, wide, toggleWide, onRetry, onCanc
         </div>
         <ul className="space-y-2 text-sm">
           {[...(summary?.questions ?? []), ...(summary?.auditFindings ?? []).map(finding => ({
-            ...finding, question: (finding.resolved ? '已处理 · ' : '') + finding.issue,
+            ...finding, question: (finding.resolved ? '已处理 · ' : '') + (finding.origin === 'rule' ? '规则提示 · ' : '反方复核 · ') + finding.issue,
           }))].filter(issue => (!issueItem || issue.jobId === issueItem) && (!severity || (issue.severity ?? 'info') === severity))
             .map((issue, index) => <li key={index} className="rounded border bg-white p-2">
               <span>{issue.partNo ?? '项目'} · {issue.question}</span>
@@ -164,24 +168,27 @@ function MaterialReview({ project, disabled, onRevise }: {
     {editing ? <div className="flex flex-wrap items-center gap-2">
       <span>影响 {count} 张子图</span><button className={projectButton} disabled={disabled || !count}>保存并同步重算整套 Excel</button>
       <button type="button" className={projectButton} onClick={() => { setEditing(false); setChanges({}); }}>取消改价</button>
-    </div> : <button type="button" className={projectButton} disabled={disabled || !project.aggregatedBom.length}
+    </div> : <button type="button" className={projectButton} disabled={disabled || !project.aggregatedBom.length || project.aggregatedBom.some(row => !row.materialKey.startsWith('v2:'))}
       onClick={() => setEditing(true)}>同料一键改价</button>}
     <div className="overflow-x-auto"><table className="w-full border bg-white text-left">
       <thead><tr>{['物料', '适用图号', '单套净量 / 下料', '订单总采购量', '含税采购单价', '客供', '来源 / 置信度'].map(label =>
         <th key={label} className="p-2">{label}</th>)}</tr></thead>
       <tbody>{project.aggregatedBom.map(row => {
         const patch = changes[row.materialKey];
+        const color = row.colorOrCode && row.colorOrCode !== '未指定' ? row.colorOrCode : '未分配';
+        const label = row.spec + ' ' + color + ' ' + row.materialCode;
+        const locked = disabled || Number(row.orderQty) === 0;
         const customer = patch?.customerSupplied ?? row.customerSupplied;
         const price = patch && 'unitPrice' in patch ? patch.unitPrice : row.unitPrice;
         return <tr key={row.materialKey} className="border-t">
-          <td className="p-2">{row.materialCode} · {row.spec} {row.brand}</td><td className="p-2">{row.partNos.join('、')}</td>
+          <td className="p-2">{row.materialCode} · {row.spec} · <strong>{color}</strong> {row.brand}</td><td className="p-2">{row.partNos.join('、')}</td>
           <td className="p-2">{project.quantityMode === 'set' ? row.setNetQty + ' / ' + row.setCutQty + ' ' + row.unit : '—'}</td>
           <td className="p-2">{row.orderQty} {row.unit}</td>
-          <td className="p-2">{editing ? <input className={projectInput} aria-label={row.spec + ' 单价'} type="number" min={0}
-            max={1000000} step="any" value={customer ? 0 : price ?? ''} disabled={disabled || customer}
+          <td className="p-2">{editing ? <input className={projectInput} aria-label={label + ' 单价'} type="number" min={0}
+            max={1000000} step="any" value={customer ? 0 : price ?? ''} disabled={locked || customer}
             onChange={event => change(row.materialKey, { unitPrice: event.target.value === '' ? null : Number(event.target.value) })} />
             : money(row.unitPrice?.toString())}</td>
-          <td className="p-2">{editing ? <input type="checkbox" aria-label={row.spec + ' 客供'} checked={customer} disabled={disabled}
+          <td className="p-2">{editing ? <input type="checkbox" aria-label={label + ' 客供'} checked={customer} disabled={locked}
             onChange={event => change(row.materialKey, { customerSupplied: event.target.checked,
               ...(!event.target.checked && row.customerSupplied ? { unitPrice: null } : {}) })} /> : customer ? '客供' : '自购'}</td>
           <td className="p-2">{row.sourceChannel} · {row.confidence}</td>

@@ -81,6 +81,8 @@ export const AI_QUOTE_MATERIAL_UNITS = ['M', 'PCS', 'SET', 'G', 'ML'] as const;
 export type AiQuoteMaterialUnit = typeof AI_QUOTE_MATERIAL_UNITS[number];
 
 export interface AiQuoteAuditFinding {
+  origin?: 'rule' | 'critic';
+  ruleId?: string;
   severity: 'blocker' | 'warning' | 'info';
   targetType: 'drawing' | 'material' | 'labor' | 'price';
   targetIndex: number | null;
@@ -230,7 +232,7 @@ async function requestQuote(userId: string, options: RequestInit) {
   }
   if (!response.ok) {
     const body = await response.json().catch(() => null);
-    throw new Error(body?.error || '拆图服务暂不可用，请联系管理员检查云端服务。');
+    throw Object.assign(new Error(body?.error || '拆图服务暂不可用，请联系管理员检查云端服务。'), { status: response.status });
   }
   return response;
 }
@@ -317,6 +319,8 @@ export interface ProjectItem extends Omit<AiQuoteJobDetail, 'status' | 'stage'> 
   included: boolean;
 }
 export interface ProjectMaterial {
+  colorOrCode?: string;
+  sourceType?: string;
   materialKey: string;
   materialCode: string;
   spec: string;

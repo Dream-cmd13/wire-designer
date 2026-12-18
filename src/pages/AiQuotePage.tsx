@@ -289,6 +289,7 @@ function EvidenceBoard({ summary }: { summary: AiQuoteEvidenceSummary }) {
         {summary.pendingMaterialCount > 0 && <> · 待核价 {summary.pendingMaterialCount} 项</>}
       </span>
     </div>
+    {audit.status === 'skipped' && <p>快速档仅执行工程规则，未调用反方。</p>}
     {audit.status === 'failed' && <div role="status" className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-amber-900">
       <p className="font-medium">反方复核未完成，已保留初版拆图结果，可先人工复核或重新提交。</p>
       {audit.summary && <p className="mt-1">{audit.summary}</p>}
@@ -322,6 +323,7 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
   const [suggestion, setSuggestion] = useState<AiQuoteAuditFinding>();
   const sidebarBeforeRevisionRef = useRef<boolean | null>(null);
   const findings = result.auditFindings ?? [];
+  const auditTitle = result.evidenceSummary?.audit.status === 'skipped' ? '工程规则' : '反方挑刺';
   const unresolvedFindings = findings.filter(finding => !finding.resolved);
   const openRevision = (finding?: AiQuoteAuditFinding) => {
     if (!allowRevision) return;
@@ -385,7 +387,7 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
     ...(questions.length > 0 ? [{ id: 'questions' as const, label: '待确认', count: questions.length, tone: 'amber' as const }] : []),
     { id: 'materials', label: '物料清单', count: materials.length, tone: 'slate' },
     { id: 'labor', label: '加工工艺', count: labor.length, tone: 'slate' },
-    ...(result.evidenceSummary?.audit.status === 'completed' || findings.length ? [{ id: 'audit' as const, label: '反方挑刺', count: unresolvedFindings.length, tone: unresolvedFindings.some(f => f.severity !== 'info') ? 'amber' as const : 'slate' as const }] : []),
+    ...(result.evidenceSummary?.audit.status === 'completed' || findings.length ? [{ id: 'audit' as const, label: auditTitle, count: unresolvedFindings.length, tone: unresolvedFindings.some(f => f.severity !== 'info') ? 'amber' as const : 'slate' as const }] : []),
   ];
 
   const blockerTags = [
@@ -505,7 +507,7 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
       {(activeFilter === 'all' || activeFilter === 'audit') && (sortedFindings.length > 0 || activeFilter === 'audit') && (
         <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-sm font-semibold">反方挑刺 · {sortedFindings.length}</h3>
+            <h3 className="text-sm font-semibold">{auditTitle} · {sortedFindings.length}</h3>
             {sortedFindings.length > DEFAULT_VISIBLE_FINDINGS && activeFilter === 'all' && (
               <button type="button" aria-expanded={effectiveFindingsExpanded}
                 onClick={() => setFindingsExpanded(prev => !prev)}
@@ -537,7 +539,7 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
                 <span className={`mr-2 rounded px-1.5 py-0.5 text-xs ${tone.badge}`}>
                   {finding.resolved ? '已修订处理' : severityLabels[finding.severity]}
                 </span>
-                {finding.category}{target && <> · {target}</>}
+                {finding.origin === 'rule' ? '规则提示' : '反方复核'} · {finding.category}{target && <> · {target}</>}
               </p>
               <p>{finding.issue}</p>
               {finding.evidence && <p className="text-slate-600">依据 · {finding.evidence}</p>}
@@ -551,7 +553,7 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
           })}
           {!effectiveFindingsExpanded && (
             <div className="rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-600">
-              已按严重度优先展示前 {DEFAULT_VISIBLE_FINDINGS} 项，折叠其余 {sortedFindings.length - DEFAULT_VISIBLE_FINDINGS} 项；点击右上角「展开全部」或切换到「反方挑刺」标签查看完整清单。
+              已按严重度优先展示前 {DEFAULT_VISIBLE_FINDINGS} 项，折叠其余 {sortedFindings.length - DEFAULT_VISIBLE_FINDINGS} 项；点击右上角「展开全部」或切换到「{auditTitle}」标签查看完整清单。
             </div>
           )}
         </section>
@@ -827,7 +829,7 @@ function buildInitialDraft(result: AiQuoteResult, suggestion?: AiQuoteAuditFindi
   } else if ((targetType === 'material' || targetType === 'price') && initial.materials[i]) {
     const row = initial.materials[i];
     initial.materials[i] = { ...row, ...(price != null ? { unitPrice: price, priceEdited: true } : {}),
-      ...(qty != null ? { cutQty: qty, netQty: Math.min(row.netQty, qty) } : {}) };
+      ...(qty != null ? { cutQty: qty } : {}) };
   }
   return initial;
 }
@@ -1232,7 +1234,7 @@ function RevisionEditor({ jobId, userId, result, suggestion, sidebarCollapsed, o
                 <div className="flex flex-wrap items-center gap-1.5 sm:col-span-6 lg:col-span-12">
                   {isSuggested && (
                     <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[11px] font-medium text-blue-800">
-                      已带入反方建议
+                      {suggestion?.origin === 'rule' ? '已带入规则建议' : '已带入反方建议'}
                     </span>
                   )}
                   {missingPrice && (
@@ -1592,7 +1594,10 @@ function QuoteWorkspace({ userId }: { userId: string }) {
   function performProject(action: Parameters<typeof quoteProjectAction>[2], params?: Partial<ProjectRevision> & { jobId?: string }) {
     if (!activeProject) return;
     void mutateProject(async signal => {
-      const result = await quoteProjectAction(userId, activeProject.id, action, params, signal);
+      const result = await quoteProjectAction(userId, activeProject.id, action, params, signal).catch(async problem => {
+        if (problem?.status === 409 && !signal.aborted) await readProject(activeProject.id);
+        throw problem;
+      });
       if (!signal.aborted) applyProject(result);
     });
   }

@@ -258,6 +258,7 @@ export function ProjectBatchPanel({ userId, onStarted, ref }: {
           onChange={event => option('analysisDepth', event.target.value as ProjectOptions['analysisDepth'])}>
           {Object.entries(AI_QUOTE_DEPTH_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select></label>
+        {options.analysisDepth === 'fast' && <p className="text-xs text-slate-600">仅执行工程规则和库价匹配，跳过行情与反方复核。</p>}
         {options.analysisDepth === 'deep' && <label>反方复核模型<select className={projectInput} value={options.criticModelKey}
           onChange={event => option('criticModelKey', event.target.value as ProjectOptions['criticModelKey'])}>
           {Object.entries(AI_QUOTE_CRITIC_MODEL_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}

@@ -10,6 +10,7 @@ import tempfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -19,7 +20,7 @@ from uuid import uuid4
 
 from pydantic import Field, ValidationError
 
-from . import bom_extract, pipeline, web_search
+from . import bom_extract, pipeline, web_search, bom_rules, pdf_extract, material_identity
 
 logger = logging.getLogger(__name__)
 render_lock = Lock()
@@ -72,7 +73,7 @@ def serialize(row, detail=False):
     if detail:
         result.update(notes=row['notes'], error=row['error'],
                       result=json.loads(row['result_json']) if row['result_json'] else None)
-    return result
+    return bom_extract.pure(result) if row['job_kind'] == 'bom' else result
 
 
 FINISHING_NAMES = tuple(pipeline.BASELINE['finishingByLengthMm']['500'])
@@ -118,7 +119,7 @@ def project_item(row):
             'qtyPerSet': row['qty_per_set'], 'included': bool(row['included'])}
     if row['job_kind'] == 'bom':
         item['clientItemId'] = row['client_item_id']
-    return item
+    return bom_extract.pure(item) if row['job_kind'] == 'bom' else item
 
 
 class ProjectDemand(pipeline.RevisionFields):
@@ -127,16 +128,17 @@ class ProjectDemand(pipeline.RevisionFields):
     setQuantity: int = Field(default=100, strict=True, ge=1, le=1000000)
     notes: str = Field(default='', max_length=2000)
     reasoningEffort: str = pipeline.DEFAULT_REASONING_EFFORT
-    analysisDepth: bom_extract.AnalysisDepth = 'deep'
 
 
 class ProjectOptions(ProjectDemand):
+    analysisDepth: Literal['deep', 'fast'] = 'deep'
     mode: Literal['estimate', 'bom'] = 'estimate'
     modelKey: Literal['gemini', 'gpt'] = 'gemini'
     criticModelKey: Literal['same', 'gemini', 'gpt'] = 'same'
 
 
 class BomProjectOptions(ProjectDemand):
+    analysisDepth: bom_extract.AnalysisDepth = 'smart'
     modelKey: bom_extract.ModelKey = 'auto'
     criticModelKey: bom_extract.CriticModelKey = 'auto'
 
@@ -405,7 +407,7 @@ class JobStore:
             view['notes'] = row['notes']
             view['summary'] = json.loads(row['summary_json']) if row['summary_json'] and row['status'] not in ACTIVE else None
             view['aggregatedBom'] = view['summary']['aggregatedBom'] if view['summary'] else []
-        return view
+        return bom_extract.pure(view) if row['job_kind'] == 'bom' else view
 
     def list_projects(self, user_id, limit, *, kind='quote'):
         with self.connection() as connection:
@@ -688,7 +690,8 @@ class JobStore:
                 if not self.project_stage(user_id, project_id, 'researching'):
                     return
                 combined, search = {}, None
-                if critic and pricing and prepared:
+                route = bom_rules.decide_routing('quote', project['analysis_depth'], project['reasoning_effort'], pricing=pricing)
+                if route['research'] and prepared:
                     demand = []
                     for row in items:
                         if not row['included']:
@@ -706,8 +709,12 @@ class JobStore:
                     if not self.transition(row, 'running', "stage='auditing'"):
                         return
                     try:
-                        snippets = {i: combined[key] for i, material in enumerate(preparation[0])
-                                    if (key := web_search.combined_search_key(material)) in combined}
+                        snippets = {}
+                        for i, material in enumerate(preparation[0]):
+                            key = web_search.combined_search_key(material)
+                            if row['included'] and web_search.is_searchable_material(material) and combined.get(key):
+                                snippets[i] = [replace(s, index=i) for s in combined[key]]
+                                material['orderDemand'] = snippets[i][0].demand
                         result, _ = pipeline.finish_project_drawing(
                             drawing, preparation, pages[row['id']], notes, qty, pricing, settings, channel.label,
                             row['reasoning_effort'], project['analysis_depth'], critic, snippets, search, event)
@@ -926,6 +933,18 @@ class JobStore:
                 pages = self.project_paths(items)
                 results = {row['id']: json.loads(row['result_json']) for row in items if row['result_json']}
                 previous = {job_id: json_data(result) for job_id, result in results.items()}
+                snapshot = json.loads(project['summary_json'] or '{}')
+                visible = {g.get('materialKey') for g in snapshot.get('aggregatedBom', [])}
+                if revision and any(p.materialKey not in visible for p in revision.updates):
+                    raise pipeline.QuoteError('物料列表已变化，请刷新后重试。', 409)
+                if any(not g.get('materialKey', '').startswith(material_identity.KEY_PREFIX)
+                       for g in snapshot.get('aggregatedBom', [])):
+                    if revision or child_revision:
+                        raise pipeline.QuoteError('旧项目须先重建工作簿并核对分色单价。', 409)
+                    for result in results.values():
+                        for row in result['materials']:
+                            if row['cutQty'] and not row['customerSupplied'] and row.get('colorOrCode'):
+                                pipeline.mark_pending(row)
                 if revision:
                     self.apply_project_revision(project, items, results, revision)
                 if child_revision:
@@ -949,6 +968,13 @@ class JobStore:
                                                         self.extended_rates(), order_quantity=quantity)
                     results[job_id] = revised
                     child['title'] = revised['title']
+                for group in self.material_groups(items, results).values():
+                    demand = sum(Decimal(str(row['cutQty'])) * pipeline.project_order_quantity(project, item)
+                                 for item, _, row in group)
+                    for _, _, row in group:
+                        if (row.get('sourceType') == '公开平台行情'
+                                and Decimal(str(row.get('orderDemand') or 0)) != demand):
+                            pipeline.mark_pending(row)
                 self.align_project_prices(items, results)
                 for item in items:
                     if (result := results.get(item['id'])) is None:
@@ -958,7 +984,7 @@ class JobStore:
                     if json_data(result) != old or result['quantity'] != qty:
                         if not child_revision or child_revision[0] != item['id']:
                             result['revisionCount'] += 1
-                        pipeline.refresh_project_result(result, qty, [], settings)
+                        pipeline.refresh_project_result(result, qty, pages[item['id']], settings)
                 summary, contents = pipeline.compile_project(project, items, results, pages, settings)
                 version = project['revision_count'] + 1
                 temporary = target.with_suffix(f'.revision-{version}.tmp')
@@ -1004,23 +1030,34 @@ class JobStore:
         return self.get_project(user_id, project_id)
 
     @staticmethod
+    def material_groups(items, results):
+        groups = {}
+        for item in items:
+            if (item['included'] and item.get('status', 'completed') == 'completed'
+                    and (result := results.get(item['id']))):
+                for index, row in enumerate(result['materials']):
+                    if not row['cutQty']:
+                        continue
+                    key = pipeline.project_material_key(row, f"P{item['item_order']:02}", index)
+                    groups.setdefault(key, []).append((item, index, row))
+        return groups
+
+    @staticmethod
     def align_project_prices(items, results):
-        winners = {}
-        for item in items:
-            if item['included'] and (result := results.get(item['id'])):
-                for row in result['materials']:
-                    key = pipeline.project_material_key(row)
-                    if key not in winners or pipeline.project_price_rank(row) > pipeline.project_price_rank(winners[key]):
-                        winners[key] = dict(row)
-        for item in items:
-            if item['included'] and (result := results.get(item['id'])):
-                for row in result['materials']:
-                    winner = winners[pipeline.project_material_key(row)]
-                    if row.get('sourceType') != '人工修订' and winner['unitPrice'] is not None:
-                        pipeline.project_copy_price(row, winner)
+        for group in JobStore.material_groups(items, results).values():
+            rows = [r for _, _, r in group]
+            if len(rows) == 1 or rows[0]['customerSupplied']:
+                continue
+            winner, conflict = material_identity.select_price(rows)
+            if conflict or winner.get('unitPrice') is None:
+                continue
+            for row in rows:
+                if row is not winner and row.get('sourceType') != '人工修订':
+                    pipeline.project_copy_price(row, winner)
 
     @staticmethod
     def apply_project_revision(project, items, results, revision):
+        frozen = JobStore.material_groups(items, results)
         for field, value in [('set_quantity', revision.setQuantity), ('quantity_mode', revision.quantityMode)]:
             if value is not None:
                 project[field] = value
@@ -1035,11 +1072,11 @@ class JobStore:
         if len(updates) != len(revision.updates):
             raise pipeline.QuoteError('同一物料只能修改一次。', 400)
         seen = set()
-        for result in results.values():
-            for index, row in enumerate(result['materials']):
-                key = pipeline.project_material_key(row)
-                if not (patch := updates.get(key)):
+        for key, patch in updates.items():
+            for item, index, row in frozen.get(key, []):
+                if not item['included']:
                     continue
+                result = results[item['id']]
                 seen.add(key)
                 was_customer = row['customerSupplied']
                 if patch.customerSupplied is not None:
@@ -1052,13 +1089,17 @@ class JobStore:
                             row['sourceTag'] = '图纸BOM'
                 if patch.note is not None:
                     row['note'] = patch.note
+                if 'unitPrice' not in patch.model_fields_set and was_customer == row['customerSupplied']:
+                    continue
+                for name in ('matchedModel', 'matchedName', 'orderDemand', 'requiresRepricing'):
+                    row.pop(name, None)
                 if 'unitPrice' in patch.model_fields_set:
                     row['unitPrice'] = patch.unitPrice
                 if row['customerSupplied']:
                     row.update(unitPrice=0, style='muted', sourceTag='客供', sourceType='人工修订',
                                sourceChannel='客供', confidence='A', sourceUrl='', priceRange='', queryDate='', reviewAdvice='')
                 elif row['unitPrice'] is None:
-                    row.update(sourceType='待采购询价', sourceChannel='待采购询价', confidence='C',
+                    row.update(requiresRepricing=True, sourceType='待采购询价', sourceChannel='待采购询价', confidence='C',
                                sourceUrl='', priceRange='', queryDate='', reviewAdvice='待采购确认含税单价')
                 else:
                     row.update(sourceType='人工修订', sourceChannel='人工修订', confidence='A',
@@ -1087,7 +1128,7 @@ class JobStore:
     def submit(self, user_id, files, model_key, channel, reasoning_effort, notes, quantity, mode, settings,
                catalog_prices=(), extended_rates=None, analysis_depth=pipeline.DEFAULT_ANALYSIS_DEPTH,
                critic_model_key=pipeline.DEFAULT_CRITIC_MODEL_KEY, critic_channel=None, historical_prices=(), *, kind='quote'):
-        critic_channel = (critic_channel or channel) if analysis_depth == 'deep' else None
+        critic_channel = (critic_channel or channel) if analysis_depth != 'fast' else None
         bom = kind == 'bom'
         self.reserve(user_id, kind)
         reserved = True
@@ -1182,25 +1223,25 @@ class JobStore:
                 return
             notes, quantity, effort = row['notes'], row['quantity'], row['reasoning_effort']
             pricing = row['mode'] == 'estimate'
-            drawing = pipeline.extract(pages, notes, quantity, pricing, channel, effort, extended_rates,
-                                       cancel_event=cancel_event)
             depth = row['analysis_depth']
-            prepared = review = search = audit_error = None
+            route = bom_rules.decide_routing('quote', depth, effort, pricing=pricing)
+            drawing, prepared = pipeline.extract_and_prepare(
+                pages, notes, quantity, pricing, channel, route['extractionEffort'], settings,
+                catalog_prices, extended_rates, historical_prices, cancel_event)
+            review = search = audit_error = None
             snippets = {}
-            if depth == 'deep':
+            if route['criticEffort']:
                 if not self.transition(row, 'running', "stage = 'researching'"):
                     return
                 current_stage = 'researching'
-                prepared = pipeline.prepare_quote(drawing, pricing, settings, catalog_prices, extended_rates,
-                                                  historical_prices)
-                if pricing:
+                if route['research']:
                     snippets, search = web_search.search_materials(prepared[0], quantity, cancel_event=cancel_event)
                 if not self.transition(row, 'running', "stage = 'auditing'"):
                     return
                 current_stage = 'auditing'
                 try:
                     review = pipeline.audit_and_verify(pages, drawing, *prepared[:2], snippets, notes, quantity,
-                                                       pricing, critic_channel, effort, cancel_event=cancel_event)
+                                                       pricing, critic_channel, effort, cancel_event=cancel_event, state=prepared[3])
                 except pipeline.QuoteError as error:
                     pipeline.check_cancelled(cancel_event)
                     logger.warning('AI quote critic audit degraded (status=%s)', error.status)
@@ -1216,6 +1257,8 @@ class JobStore:
                                                     audit_review=review, prepared=prepared, audit_error=audit_error)
             pipeline.check_cancelled(cancel_event)
             page_directory.mkdir(mode=0o700)
+            if pdf_extract.load_page_context(pages):
+                (pages[0].parent / pdf_extract.FILE).replace(page_directory / pdf_extract.FILE)
             for page in pages:
                 page.replace(page_directory / page.name)
             temporary.write_bytes(contents)
@@ -1250,28 +1293,22 @@ class JobStore:
                 raise pipeline.QuoteError('找不到图纸原始图页。')
             notes = row['notes'] if notes is None else notes
             effort = row['reasoning_effort']
-            drawing = bom_extract.extract_bom(pages, notes, channel, effort, cancel_event)
-            review = audit_error = None
-            if critic is not None:
+            def on_audit():
+                nonlocal stage
                 if not self.transition(row, 'running', "stage='auditing'"):
-                    return
+                    raise pipeline.JobCancelled
                 stage = 'auditing'
-                try:
-                    review = bom_extract.audit_bom(
-                        pages, drawing, bom_extract.normalize_bom_items(drawing), notes, critic, effort, cancel_event,
-                    )
-                except pipeline.QuoteError as error:
-                    pipeline.check_cancelled(cancel_event)
-                    logger.warning('Internal BOM critic audit degraded (status=%s)', error.status)
-                    audit_error = str(error)
+
+            result = bom_extract.analyze(pages, notes, channel, critic, effort, row['analysis_depth'],
+                                         cancel_event, row['id'], on_audit)
             if not self.transition(row, 'running', "stage='building'"):
                 return
             stage = 'building'
-            result = bom_extract.build_bom_result(drawing, notes, channel.label, effort, row['analysis_depth'],
-                                                  row['critic_model_label'], review, audit_error)
             pipeline.check_cancelled(cancel_event)
-            self.transition(row, 'running', "status='completed',stage='completed',title=?,result_json=?,finished_at=?",
-                            (result['title'] if row['project_id'] is None else row['title'], json_data(result), now()))
+            self.transition(row, 'running', """status='completed',stage='completed',title=?,result_json=?,
+                            finished_at=?,critic_model_label=?""",
+                            (result['title'] if row['project_id'] is None else row['title'], json_data(result),
+                             now(), result['criticModelLabel']))
         except pipeline.JobCancelled:
             return
         except pipeline.QuoteError as error:

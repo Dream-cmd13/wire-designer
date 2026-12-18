@@ -12,7 +12,7 @@ import sys
 import tempfile
 import zipfile
 import re
-import unicodedata
+from pathlib import Path
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
@@ -372,11 +372,12 @@ def infer_labor_source_fields(op: dict[str, Any]) -> dict[str, str]:
 
 def append_critique_ledger(ws, row, widths, findings):
     ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=9)
-    ws.cell(row, 1, f'四、AI 反方挑刺与工程复核台账（共 {len(findings)} 项）')
+    title = '工程规则' if all(f.get('origin') == 'rule' for f in findings) else 'AI 反方挑刺与工程复核'
+    ws.cell(row, 1, f'四、{title}台账（共 {len(findings)} 项）')
     style_range(ws, 1, row, 9, row, font=font_section, fill=fill_section, alignment=align_left)
     ws.row_dimensions[row].height = 22
     columns = ((1, 1), (2, 2), (3, 3), (4, 5), (6, 7), (8, 8), (9, 9))
-    labels = ('序号', '严重度', '类别', '涉及对象', '反方挑刺问题', '反方依据', '修正建议')
+    labels = ('序号', '严重度', '类别', '涉及对象', '问题', '依据', '修正建议')
     severity = {'blocker': ('阻断', fill_warn), 'warning': ('警告', fill_uv), 'info': ('提示', fill_conf_a)}
     targets = {'drawing': '图纸', 'material': '物料', 'price': '物料核价', 'labor': '工序'}
 
@@ -399,7 +400,8 @@ def append_critique_ledger(ws, row, widths, findings):
         target = targets.get(finding.get('targetType'), '其他')
         if finding.get('targetIndex') is not None:
             target += f" #{finding['targetIndex'] + 1}"
-        write_row((index, label, finding.get('category', ''), target, finding.get('issue', ''),
+        source = '规则提示' if finding.get('origin') == 'rule' else '反方复核'
+        write_row((index, label, source + ' · ' + finding.get('category', ''), target, finding.get('issue', ''),
                    finding.get('evidence', ''), finding.get('suggestion', '')), row + 1 + index, severity_fill=fill)
 
 
@@ -1362,31 +1364,18 @@ def build_single_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.
     return wb, meta
 
 
-_SPEC_PREFIX_RE = re.compile(
-    r"^(?:housing|terminal|wire|cable|jacket|plug)\s+(?=\S)",
-    re.IGNORECASE,
-)
-_AUX_SPEC_PATTERNS = (
-    (re.compile(r"^无铅焊锡丝(?:\s*\([^)]*\))?$"), "无铅焊锡丝"),
-    (re.compile(r"^uv胶(?:\s*\([^)]*\))?$", re.IGNORECASE), "uv胶"),
-    (re.compile(r"^黑色热缩管$"), "黑色热缩套管"),
-)
+_ROOT = Path(__file__).resolve().parents[4]
+if not (_ROOT / "server/ai_quote/material_identity.py").is_file():
+    raise ImportError("报价包缺少 server/ai_quote/material_identity.py")
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+from server.ai_quote.material_identity import (clean_material, material_key_parts,
+                                               normalize_material_spec_key, select_price)
 
 
-def normalize_material_spec_key(spec: Any) -> str:
-    text = unicodedata.normalize("NFKC", str(spec or "")).strip()
-    text = _SPEC_PREFIX_RE.sub("", text).strip()
-    text = " ".join(text.casefold().split())
-    text = re.sub(r"\s*([,()])\s*", r"\1", text)
-    for pattern, canonical in _AUX_SPEC_PATTERNS:
-        if pattern.fullmatch(text):
-            return canonical
-    return text
-
-
-def batch_material_key(item):
-    unit = unicodedata.normalize("NFKC", str(item.get("unit", "PCS")))
-    return (normalize_material_spec_key(item.get("spec", "")), unit.strip().casefold(), bool(item.get("customerSupplied")))
+def batch_material_key(item, item_key=None, index=None):
+    return material_key_parts(item, item_key or item.get("_drawing", "single"),
+                              item.get("_line", 0) if index is None else index)
 
 
 def batch_price(item, pricing):
@@ -1432,19 +1421,25 @@ def build_batch_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.W
     if any(item["qtyPerSet"] < 1 or item["quantity"] < 0 for item in drawings):
         raise ValueError("图纸数量无效")
 
+    for item in drawings:
+        item["bomItems"] = [dict(clean_material(row), _drawing=item["itemKey"], _line=i)
+                            for i, row in enumerate(item.get("bomItems", []))]
     bom_rows = [(item, row) for item in drawings for row in item.get("bomItems", [])]
     labor_rows = [(item, row) for item in drawings for row in item.get("laborItems", [])]
     groups = {}
     for item, row in bom_rows:
         if item["included"]:
-            group = groups.setdefault(batch_material_key(row), {"code": f"M{len(groups) + 1:02}", "row": row, "parts": {}})
+            group = groups.setdefault(batch_material_key(row), {"code": f"M{len(groups) + 1:02}", "members": [], "parts": {}})
+            group["members"].append(row)
             group["parts"][item["itemKey"]] = item["partNo"]
+
+    for group in groups.values():
+        group["row"], group["conflict"] = select_price(group["members"])
 
     holds = {}
     for item in drawings:
         missing = any(to_dec(row.get("cutQty", row.get("netQty"))) > 0 and (
-            batch_price(row, pricing) is None or item["included"] and
-            batch_price(groups[batch_material_key(row)]["row"], pricing) is None
+            batch_price(groups[batch_material_key(row)]["row"] if item["included"] else row, pricing) is None
         ) for row in item.get("bomItems", []))
         pending = any(to_dec(row.get("points")) > 0 and (row.get("rate") is None or row.get("status") == "待确认")
                       for row in item.get("laborItems", []))
@@ -1622,7 +1617,8 @@ def build_batch_workbook(spec: dict[str, Any], tmp_dir: str) -> tuple[openpyxl.W
             row.get("severity", ""), row.get("finding", row.get("question", "")), row.get("defaultHandling", ""),
             row.get("question", ""), row.get("answer", "")])
     for r, row in enumerate(spec.get("auditFindings", []), questions.max_row + 1):
-        put(questions, r, [row.get("id", ""), row.get("partNo", ""), row.get("category", ""),
+        source = '规则提示' if row.get('origin') == 'rule' else '反方复核'
+        put(questions, r, [row.get("id", ""), row.get("partNo", ""), source + ' · ' + row.get("category", ""),
             row.get("severity", ""), row.get("finding", row.get("issue", "")), row.get("status", ""),
             row.get("recommendation", row.get("suggestion", "")), ""])
     has_sources = bool(spec.get("includePriceSourcesSheet", True))
@@ -1667,6 +1663,22 @@ def verify_batch_workbook(wb, meta, media, report):
                 or bom[f"B{r}"].value != group["code"] or bom[f"K{r}"].data_type == "f"):
             raise AssertionError(f"Invalid material data at {bom.title}!{r}")
         prices[key] = bom[f"K{r}"].value
+        winner, conflict = select_price(group["members"])
+        if (prices[key] != batch_price(winner, meta["pricingMode"])
+                or (bom[f"F{r}"].value or "") != (winner.get("colorOrCode") or "")
+                or conflict and not meta["holdQuote"]
+                or not all(str(bom[f"{c}{r}"].value).startswith("=SUMIFS(") for c in "HIJ")):
+            raise AssertionError(f"Invalid group at row {r}")
+    detail = wb["单图明细BOM"]
+    line = 4
+    for drawing in meta["drawings"]:
+        for i, row in enumerate(drawing["bomItems"]):
+            if drawing["included"]:
+                key = batch_material_key(row, drawing["itemKey"], i)
+                if (detail[f"C{line}"].value != meta["groups"][key]["code"]
+                        or f"MATCH(C{line}," not in str(detail[f"N{line}"].value)):
+                    raise AssertionError(f"Invalid price reference at row {line}")
+            line += 1
     params, is_set, hold = meta["params"], meta["isSetMode"], meta["holdQuote"]
     quote = wb["整套报价汇总"]
     r = meta["totalRow"]

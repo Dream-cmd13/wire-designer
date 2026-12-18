@@ -8,6 +8,9 @@ from dataclasses import dataclass
 
 import httpx
 
+from .material_identity import (COLORS, SINGLE, color_tokens, material_variant, metadata,
+                                normalize_material_spec_key)
+
 logger = logging.getLogger(__name__)
 PAGE_SIZE = 1000
 MAX_PAGES = 10
@@ -57,6 +60,7 @@ class HistoricalPriceEntry:
     brand: str
     unit: str
     price: float
+    color: str = ''
 
 
 def fetch_pages(client, table, params):
@@ -146,7 +150,7 @@ def fetch_historical_bom_prices(client):
             if spec and unit and math.isfinite(price) and price > 0:
                 entries.append(HistoricalPriceEntry(
                     str(row.get('platform_no') or ''), str(row.get('source_excel_file') or ''),
-                    category, spec, str(item.get('brand') or ''), unit, price,
+                    category, spec, str(item.get('brand') or ''), unit, price, str(item.get('colorOrCode') or ''),
                 ))
     return entries
 
@@ -214,9 +218,9 @@ def exact_model(item, entry):
     else:
         tokens = [normalize(value) for value in (entry.model, entry.code)]
         for token in tokens:
-            if not is_alphanumeric_model(token):
+            if not is_alphanumeric_model(token) or GENERIC_MODEL.fullmatch(token):
                 continue
-            if re.search(rf'(?<![A-Z0-9]){re.escape(token)}(?![A-Z0-9])', text):
+            if re.search(rf'(?<![A-Z0-9_/.-]){re.escape(token)}(?![A-Z0-9_/.-])', text):
                 return True
             if any(compact_model(field) == compact_model(token) for field in fields):
                 return True
@@ -228,16 +232,60 @@ def exact_model(item, entry):
     )
 
 
+def compatible(item, entry):
+    historical = isinstance(entry, HistoricalPriceEntry)
+    attrs = {} if historical else dict(entry.spec)
+    if not historical:
+        if isinstance(entry.specification, dict):
+            attrs.update(entry.specification)
+        elif isinstance(entry.specification, list) and entry.kind == 'wire':
+            attrs.update(zip(('kind', 'awg', 'coreCount', 'shielded', 'jacketMaterial', 'jacketColor'), entry.specification))
+    label = entry.spec if historical else ' '.join((entry.model, entry.name, entry.price_name))
+    brand = metadata(entry.brand if historical else attrs.get('brand'))
+    if brand != metadata(item.brand):
+        return False
+    if historical and entry.category and item.category != entry.category:
+        kinds = ('端子', '胶壳', '号码管', '胶带', '热缩管', '套管')
+        if any((k in entry.category) != (k in item.category) for k in kinds):
+            return False
+    if '客供' in label:
+        return False
+    _, variant, unknown = material_variant(item.model_dump())
+    if unknown:
+        return False
+    explicit = metadata(entry.color if historical else attrs.get('jacketColor') or attrs.get('color'))
+    colors = color_tokens(label)
+    if explicit in COLORS:
+        colors.add(COLORS[explicit])
+    if colors and (len(colors) > 1 or variant not in colors):
+        return False
+    if item.unit == 'M':
+        single = SINGLE.search(normalize_material_spec_key(item.spec))
+        if single and (not colors or variant not in colors or attrs.get('coreCount', 1) != 1):
+            return False
+        requested, actual = wire_features(normalize(item.spec)), wire_features(normalize(label))
+        if any(actual[k] != requested[k] for k in requested.keys() & actual.keys()):
+            return False
+        if historical and single and any(actual.get(k) != v for k, v in requested.items()):
+            return False
+        if not historical and requested and not wires_match(entry, requested, label):
+            return False
+    return True
+
+
 def match_historical_material(item, historical_entries):
     if item.customerSupplied or '客供' in item.category + item.spec + item.note:
         return None
     allowed = [entry for entry in historical_entries
-               if entry.unit == item.unit and '客供' not in entry.category + entry.spec]
+               if entry.unit == item.unit and '客供' not in entry.category + entry.spec and compatible(item, entry)]
     exact = [entry for entry in allowed if exact_model(item, entry)]
-    spec = re.sub(r'\s+', '', normalize(item.spec))
-    hits = exact or ([entry for entry in allowed if re.sub(r'\s+', '', normalize(entry.spec)) == spec]
-                     if len(spec) >= 6 and not DATE_MODEL.fullmatch(spec.replace('-', '')) else [])
-    if len({round(entry.price, 4) for entry in hits}) != 1:
+    def historical_spec(text):
+        return re.sub(r'(cat\d+e?)\s+(?=网线)', r'\1', normalize_material_spec_key(text))
+    spec = historical_spec(item.spec)
+    hits = exact or ([entry for entry in allowed if historical_spec(entry.spec) == spec]
+                     if len(spec) >= 6 and not DATE_MODEL.fullmatch(spec.replace('-', ''))
+                     and not GENERIC_MODEL.fullmatch(normalize(spec)) else [])
+    if len({(round(e.price, 4), normalize_material_spec_key(e.spec), metadata(e.brand)) for e in hits}) != 1:
         return None
     entry = min(hits, key=lambda hit: (hit.platform_no, hit.source_excel_file, hit.spec, hit.price))
     platform = entry.platform_no
@@ -270,7 +318,7 @@ def wire_features(text):
     return signals
 
 
-def wires_match(entry, features):
+def wires_match(entry, features, label=None):
     keys = ('kind', 'awg', 'coreCount', 'shielded', 'jacketMaterial', 'jacketColor',
             'outerDiameterMm', 'ulNumber', 'coreColors', 'conductorAreaMm2')
     spec = entry.spec
@@ -278,7 +326,7 @@ def wires_match(entry, features):
         spec = {**spec, **entry.specification}
     if isinstance(entry.specification, list):
         spec = {**spec, **dict(zip(keys, entry.specification))}
-    parsed = wire_features(normalize(entry.price_name))
+    parsed = wire_features(normalize(label or entry.price_name))
     for key, expected in features.items():
         actual = spec.get(key)
         if actual is None or actual == '':
@@ -306,6 +354,8 @@ def format_match(entry, confidence):
 
 
 def match_material(item, entries):
+    if item.customerSupplied or '客供' in item.category + item.spec + item.note:
+        return None
     if item.unit == 'M':
         allowed = [entry for entry in entries if entry.unit == '元/米' and entry.kind == 'wire']
     elif item.unit in ('PCS', 'SET'):
@@ -320,14 +370,20 @@ def match_material(item, entries):
         if entry not in candidates:
             candidates.append(entry)
     exact = [entry for entry in candidates if exact_model(item, entry)]
+    if len(exact) > 1:
+        return None
+    candidates = [e for e in candidates if compatible(item, e)]
+    exact = [e for e in exact if e in candidates]
     if exact:
-        return format_match(exact[0], 'A') if len(exact) == 1 else None
+        return format_match(exact[0], 'A')
 
-    names = {re.sub(r'\s+', '', normalize(value)) for value in (item.category, item.spec)}
+    def name_key(value):
+        return re.sub(r'(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])', '', normalize(value))
+    names = {name_key(value) for value in (item.category, item.spec)}
     generic = {'线', '线材', '连接器', '外模', '内模', '插头', '端子', '电缆', '模具', '导线',
                'WIRE', 'CONNECTOR', 'CABLE', 'PVC', 'PUR', 'TPE', '硅胶'}
     named = [entry for entry in candidates if any(
-        (key := re.sub(r'\s+', '', normalize(label))) in names and key not in generic
+        (key := name_key(label)) in names and key not in generic and not GENERIC_MODEL.fullmatch(key)
         for label in (entry.name, entry.price_name) if label
     )]
     if len(named) == 1:

@@ -26,17 +26,17 @@ import {
   X,
 } from 'lucide-react';
 import {
-  AI_QUOTE_DEPTH_LABELS,
   AI_QUOTE_JOB_STAGE_LABELS,
   AI_QUOTE_JOB_STATUS_LABELS,
   AI_QUOTE_REASONING_EFFORT_LABELS,
   DEFAULT_AI_QUOTE_REASONING_EFFORT,
   PROJECT_STATUS_LABELS,
-  type AiQuoteDepth,
   type AiQuoteJobStage,
   type AiQuoteReasoningEffort,
 } from '@/lib/aiQuote';
 import {
+  AI_BOM_DEPTH_LABELS,
+  type AiBomDepth,
   BOM_AUDIT_STATUS_LABELS,
   buildProjectAggregatedBomCsv,
   buildProjectBomJsonPayload,
@@ -48,6 +48,7 @@ import {
   deleteAiBomJob,
   deleteAiBomProject,
   downloadCsvText,
+  downloadBomJson,
   getAiBomJob,
   getAiBomProject,
   listAiBomJobs,
@@ -158,7 +159,7 @@ const DEFAULT_PROJECT_OPTIONS: AiBomProjectOptions = {
   modelKey: 'auto',
   criticModelKey: 'auto',
   reasoningEffort: DEFAULT_AI_QUOTE_REASONING_EFFORT,
-  analysisDepth: 'deep',
+  analysisDepth: 'smart',
 };
 
 function isActiveStatus(status: string) {
@@ -185,6 +186,31 @@ function materialRowClass(item: AiBomMaterialItem) {
   if (item.customerSupplied || item.style === 'muted' || !item.isMainMaterial) return 'bg-slate-50/60 text-slate-500';
   if (item.style === 'uv') return 'bg-violet-50/40';
   return 'bg-white';
+}
+
+export function BomReviewStatus({ result }: { result: AiBomResult }) {
+  const { routing, appliedPatches, rejectedPatches, audit } = result;
+  const label = audit.status === 'auto_passed' ? '规则直通，未调用反方'
+    : audit.status === 'failed' ? '复核失败'
+    : audit.status === 'skipped' ? '快速档未复核'
+    : result.analysisDepth === 'smart' ? '已升级复核' : '反方复核完成';
+  return <div className="space-y-1 rounded-lg bg-slate-50 px-3 py-2 text-xs leading-5 text-slate-700">
+    <strong>{label}</strong>
+    {routing ? <> · 提取 {routing.extractionEffort}
+      {routing.criticExecuted && <> · 反方 {result.criticModelLabel} / {routing.criticEffort}</>}
+      {routing.escalationReasons.length > 0 && <p>{routing.escalationReasons.join('、')}</p>}
+    </> : ' · 路由无记录'}
+    {appliedPatches ? <details>
+      <summary className="cursor-pointer">已修正 {appliedPatches.length} 项 · 未采用 {rejectedPatches?.length ?? 0} 项</summary>
+      {appliedPatches.map(change => <p key={change.evidenceId}>
+        第 {change.targetIndex + 1} 行 · {change.location} · 净量 {change.before.netQty} → {change.after.netQty}
+        {' · '}含余量 {change.before.cutQty} → {change.after.cutQty}
+      </p>)}
+      {rejectedPatches?.map((change, i) => <p key={i}>
+        {change.targetIndex == null ? '图纸' : '第 ' + (change.targetIndex + 1) + ' 行'}的建议未通过证据校验，请人工核实。
+      </p>)}
+    </details> : ' · 修正无记录'}
+  </div>;
 }
 
 const AuditAndQuestions = memo(function AuditAndQuestions({
@@ -278,7 +304,7 @@ const AuditAndQuestions = memo(function AuditAndQuestions({
             <li key={`blocker-${finding.category}-${index}`} className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 py-1.5 text-xs/5">
               <div className="flex flex-wrap items-baseline gap-x-1.5">
                 <span className={`rounded px-1.5 py-0.5 font-semibold ${FINDING_BADGE.blocker}`}>阻断</span>
-                <span className="font-semibold text-slate-900">{finding.category}</span>
+                <span className="font-semibold text-slate-900">{finding.origin === 'rule' && '规则提示 · '}{finding.category}</span>
                 {finding.partNo && (
                   <span className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-600">
                     {finding.itemKey ? `${finding.itemKey} · ` : ''}{finding.partNo}
@@ -307,7 +333,7 @@ const AuditAndQuestions = memo(function AuditAndQuestions({
                     <span className={`rounded px-1.5 py-0.5 font-semibold ${FINDING_BADGE[finding.severity]}`}>
                       {FINDING_LABEL[finding.severity]}
                     </span>
-                    <span className="font-semibold text-slate-900">{finding.category}</span>
+                    <span className="font-semibold text-slate-900">{finding.origin === 'rule' && '规则提示 · '}{finding.category}</span>
                     {finding.partNo && (
                       <span className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-600">
                         {finding.itemKey ? `${finding.itemKey} · ` : ''}{finding.partNo}
@@ -561,7 +587,8 @@ const AggregatedBomRow = memo(function AggregatedBomRow({
             <ul className="mt-1 grid grid-cols-[repeat(auto-fit,minmax(14rem,1fr))] gap-x-4">
               {row.breakdown.map((part, index) => (
                 <li key={`${part.jobId}-${index}`} className="min-w-0 border-t border-blue-100 py-1.5 text-xs/5">
-                  <div className="font-semibold wrap-anywhere text-slate-800">{part.itemKey} · {part.partNo}</div>
+                  <div className="font-semibold wrap-anywhere text-slate-800">{part.itemKey} · {part.partNo}
+                    {part.sourceIndex != null && ' · 第 ' + (part.sourceIndex + 1) + ' 行'}</div>
                   {isMeaningfulMeta(part.colorOrCode) && <div className="wrap-anywhere text-slate-600">{part.colorOrCode}</div>}
                   <div className="font-mono tabular-nums wrap-anywhere text-slate-700">
                     净 {part.netQty} / 含余量 {part.cutQty} × {setMode ? `${part.qtyPerSet}/套` : `${part.quantity} 件`}
@@ -794,7 +821,7 @@ export default function AiBomPage({ userId }: { userId: string }) {
   const [singleFiles, setSingleFiles] = useState<File[]>([]);
   const [singleNotes, setSingleNotes] = useState('');
   const [singleModel, setSingleModel] = useState<AiBomModelKey>('auto');
-  const [singleDepth, setSingleDepth] = useState<AiQuoteDepth>('deep');
+  const [singleDepth, setSingleDepth] = useState<AiBomDepth>('smart');
   const [singleCritic, setSingleCritic] = useState<AiBomCriticModelKey>('auto');
   const [singleEffort, setSingleEffort] = useState<AiQuoteReasoningEffort>(DEFAULT_AI_QUOTE_REASONING_EFFORT);
   const [singleSubmitting, setSingleSubmitting] = useState(false);
@@ -1861,9 +1888,9 @@ export default function AiBomPage({ userId }: { userId: string }) {
                     </label>
                     <label className="block text-xs font-medium text-slate-700">
                       解析深度
-                      <select value={singleDepth} onChange={event => setSingleDepth(event.target.value as AiQuoteDepth)} className={fieldCls}>
-                        {(Object.keys(AI_QUOTE_DEPTH_LABELS) as AiQuoteDepth[]).map(key => (
-                          <option key={key} value={key}>{AI_QUOTE_DEPTH_LABELS[key]}</option>
+                      <select value={singleDepth} onChange={event => setSingleDepth(event.target.value as AiBomDepth)} className={fieldCls}>
+                        {(Object.keys(AI_BOM_DEPTH_LABELS) as AiBomDepth[]).map(key => (
+                          <option key={key} value={key}>{AI_BOM_DEPTH_LABELS[key]}</option>
                         ))}
                       </select>
                     </label>
@@ -1939,6 +1966,7 @@ export default function AiBomPage({ userId }: { userId: string }) {
                             {copiedId === `job-${activeJob.id}` ? <Check className="h-4 w-4 text-emerald-600" /> : <Copy className="h-4 w-4" />}
                             {copiedId === `job-${activeJob.id}` ? '已复制 JSON' : '复制 JSON'}
                           </button>
+                          <button type="button" className={secondaryBtn} onClick={() => downloadBomJson(activeJob.title, buildSingleBomJsonPayload(activeJob))}>下载 JSON</button>
                           <button
                             type="button"
                             onClick={() => handleExportSingleCsv(activeJob.title, activeJob.result!)}
@@ -1967,6 +1995,7 @@ export default function AiBomPage({ userId }: { userId: string }) {
 
                   {activeJob.result && (
                     <div className="space-y-4">
+                      <BomReviewStatus result={activeJob.result} />
                       <AuditAndQuestions
                         summary={activeJob.result.audit.summary}
                         questions={activeJob.result.questions}
@@ -2187,11 +2216,11 @@ export default function AiBomPage({ userId }: { userId: string }) {
                         <select
                           disabled={projectLocked}
                           value={projectOptions.analysisDepth}
-                          onChange={event => setProjectOptions(prev => ({ ...prev, analysisDepth: event.target.value as AiQuoteDepth }))}
+                          onChange={event => setProjectOptions(prev => ({ ...prev, analysisDepth: event.target.value as AiBomDepth }))}
                           className={fieldCls}
                         >
-                          {(Object.keys(AI_QUOTE_DEPTH_LABELS) as AiQuoteDepth[]).map(key => (
-                            <option key={key} value={key}>{AI_QUOTE_DEPTH_LABELS[key]}</option>
+                          {(Object.keys(AI_BOM_DEPTH_LABELS) as AiBomDepth[]).map(key => (
+                            <option key={key} value={key}>{AI_BOM_DEPTH_LABELS[key]}</option>
                           ))}
                         </select>
                       </label>
@@ -2554,7 +2583,9 @@ export default function AiBomPage({ userId }: { userId: string }) {
                           {' · '}完成 <span className="font-medium tabular-nums text-slate-700">{activeProject.completedCount}/{activeProject.itemCount}</span> 张子图
                           {activeProject.failedCount > 0 ? `（失败 ${activeProject.failedCount} 张）` : ''}
                           {' · '}模型：{activeProject.modelLabel}
-                          {activeProject.criticModelLabel ? ` · 复核：${activeProject.criticModelLabel}` : ''}
+                          {activeProject.summary?.criticCount != null
+                            ? ` · 实际复核 ${activeProject.summary.criticCount} 张，失败 ${activeProject.summary.criticFailureCount ?? 0} 张`
+                            : ' · 复核次数无记录'}
                         </p>
                       </div>
 
@@ -2598,6 +2629,7 @@ export default function AiBomPage({ userId }: { userId: string }) {
                               {copiedId === `project-${activeProject.id}` ? <Check className="h-4 w-4 text-emerald-600" /> : <Copy className="h-4 w-4" />}
                               {copiedId === `project-${activeProject.id}` ? '已复制整套 JSON' : '复制整套 JSON'}
                             </button>
+                            <button type="button" className={secondaryBtn} onClick={() => downloadBomJson(activeProject.name, buildProjectBomJsonPayload(activeProject))}>下载 JSON</button>
                             <button type="button" onClick={() => handleExportProjectCsv(activeProject)} className={primaryBtn}>
                               <Download className="h-4 w-4" />
                               导出汇总 CSV
@@ -2839,6 +2871,7 @@ export default function AiBomPage({ userId }: { userId: string }) {
                                           {copiedId === `child-${item.id}` ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
                                           {copiedId === `child-${item.id}` ? '已复制' : '复制 JSON'}
                                         </button>
+                                        <button type="button" className={compactBtn} onClick={() => downloadBomJson(item.title, buildSingleBomJsonPayload(item))}>下载 JSON</button>
                                         <button
                                           type="button"
                                           onClick={() => handleExportSingleCsv(`${item.partNo}_${item.title}`, item.result!)}
@@ -2858,6 +2891,7 @@ export default function AiBomPage({ userId }: { userId: string }) {
 
                                 {expanded && item.result && (
                                   <div className="space-y-3 border-t border-slate-200 bg-white p-3.5">
+                                    <BomReviewStatus result={item.result} />
                                     <AuditAndQuestions
                                       summary={item.result.audit.summary}
                                       questions={item.result.questions}

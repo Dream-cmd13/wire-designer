@@ -14,7 +14,7 @@ import {
   type AiBomProject,
   type AiBomResult,
 } from '@/lib/aiBom';
-import AiBomPage from '@/pages/AiBomPage';
+import AiBomPage, { BomReviewStatus } from '@/pages/AiBomPage';
 
 vi.mock('@/lib/supabaseClient', () => ({
   supabase: {
@@ -258,6 +258,33 @@ describe('aiBom 导出与契约工具', () => {
     expect(project.items[0]?.result?.bomItems).toHaveLength(2);
   });
 
+  it('嵌套明细、证据和修正记录按字段导出', () => {
+    const project = structuredClone(sampleProject);
+    const child = project.items[0].result!;
+    const extra = { unitPrice: 11, pricing: true, snapshot: { totals: 1 }, sourceUrl: 'hidden' };
+    Object.assign(project.aggregatedBom[0].breakdown[0], extra);
+    Object.assign(child.bomItems[0], extra);
+    Object.assign(child.audit, extra);
+    const before = { netQty: 600, cutQty: 630, ...extra };
+    child.appliedPatches = [{ origin: 'rule', ruleId: 'unit_scale', evidenceId: 'a', fingerprint: 'b',
+      reason: '换算', location: '第1页', targetIndex: 0, before, after: { netQty: .6, cutQty: .63 } }];
+    const exported = JSON.stringify(buildProjectBomJsonPayload(project));
+    expect(exported).not.toMatch(/unitPrice|pricing|snapshot|totals|sourceUrl/);
+    expect(exported).toContain('"cutQty":0.63');
+  });
+
+  it.each([
+    ['auto_passed', '规则直通，未调用反方'], ['completed', '已升级复核'],
+    ['failed', '复核失败'], ['skipped', '快速档未复核'],
+  ] as const)('复核状态 %s', (status, label) => {
+    const executed = status === 'completed' || status === 'failed';
+    render(<BomReviewStatus result={{ ...sampleResult, analysisDepth: 'smart', audit: { ...sampleResult.audit, status },
+      routing: { requestedDepth: 'smart', requestedEffort: 'high', extractionEffort: 'medium',
+        criticEffort: executed ? 'high' : null, criticExecuted: executed, escalationReasons: [], pageQuality: [] } }} />);
+    expect(screen.getByText(label)).toBeTruthy();
+    expect(Boolean(screen.queryByText(/gpt-test/))).toBe(executed);
+  });
+
   it('copyTextToClipboard 在非 HTTPS 环境下可降级到 execCommand', async () => {
     Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
     const execCommand = vi.fn(() => true);
@@ -283,7 +310,7 @@ describe('AiBomPage 页面交互', () => {
       expect(init.method).toBe('POST');
       if (init.body instanceof FormData) {
         expect(init.body.get('channel')).toBe('bom');
-        expect(init.body.get('analysisDepth')).toBe('deep');
+        expect(init.body.get('analysisDepth')).toBe('smart');
         expect(init.body.get('criticModelKey')).toBe('auto');
         expect(init.body.get('notes')).toBe('请核对端子品牌');
         return Response.json(sampleJob, { status: 202 });

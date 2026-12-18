@@ -80,7 +80,7 @@ function getForm() {
 const detail = () => within(screen.getByRole('region', { name: '拆图结果' }));
 
 it('uploads groups in order and resumes a partially failed project, then synchronizes prices and downloads Excel', async () => {
-  const material = { materialKey: 'material-1', materialCode: 'M01', spec: 'XT30', unit: 'PCS', brand: '', customerSupplied: false,
+  const material = { materialKey: 'v2:blue', materialCode: 'M01', colorOrCode: 'BU', spec: 'UL1332 28AWG', unit: 'PCS', brand: '', customerSupplied: false,
     unitPrice: 1, confidence: 'C', sourceChannel: 'AI', partNos: ['0449'], jobIds: ['drawing-1'], orderQty: '200', setNetQty: '1', setCutQty: '1' };
   const first = { ...completed({ id: 'drawing-1' }), partNo: '0449', itemKey: 'P01', itemOrder: 1, qtyPerSet: 2, included: true };
   const second = { ...job({ id: 'drawing-2', status: 'failed', stage: 'failed', error: '模拟失败' }),
@@ -125,10 +125,11 @@ it('uploads groups in order and resumes a partially failed project, then synchro
       case 'retry-project-item':
         expect(payload.jobId).toBe(second.id);
         current = { ...current, revisionCount: 1, status: 'completed', stage: 'completed', failedCount: 0, completedCount: 2,
-          items: [first, { ...second, status: 'completed', stage: 'completed', error: null, result }], summary, hasWorkbook: true, aggregatedBom: [material] };
+          items: [first, { ...second, status: 'completed', stage: 'completed', error: null, result }], summary, hasWorkbook: true, aggregatedBom: [material, { ...material, materialCode: 'M02', colorOrCode: 'WH', materialKey: 'v2:white' }] };
         return Response.json(current, { status: 202 });
       case 'revise-project-prices':
-        expect(payload).toMatchObject({ projectId: 'project-1', expectedRevision: 1, updates: [{ materialKey: 'material-1', unitPrice: 2 }] });
+        expect(payload.updates).toHaveLength(1);
+        expect(payload).toMatchObject({ projectId: 'project-1', expectedRevision: 1, updates: [{ materialKey: 'v2:blue', unitPrice: 2 }] });
         current = { ...current, revisionCount: 2, aggregatedBom: [{ ...material, unitPrice: 2, sourceChannel: '人工修订', confidence: 'A' }] };
         return Response.json(current);
       case 'download-project': return new Response('workbook', { headers: { 'Content-Type': workbookMime } });
@@ -157,7 +158,8 @@ it('uploads groups in order and resumes a partially failed project, then synchro
   await waitFor(() => expect(detail().getByRole<HTMLButtonElement>('button', { name: '下载整套 Excel' }).disabled).toBe(false));
   fireEvent.click(detail().getByRole('button', { name: '整套汇总 BOM' }));
   fireEvent.click(detail().getByRole('button', { name: '同料一键改价' }));
-  fireEvent.change(detail().getByLabelText('XT30 单价'), { target: { value: '2' } });
+  expect(detail().getByLabelText('UL1332 28AWG WH M02 客供')).toBeTruthy();
+  fireEvent.change(detail().getByLabelText('UL1332 28AWG BU M01 单价'), { target: { value: '2' } });
   expect(detail().getByText('影响 1 张子图')).toBeTruthy();
   fireEvent.click(detail().getByRole('button', { name: '保存并同步重算整套 Excel' }));
   await detail().findByText('人工修订 · A');

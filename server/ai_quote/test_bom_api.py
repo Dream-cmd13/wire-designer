@@ -59,7 +59,7 @@ class BomApiTest(TestCase):
             if self.fail_critic:
                 raise pipeline.QuoteError('分析服务暂时异常。', 502)
             return json.dumps({
-                'overallVerdict': 'needs_review', 'summary': '需核对线材',
+                'patches': [], 'overallVerdict': 'needs_review', 'summary': '需核对线材',
                 'findings': [{'severity': 'blocker', 'targetType': 'material', 'targetIndex': 0,
                               'category': '规格', 'issue': '线材规格字迹模糊', 'evidence': '图框 B1',
                               'suggestion': '请核对原图', 'suggestedQty': None}],
@@ -233,6 +233,8 @@ class BomApiTest(TestCase):
         self.assertEqual((row['setNetQty'], row['setCutQty'], row['orderNetQty'], row['orderCutQty']), (0.3, 0.6, 2.1, 4.2))
         self.assertEqual(row['jobIds'], [first['id'], second['id']])
         self.assertEqual(row['itemCount'], 2)
+        self.assertEqual([(b['jobId'], b['sourceIndex']) for b in row['breakdown']],
+                         [(first['id'], 0), (second['id'], 0)])
         self.assertFalse(detail['items'][2]['included'])
         self.assert_pure(detail)
         self.assertEqual(self.action('delete-project', projectId=project).json, {'deleted': True})
@@ -472,7 +474,7 @@ class LoginBomApiTest(BomApiTest):
             ],
         })
         review = bom_extract.BomAuditReview.model_validate({
-            'overallVerdict': 'needs_review', 'summary': '存在越界索引测试',
+            'patches': [], 'overallVerdict': 'needs_review', 'summary': '存在越界索引测试',
             'findings': [{
                 'severity': 'warning', 'targetType': 'material', 'targetIndex': 99, 'category': '规格',
                 'issue': '越界索引测试', 'evidence': '图1', 'suggestion': '核对', 'suggestedQty': None,
@@ -545,10 +547,10 @@ class LoginBomApiTest(BomApiTest):
             ],
         })
         review1 = bom_extract.BomAuditReview.model_validate({
-            'overallVerdict': 'pass', 'summary': '正常', 'findings': [],
+            'patches': [], 'overallVerdict': 'pass', 'summary': '正常', 'findings': [],
         })
         review2 = bom_extract.BomAuditReview.model_validate({
-            'overallVerdict': 'needs_review', 'summary': '线径需核实',
+            'patches': [], 'overallVerdict': 'needs_review', 'summary': '线径需核实',
             'findings': [{
                 'severity': 'warning', 'targetType': 'material', 'targetIndex': 0, 'category': '线径',
                 'issue': '接线表标注1C*12请核实是否12根并线', 'evidence': 'P1 接线表', 'suggestion': '确认根数',
@@ -570,16 +572,21 @@ class LoginBomApiTest(BomApiTest):
             ],
             {'j1': res1, 'j2': res2},
         )
-        by_spec = {row['spec']: row for row in summary['aggregatedBom']}
-        self.assertEqual(len(summary['aggregatedBom']), 6)
-        wire = by_spec['UL1332 28AWG']
-        self.assertEqual(wire['colorOrCode'], '白；蓝；红、黑')
+        rows = summary['aggregatedBom']
+        self.assertEqual(len(rows), 8)
+        by_spec = {row['spec']: row for row in rows if row['spec'] != 'UL1332 28AWG'}
+        wires = [row for row in rows if row['spec'] == 'UL1332 28AWG']
+        self.assertEqual([(w['colorOrCode'], w['setNetQty'], w['setCutQty']) for w in wires],
+                         [('白', .25, .31), ('蓝', .25, .31), ('红、黑', .2, .26)])
+        self.assertEqual(len({w['materialKey'] for w in wires}), 3)
+        for w in wires[:2]:
+            self.assertEqual((w['brand'], w['riskNotes'], w['partNos']), ('未指定', [], ['P460']))
+        wire = wires[2]
         self.assertEqual(wire['brand'], '拓自达')
-        self.assertEqual(wire['setNetQty'], 0.7)
         self.assertEqual(wire['auditStatus'], 'needs_review')
         self.assertEqual(wire['auditSeverity'], 'warning')
-        self.assertEqual(wire['riskNotes'], ['P469：接线表标注1C*12请核实是否12根并线'])
-        self.assertEqual([b['colorOrCode'] for b in wire['breakdown']], ['白', '蓝', '红、黑'])
+        self.assertIn('P469：接线表标注1C*12请核实是否12根并线', wire['riskNotes'])
+        self.assertEqual([b['colorOrCode'] for b in wire['breakdown']], ['红、黑'])
         self.assertEqual(by_spec['黑色热缩套管']['setNetQty'], 4)
         self.assertEqual(by_spec['热缩号码管, 字体按图纸(白底黑字)']['setNetQty'], 3)
         self.assertEqual(by_spec['热缩号码管, 字体按图纸(白底黑字)']['colorOrCode'], '白底黑字(电源J2)；白底黑字(电池)')
