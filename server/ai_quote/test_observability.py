@@ -343,6 +343,22 @@ class ConcurrencyAndCancelTest(BaseObsTest):
             self.assertEqual(usage['input_tokens'], usage['calls'] * (11 if pid == p1 else 31))
             self.assertEqual(usage['calls'], sum(by_job[j]['data'].get('usage', {}).get('calls', 0)
                                                 for j in items[pid]))
+        with store.connection() as db:
+            persisted = {row['id']: json.loads(row['usage_json']) for table in ('ai_quote_projects', 'ai_quote_jobs')
+                         for row in db.execute(f'SELECT id, usage_json FROM {table}')}
+            for event in finished_jobs + finished_projects:
+                ledger = persisted[event.get('job_id') or event['project_id']]
+                self.assertEqual(ledger.get('usage'), event['data'].get('usage'))
+                self.assertEqual(ledger['timings_ms'], event['data']['timings_ms'])
+            db.execute('UPDATE ai_quote_projects SET usage_json=NULL WHERE id=?', (p1,))
+            db.execute('UPDATE ai_quote_jobs SET usage_json=NULL WHERE project_id=?', (p1,))
+            db.execute("UPDATE ai_quote_projects SET usage_json='{}' WHERE id=?", (p2,))
+        store.initialize()
+        store.initialize()
+        with store.connection() as db:
+            for table in ('ai_quote_jobs', 'ai_quote_projects'):
+                for key, raw in db.execute(f'SELECT id,usage_json FROM {table}'):
+                    self.assertEqual(json.loads(raw), {} if key == p2 else persisted[key])
 
     def test_upstream_semaphore_inflight_cap_and_cleanup_on_cancel_and_timeout(self):
         sink = obs.acquire(self.root, True)
@@ -989,7 +1005,7 @@ class DiagCliTest(BaseObsTest):
         path = self.root / 'diag-pricing.json'
         with patch.dict(os.environ):
             os.environ.pop('AI_QUOTE_DIAG_PRICING_JSON', None)
-            path.write_text(json.dumps(config), encoding='utf-8')
+            diag.write_pricing(self.root, config)
             result = diag.estimated_cost(self.root, usage.result())
             self.assertTrue(result['enabled'])
             self.assertFalse(result['partial'])
@@ -1003,7 +1019,9 @@ class DiagCliTest(BaseObsTest):
                                                   cache_creation_input_tokens=5)
             os.environ['AI_QUOTE_DIAG_PRICING_JSON'] = json.dumps(config)
             usage.total['missing_usage_attempts'] = 1
-            result = diag.estimated_cost(self.root, usage.result())
+            self.assertAlmostEqual(diag.estimated_cost(self.root, usage.result())['amount'], 310 / 1_000_000)
+            with tempfile.TemporaryDirectory() as empty:
+                result = diag.estimated_cost(Path(empty), usage.result())
             self.assertAlmostEqual(result['amount'], 500 / 1_000_000)
             self.assertTrue(result['partial'])
             os.environ.pop('AI_QUOTE_DIAG_PRICING_JSON')
@@ -1013,6 +1031,23 @@ class DiagCliTest(BaseObsTest):
                 result = diag.estimated_cost(self.root, usage.result())
                 self.assertFalse(result['enabled'])
                 self.assertNotIn(TOKEN, json.dumps(result))
+
+    def test_atomic_private_price_file_and_validation(self):
+        config = dict(currency='CNY', pricing_version='v1', by_channel=dict(gpt=dict(input_tokens=1, output_tokens=2)))
+        diag.write_pricing(self.root, config)
+        path = self.root / 'diag-pricing.json'
+        if os.name != 'nt':
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        for bad in (dict(config, currency='EUR'), dict(config, by_channel={'gpt': dict(input_tokens=True, output_tokens=1)}),
+                    dict(config, by_channel={'gemini': dict(input_tokens=1, output_tokens=1, cached_tokens=1)})):
+            with self.assertRaises(ValueError):
+                diag.write_pricing(self.root, bad)
+        with patch.object(os, 'replace', side_effect=OSError), self.assertRaises(OSError):
+            diag.write_pricing(self.root, dict(config, currency='USD'))
+        self.assertEqual(diag.read_pricing(self.root), config)
+        path.write_bytes(b' ' * (diag.PRICE_LIMIT + 1))
+        with self.assertRaises(PermissionError):
+            diag.write_pricing(self.root, config)
 
     def test_project_limit_and_reused_project_id(self):
         report = diag.Report(diag.arguments(['summary']))

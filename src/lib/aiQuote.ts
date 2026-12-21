@@ -4,6 +4,52 @@ import { supabase } from './supabaseClient';
 export const AI_QUOTE_MODEL_LABELS = { gemini: 'Gemini', gpt: 'GPT' } as const;
 export type AiQuoteModelKey = keyof typeof AI_QUOTE_MODEL_LABELS;
 
+export interface AiRunUsageCounts {
+  calls?: number;
+  attempts?: number;
+  input_tokens?: number;
+  output_tokens?: number;
+  cached_tokens?: number;
+  reasoning_tokens?: number;
+  cache_read_input_tokens?: number;
+  cache_creation_input_tokens?: number;
+  model_elapsed_ms?: number;
+  missing_usage_attempts?: number;
+}
+
+interface ChannelPrices {
+  input_tokens: number;
+  output_tokens: number;
+}
+export interface AiModelPricingConfig {
+  currency: 'CNY' | 'USD';
+  pricing_version: string;
+  by_channel: {
+    gemini?: ChannelPrices & { cache_read_input_tokens?: number; cache_creation_input_tokens?: number };
+    gpt?: ChannelPrices & { cached_tokens?: number; reasoning_tokens?: number };
+  };
+}
+export interface AiModelPricingResponse {
+  pricing: AiModelPricingConfig | null;
+  canEdit: boolean;
+  defaults?: AiModelPricingConfig;
+}
+export interface AiRunEstimatedCost {
+  enabled: boolean;
+  currency: AiModelPricingConfig['currency'] | null;
+  pricing_version: string | null;
+  amount: number | null;
+  by_channel: Partial<Record<AiQuoteModelKey, number | null>>;
+  partial: boolean;
+}
+export interface AiRunMetrics {
+  wallMs: number | null;
+  usage: AiRunUsageCounts | null;
+  byChannel: Partial<Record<AiQuoteModelKey, AiRunUsageCounts>>;
+  usagePartial: boolean;
+  estimatedCost: AiRunEstimatedCost | null;
+}
+
 export const AI_QUOTE_REASONING_EFFORT_LABELS = {
   none: '关闭 (none)',
   minimal: '极简 (minimal)',
@@ -69,6 +115,7 @@ export interface AiQuoteJobSummary {
 }
 
 export interface AiQuoteJobDetail extends AiQuoteJobSummary {
+  runMetrics?: AiRunMetrics | null;
   notes: string;
   error: string | null;
   result: AiQuoteResult | null;
@@ -250,6 +297,16 @@ async function readQuoteJson<T>(response: Response, key: keyof T, isValid: (valu
 
 const isJobId = (value: unknown) => typeof value === 'string' && value.length > 0;
 
+export async function getAiModelPricing(userId: string, signal?: AbortSignal) {
+  const response = await postJsonAction(userId, { action: 'get-model-pricing' }, signal);
+  return readQuoteJson<AiModelPricingResponse>(response, 'canEdit', value => typeof value === 'boolean');
+}
+
+export async function saveAiModelPricing(userId: string, pricing: AiModelPricingConfig, signal?: AbortSignal) {
+  const response = await postJsonAction(userId, { action: 'save-model-pricing', pricing }, signal);
+  return readQuoteJson<AiModelPricingResponse>(response, 'canEdit', value => value === true);
+}
+
 export async function submitAiQuoteJob(userId: string, form: FormData, signal?: AbortSignal) {
   const response = await requestQuote(userId, { method: 'POST', body: form, signal });
   return readQuoteJson<AiQuoteJobDetail>(response, 'id', isJobId);
@@ -348,6 +405,7 @@ export interface ProjectSummary {
   items: { jobId: string; orderQuantity: number; materialCost: string; laborCost: string; unitPrice: string | null; totalPrice: string | null }[];
 }
 export interface QuoteProject extends ProjectOptions {
+  runMetrics?: AiRunMetrics | null;
   id: string;
   status: ProjectStatus;
   stage: string;
@@ -366,7 +424,9 @@ export interface QuoteProject extends ProjectOptions {
   summary: ProjectSummary | null;
   aggregatedBom: ProjectMaterial[];
 }
-export type QuoteProjectHistory = Omit<QuoteProject, 'items' | 'summary' | 'aggregatedBom' | 'notes'>;
+export type AiQuoteProject = QuoteProject;
+export type AiQuoteProjectItem = ProjectItem;
+export type QuoteProjectHistory = Omit<QuoteProject, 'items' | 'summary' | 'aggregatedBom' | 'notes' | 'runMetrics'>;
 export interface ProjectRevision {
   expectedRevision: number;
   quantityMode?: QuantityMode;

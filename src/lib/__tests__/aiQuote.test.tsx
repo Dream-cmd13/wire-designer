@@ -79,6 +79,52 @@ function getForm() {
 
 const detail = () => within(screen.getByRole('region', { name: '拆图结果' }));
 
+it('管理员保存单价后重新读取当前报价的费用', async () => {
+  const prevShowModal = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, 'showModal');
+  const prevClose = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, 'close');
+  Object.defineProperty(HTMLDialogElement.prototype, 'showModal', {
+    configurable: true,
+    value(this: HTMLDialogElement) { this.setAttribute('open', ''); },
+  });
+  Object.defineProperty(HTMLDialogElement.prototype, 'close', {
+    configurable: true,
+    value(this: HTMLDialogElement) { this.removeAttribute('open'); },
+  });
+  try {
+    let saved = false;
+    mockApi(query => {
+      switch (query.get('action')) {
+        case 'list': return Response.json({ jobs: [completed()] });
+        case 'get-model-pricing': return Response.json({ canEdit: true, pricing: {
+          currency: 'CNY', pricing_version: 'v1', by_channel: { gemini: { input_tokens: 1, output_tokens: 2 } },
+        } });
+        case 'save-model-pricing':
+          saved = true;
+          return Response.json({ canEdit: true });
+        case 'get': return Response.json(completed({ runMetrics: {
+          wallMs: 1100, usage: { input_tokens: 1000 }, usagePartial: false, byChannel: {},
+          estimatedCost: { enabled: true, currency: 'CNY', pricing_version: 'v1', by_channel: {},
+            amount: saved ? 0.004 : 0.001, partial: false },
+        } }));
+        default: throw new Error('未知操作');
+      }
+    });
+    render(<AiQuotePage userId="eng" userRole="admin" />);
+    fireEvent.click(await screen.findByRole('button', { name: /产品 001.*已完成/ }));
+    expect(await screen.findByText('¥0.0010')).toBeTruthy();
+    fireEvent.click(screen.getByText('单价设置'));
+    const gemini = within(await screen.findByRole('group', { name: 'Gemini' }));
+    fireEvent.change(gemini.getByLabelText('输入'), { target: { value: '4' } });
+    fireEvent.click(screen.getByText('保存'));
+    expect(await screen.findByText('¥0.0040')).toBeTruthy();
+  } finally {
+    if (prevShowModal) Object.defineProperty(HTMLDialogElement.prototype, 'showModal', prevShowModal);
+    else delete (HTMLDialogElement.prototype as Partial<HTMLDialogElement>).showModal;
+    if (prevClose) Object.defineProperty(HTMLDialogElement.prototype, 'close', prevClose);
+    else delete (HTMLDialogElement.prototype as Partial<HTMLDialogElement>).close;
+  }
+});
+
 it('uploads groups in order and resumes a partially failed project, then synchronizes prices and downloads Excel', async () => {
   const material = { materialKey: 'v2:blue', materialCode: 'M01', colorOrCode: 'BU', spec: 'UL1332 28AWG', unit: 'PCS', brand: '', customerSupplied: false,
     unitPrice: 1, confidence: 'C', sourceChannel: 'AI', partNos: ['0449'], jobIds: ['drawing-1'], orderQty: '200', setNetQty: '1', setCutQty: '1' };

@@ -4,6 +4,8 @@ import io
 import json
 import os
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import BoundedSemaphore, Event
@@ -232,6 +234,45 @@ class QuoteTest(TestCase):
             'itemOrder': str(index), 'partNo': f'04{48+index}', **data,
         })
 
+    def test_model_pricing_roles_and_live_quote_cost_match_diag(self):
+        os.environ.pop('AI_QUOTE_DIAG_PRICING_JSON', None)
+        get = dict(action='get-model-pricing')
+        pricing = dict(currency='CNY', pricing_version='v1', by_channel={
+            'gpt': dict(input_tokens=10, output_tokens=20, cached_tokens=2, reasoning_tokens=25)})
+        save = dict(action='save-model-pricing', pricing=pricing)
+        self.assertEqual(self.request(action=get['action']).status_code, 400)
+        self.assertEqual(self.post_json(get, extra='x').status_code, 400)
+        self.assertEqual(self.post_json(get, token='expired').status_code, 401)
+        self.role = 'sales'
+        self.assertEqual(self.post_json(get).status_code, 403)
+        self.role = 'engineer'
+        response = self.post_json(get).json
+        self.assertEqual((response['canEdit'], response['pricing'], response['defaults']['currency']),
+                         (False, None, 'CNY'))
+        self.assertEqual(self.post_json(save).status_code, 403)
+        self.assertFalse((self.directory / 'diag-pricing.json').exists())
+        events = self.model_events('gpt')
+        events[-1]['response']['usage'] = dict(input_tokens=120, output_tokens=30,
+                                              input_tokens_details=dict(cached_tokens=20),
+                                              output_tokens_details=dict(reasoning_tokens=5))
+        with patch.object(self, 'model_events', return_value=events):
+            detail = self.complete().json
+        self.assertFalse(detail['runMetrics']['estimatedCost']['enabled'])
+        self.role = 'admin'
+        self.assertTrue(self.post_json(get).json['canEdit'])
+        self.assertEqual(self.post_json(dict(save, pricing=dict(pricing, extra=True))).status_code, 400)
+        self.assertEqual(self.post_json(save).json, dict(pricing=pricing, canEdit=True))
+        self.role = 'engineer'
+        self.assertEqual(self.post_json(get).json['pricing'], pricing)
+        metrics = self.post_json(dict(action='get', jobId=detail['id'])).json['runMetrics']
+        self.assertEqual(metrics['usage']['input_tokens'], 120)
+        self.assertEqual(metrics['byChannel']['gpt']['cached_tokens'], 20)
+        self.assertAlmostEqual(metrics['estimatedCost']['amount'], 1665 / 1_000_000)
+        self.store.sink.flush()
+        report = subprocess.check_output([sys.executable, '-B', '-m', 'server.ai_quote.diag', 'summary',
+                                          '--data-dir', str(self.directory)])
+        self.assertEqual(json.loads(report)['result']['estimated_cost'], metrics['estimatedCost'])
+
     def test_project_combined_demand_revisions_and_workbook(self):
         self.result['bomItems'] = [
             {**self.result['bomItems'][0], 'spec': spec, 'unit': 'PCS', 'netQty': qty, 'cutQty': qty, 'unitPrice': 1}
@@ -259,6 +300,8 @@ class QuoteTest(TestCase):
         self.assertEqual([row['orderDemand'] for row in search.call_args.args[0]], [1600, 3200])
         current = self.project_action('get-project', project_id).json
         self.assertEqual(current['status'], 'completed', current['error'])
+        self.assertGreaterEqual(current['runMetrics']['wallMs'], 0)
+        self.assertTrue(all(item['runMetrics']['usage']['calls'] for item in current['items']))
         self.assertEqual(self.post_json({'action': 'list'}).json['jobs'], [])
         self.assertEqual([float(row['orderQty']) for row in current['aggregatedBom']], [1600, 3200])
 

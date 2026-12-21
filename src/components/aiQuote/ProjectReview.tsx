@@ -12,7 +12,8 @@ const money = (value: string | null | undefined) => value == null ? '待核价' 
 const retryable = (item: ProjectItem) => item.status === 'failed' || item.status === 'cancelled';
 
 export function ProjectReview({ project, busy, wide, toggleWide, onRetry, onCancel, onRebuild, onStart,
-  onDownload, onRevise, onRemove, renderItem }: {
+  onDownload, onRevise, onRemove, renderItem, runSummary }: {
+  runSummary?: ReactNode;
   project: QuoteProject; busy: boolean; wide: boolean; toggleWide: () => void;
   onRetry: (jobId?: string) => void; onCancel: () => void; onRebuild: () => void; onStart: () => void;
   onDownload: () => void; onRevise: (revision: ProjectRevision) => void; onRemove: (id: string) => void;
@@ -41,6 +42,7 @@ export function ProjectReview({ project, busy, wide, toggleWide, onRetry, onCanc
       <button type="button" className={projectButton} disabled={busy || !project.hasWorkbook} onClick={onDownload}>下载整套 Excel</button>
     </div>
     <div className="space-y-4 p-4">
+      {runSummary}
       <div className="flex flex-wrap items-center gap-2 text-sm">
         <span>{PROJECT_STATUS_LABELS[project.status]} · {stages[project.stage] ?? project.stage}</span>
         <progress aria-label="项目总进度" value={finishedCount} max={project.itemCount || 1} />

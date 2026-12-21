@@ -691,10 +691,10 @@ export default function App() {
     }
 
     if (route.id === 'ai-quote' && currentUser && !restricted) {
-      return <AiQuotePage key={currentUser.id} userId={currentUser.id} />;
+      return <AiQuotePage key={currentUser.id} userId={currentUser.id} userRole={currentUser.role} />;
     }
     if (route.id === 'ai-bom' && currentUser && !restricted) {
-      return <AiBomPage key={currentUser.id} userId={currentUser.id} />;
+      return <AiBomPage key={currentUser.id} userId={currentUser.id} userRole={currentUser.role} />;
     }
 
     if (route.id === 'auto-quote') {

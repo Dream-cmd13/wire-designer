@@ -156,6 +156,8 @@ class BomApiTest(TestCase):
         self.assertEqual(job['result']['bomItems'][0]['auditSeverity'], 'blocker')
         self.assertTrue(job['result']['questions'])
         self.assert_pure(job)
+        bom_extract.assert_pure(job)
+        self.assertNotIn('runMetrics', json.dumps(job))
         self.assertFalse(list(self.store.pending.iterdir()))
         self.assertFalse(list(self.store.pages.iterdir()))
         self.assertFalse(list(self.store.workbooks.iterdir()))
@@ -237,6 +239,8 @@ class BomApiTest(TestCase):
                          [(first['id'], 0), (second['id'], 0)])
         self.assertFalse(detail['items'][2]['included'])
         self.assert_pure(detail)
+        bom_extract.assert_pure(detail)
+        self.assertNotIn('runMetrics', json.dumps(detail))
         self.assertEqual(self.action('delete-project', projectId=project).json, {'deleted': True})
         self.assertFalse(list(self.store.pages.iterdir()))
 
@@ -317,8 +321,14 @@ class BomApiTest(TestCase):
             connection.execute("UPDATE ai_quote_jobs SET job_kind='quote' WHERE id=?", (item['id'],))
             connection.execute('ALTER TABLE ai_quote_jobs DROP COLUMN job_kind')
             connection.execute('ALTER TABLE ai_quote_projects DROP COLUMN job_kind')
+            for table in ('ai_quote_jobs', 'ai_quote_projects'):
+                connection.execute(f'ALTER TABLE {table} DROP COLUMN usage_json')
         reset_store()
         self.store = JobStore(self.path)
+        self.store.initialize()
+        with self.store.connection() as connection:
+            for table in ('ai_quote_jobs', 'ai_quote_projects'):
+                self.assertEqual(connection.execute(f'SELECT usage_json FROM {table}').fetchall()[0][0], None)
         reset_store(self.store)
         self.assertEqual(self.action('get-project', projectId=project).status_code, 404)
         self.assertEqual(self.action('delete-project', projectId=project).status_code, 404)
@@ -397,6 +407,10 @@ class LoginBomApiTest(BomApiTest):
         detail = self.login_action('get-job', jobId=response.json['id'])
         self.assertEqual(detail.status_code, 200, detail.json)
         self.assertEqual(detail.json['result']['bomItems'][0]['category'], '线材')
+        self.assertGreaterEqual(detail.json['runMetrics']['wallMs'], 0)
+        bom_extract.assert_pure(detail.json['result'])
+        self.assertEqual(self.client.post(self.ROUTE, json={'action': 'save-model-pricing'},
+                                          headers=self.login_headers).status_code, 403)
         self.assertEqual(self.settings_reads, 0)
 
     def test_login_project_supports_full_bom_lifecycle(self):
@@ -415,6 +429,13 @@ class LoginBomApiTest(BomApiTest):
         self.assertEqual(project.status_code, 200, project.json)
         self.assertEqual(project.json['status'], 'completed')
         self.assertEqual(project.json['summary']['aggregatedBom'][0]['partNos'], ['X01'])
+        self.assertGreaterEqual(project.json['runMetrics']['wallMs'], 0)
+        self.assertGreaterEqual(project.json['items'][0]['runMetrics']['wallMs'], 0)
+        bom_extract.assert_pure(project.json['summary'])
+        bom_extract.assert_pure(project.json['items'][0]['result'])
+        with self.store.connection() as db:
+            self.assertNotIn('runMetrics', db.execute('SELECT summary_json FROM ai_quote_projects').fetchone()[0])
+            self.assertNotIn('runMetrics', db.execute('SELECT result_json FROM ai_quote_jobs').fetchone()[0])
         self.assertEqual(self.settings_reads, 0)
 
     def test_login_bom_isolated_from_quote_and_internal_jobs(self):

@@ -12,8 +12,8 @@ from flask import Flask, request, send_file, g, has_request_context
 from werkzeug.exceptions import RequestEntityTooLarge
 
 from . import observability as obs
-from . import bom_extract, catalog_match, pipeline
-from .jobs import BOM_FAILURE_ERROR, FAILURE_ERROR, STANDARD_NAMES, JobStore
+from . import bom_extract, catalog_match, diag, pipeline
+from .jobs import BOM_FAILURE_ERROR, FAILURE_ERROR, STANDARD_NAMES, JobStore, build_run_metrics
 
 
 class QuoteApp(Flask):
@@ -58,6 +58,7 @@ def record_exception(error):
 @app.before_request
 def begin_request():
     g.started = obs.clock()
+    g.verified_role = 'engineer'
     g.route = {'quote': 'public', 'internal_bom': 'internal'}.get(request.endpoint, 'unmatched')
     internal = g.route == 'internal'
     g.observation = obs.update(sink=obs.safe(output), request_id=obs.new_id(), job_id=None,
@@ -154,9 +155,12 @@ def read_actor(authorization, include_settings=False):
                     auth_failure(step, 401, 'auth_role', attempt=attempt+1, upstream=upstream, start=start)
                     return None, None, (LOGIN_EXPIRED, 401)
                 role.raise_for_status()
-                if role.json() not in ('engineer', 'admin'):
+                role_value = role.json()
+                if role_value not in ('engineer', 'admin'):
                     auth_failure(step, 403, 'auth_role_denied', attempt=attempt+1, upstream=upstream, start=start)
                     return None, None, ({'error': '仅管理员和工程师可以拆图报价。'}, 403)
+                if has_request_context():
+                    g.verified_role = role_value
                 identify(user_id)
                 settings = None
                 if include_settings:
@@ -227,6 +231,53 @@ def no_store(response):
 @app.errorhandler(RequestEntityTooLarge)
 def too_large(_error):
     return {'error': '请将文件总大小控制在 20 MB 内，最多 5 份。'}, 413
+
+
+PRICING_ACTIONS = {'get-model-pricing', 'save-model-pricing'}
+
+
+def model_pricing(action, body):
+    editable = g.verified_role == 'admin'
+    if action == 'save-model-pricing' and not editable:
+        return {'error': '仅管理员可修改模型单价配置。'}, 403
+    root = get_store().directory
+    if action == 'get-model-pricing':
+        if body.keys() != {'action'}:
+            return {'error': '模型单价查询参数无效。'}, 400
+        return dict(pricing=obs.safe(lambda: diag.read_pricing(root)), canEdit=editable,
+                    defaults=dict(currency='CNY', pricing_version='v1', by_channel={}))
+    try:
+        if body.keys() != {'action', 'pricing'}:
+            raise ValueError
+        return dict(pricing=diag.write_pricing(root, body['pricing']), canEdit=True)
+    except ValueError:
+        return {'error': '模型单价格式无效，请检查币种、版本及各通道单价。'}, 400
+    except OSError:
+        return {'error': '无法保存模型单价，请检查配置文件和目录权限。'}, 503
+
+
+def with_run_metrics(user_id, detail):
+    # Only decorate public detail responses after BOM purity checks and ownership checks.
+    if not isinstance(detail, dict) or 'id' not in detail or user_id.startswith('internal:'):
+        return detail
+    store = get_store()
+    pricing = obs.safe(lambda: diag.read_pricing(store.directory))
+    fields = 'id,usage_json,started_at,finished_at'
+    with store.connection() as connection:
+        def metrics(row):
+            return obs.safe(lambda: build_run_metrics(row, pricing))
+
+        table = 'ai_quote_projects' if 'items' in detail else 'ai_quote_jobs'
+        row = connection.execute(f'SELECT {fields} FROM {table} WHERE id=? AND user_id=?',
+                                 (detail['id'], user_id)).fetchone()
+        detail['runMetrics'] = metrics(row)
+        if 'items' in detail:
+            rows = connection.execute(f'SELECT {fields} FROM ai_quote_jobs WHERE project_id=? AND user_id=?',
+                                      (detail['id'], user_id))
+            children = {item['id']: metrics(item) for item in rows}
+            for item in detail['items']:
+                item['runMetrics'] = children.get(item['id'])
+    return detail
 
 
 PROJECT_ACTIONS = {
@@ -344,6 +395,10 @@ def quote():
     is_user_bom_action = action in USER_BOM_ACTIONS or (
         isinstance(body.get('action'), str) and body['action'] in USER_BOM_ACTIONS
     )
+    if action in PRICING_ACTIONS:
+        if request.method != 'POST' or request.query_string or not request.is_json:
+            return {'error': '模型单价操作仅支持无查询参数的 JSON POST。'}, 400
+        set_action(action)
     if is_user_bom_action or user_bom_upload:
         obs.update(job_kind='bom')
         set_action(('upload-project-item' if project_upload else 'create') if user_bom_upload else
@@ -374,11 +429,18 @@ def quote():
         return error
 
     identify(user_id)
+    if action in PRICING_ACTIONS:
+        if user_id.startswith('internal:'):
+            return LOGIN_EXPIRED, 401
+        return model_pricing(action, body)
     if is_project_action or project_upload:
         try:
             if project_upload:
                 return submit_project_item(user_id)
-            return project_action(get_store(), user_id, action, body)
+            result = project_action(get_store(), user_id, action, body)
+            if action in ('get-project', 'revise-project-prices', 'rebuild-project-workbook', 'cancel-project'):
+                return with_run_metrics(user_id, result)
+            return result
         except pipeline.QuoteError as error:
             if code := obs.code_of(error, None):
                 obs.mark(code)
@@ -428,11 +490,11 @@ def quote():
         if download is not None:
             return {'error': '不支持的下载类型。'}, 400
         job = store.get(user_id, job_id)
-        return job if job else (NOT_FOUND, 404)
+        return with_run_metrics(user_id, job) if job else (NOT_FOUND, 404)
     if request.method == 'POST':
         if action == 'get':
             job = store.get(user_id, job_id)
-            return job if job else (NOT_FOUND, 404)
+            return with_run_metrics(user_id, job) if job else (NOT_FOUND, 404)
         if action == 'download':
             workbook = store.read_workbook(user_id, job_id)
             if not workbook:
@@ -443,7 +505,7 @@ def quote():
         if action == 'revise':
             try:
                 revision_payload = {k: v for k, v in body.items() if k not in ('action', 'jobId')} if isinstance(payload, dict) else payload
-                return store.revise(user_id, job_id, revision_payload, fallback_settings)
+                return with_run_metrics(user_id, store.revise(user_id, job_id, revision_payload, fallback_settings))
             except pipeline.QuoteError as error:
                 if code := obs.code_of(error, None):
                     obs.mark(code)
@@ -454,7 +516,7 @@ def quote():
                 return {'error': FAILURE_ERROR}, 500
         if action == 'cancel':
             job = store.cancel(user_id, job_id)
-            return job if job else (NOT_FOUND, 404)
+            return with_run_metrics(user_id, job) if job else (NOT_FOUND, 404)
         if action != 'delete':
             return {'error': '不支持的任务操作。'}, 400
     status = store.delete(user_id, job_id)
@@ -551,7 +613,10 @@ def user_bom(upload, action, body):
         identify(user_id)
         if upload:
             return internal_bom_upload(user_id, allow_channel_field=True)
-        return internal_bom_action(user_id, {**body, 'action': action.removeprefix('bom-')})
+        result = internal_bom_action(user_id, {**body, 'action': action.removeprefix('bom-')})
+        if action in ('bom-get-job', 'bom-revise-job', 'bom-cancel-job', 'bom-get-project', 'bom-cancel-project'):
+            return with_run_metrics(user_id, result)
+        return result
     except pipeline.QuoteError as error:
         if code := obs.code_of(error, None):
             obs.mark(code)

@@ -21,7 +21,7 @@ from uuid import uuid4
 
 from pydantic import Field, ValidationError
 
-from . import observability as obs
+from . import diag, observability as obs
 from . import bom_extract, bom_cache, pipeline, web_search, bom_rules, pdf_extract, material_identity
 
 logger = logging.getLogger(__name__)
@@ -54,6 +54,32 @@ def data_directory():
     if preferred and os.name != 'nt':
         preferred = preferred.split(':', 1)[0]
     return Path(preferred) if preferred else Path(__file__).resolve().parent / '.data'
+
+
+def read_usage_ledger(row):
+    raw = row['usage_json']
+    ledger = obs.safe(lambda: json.loads(raw)) if raw else None
+    if isinstance(ledger, dict):
+        return {key: ledger[key] for key in ('timings_ms', *obs.LEDGERS, 'usage_partial')
+                if key in ledger and obs.valid('', key, ledger[key])}
+    return {}
+
+
+def build_run_metrics(row, pricing):
+    ledger = read_usage_ledger(row)
+    wall = ledger.get('timings_ms', {}).get('total')
+    if wall is None and row['started_at'] and row['finished_at']:
+        wall = obs.safe(lambda: max(0, round((datetime.fromisoformat(row['finished_at']) -
+                                              datetime.fromisoformat(row['started_at'])).total_seconds() * 1000)))
+    usage = ledger.get('usage')
+    if wall is None and not usage:
+        return None
+    channels = {name: ledger[name + '_usage'] for name in sorted(obs.CHANNELS) if name + '_usage' in ledger}
+    partial = bool(ledger.get('usage_partial') or usage and (
+        usage.get('missing_usage_attempts') or any(
+            usage.get(k, 0) != sum(c.get(k, 0) for c in channels.values()) for k in obs.TOKEN_KEYS)))
+    cost = diag.estimate_usage_cost(pricing, dict(by_channel=channels, usage_partial=partial)) if usage else None
+    return dict(wallMs=wall, usage=usage, byChannel=channels, usagePartial=partial, estimatedCost=cost)
 
 
 def serialize(row, detail=False):
@@ -348,8 +374,29 @@ class JobStore:
 
         return pool.map(invoke, range(len(queued)), queued)
 
-    def terminal(self, *args, **kwargs):
-        obs.safe(lambda: self.work.finish(*args, **kwargs))
+    def terminal(self, key, status, *, project=False, **kwargs):
+        def persist():
+            ledger = self.work.finish(key, status, project=project, **kwargs)
+            if ledger:
+                table = 'ai_quote_projects' if project else 'ai_quote_jobs'
+                with self.connection() as connection:
+                    connection.execute(f'UPDATE {table} SET usage_json=? WHERE id=? AND status=? AND usage_json IS NULL',
+                                       (json_data(ledger), key, status))
+        obs.safe(persist)
+
+    def backfill_usage(self):
+        eligible = "usage_json IS NULL AND status NOT IN ('draft','queued','running')"
+        tables = ('ai_quote_jobs', 'ai_quote_projects')
+        with self.connection() as connection:
+            targets = [{row[0] for row in connection.execute(f'SELECT id FROM {table} WHERE {eligible}')}
+                       for table in tables]
+        if not any(targets):
+            return
+        ledgers = diag.extract_historical_ledgers(self.directory, *targets)
+        with self.connection() as connection:
+            for table, rows in zip(tables, ledgers):
+                connection.executemany(f'UPDATE {table} SET usage_json=? WHERE id=? AND {eligible}',
+                                       ((json_data(value), key) for key, value in rows.items()))
 
     def initialize(self):
         self.workbooks = self.directory / 'workbooks'
@@ -399,6 +446,7 @@ class JobStore:
                 ('item_order', 'INTEGER NOT NULL DEFAULT 0'), ('qty_per_set', 'INTEGER NOT NULL DEFAULT 1'),
                 ('included', 'INTEGER NOT NULL DEFAULT 1'), ('client_item_id', 'TEXT'),
                 ('job_kind', "TEXT NOT NULL DEFAULT 'quote'"),
+                ('usage_json', 'TEXT'),
             ):
                 if name not in columns:
                     connection.execute(f'ALTER TABLE ai_quote_jobs ADD COLUMN {name} {definition}')
@@ -418,6 +466,8 @@ class JobStore:
             project_columns = {row['name'] for row in connection.execute('PRAGMA table_info(ai_quote_projects)')}
             if 'job_kind' not in project_columns:
                 connection.execute("ALTER TABLE ai_quote_projects ADD COLUMN job_kind TEXT NOT NULL DEFAULT 'quote'")
+            if 'usage_json' not in project_columns:
+                connection.execute('ALTER TABLE ai_quote_projects ADD COLUMN usage_json TEXT')
             connection.execute('CREATE INDEX IF NOT EXISTS idx_ai_quote_projects_user_created ON ai_quote_projects(user_id, created_at DESC)')
             connection.execute('CREATE INDEX IF NOT EXISTS idx_ai_quote_jobs_project_order ON ai_quote_jobs(project_id, item_order)')
             connection.execute("""
@@ -509,6 +559,7 @@ class JobStore:
                 self.remove_file(path.with_suffix('.tmp'))
         for user_id in {row['user_id'] for row in recovered if row['project_id'] is None and row['job_kind'] == 'quote'}:
             self.prune(user_id)
+        obs.safe(self.backfill_usage)
 
     def job_lock(self, job_id):
         return measured_lock(self.job_locks[hash(job_id) % len(self.job_locks)])
@@ -810,12 +861,12 @@ class JobStore:
                 timestamp = now()
                 connection.execute("""
                     UPDATE ai_quote_projects SET status='queued',stage='queued',error=NULL,finished_at=NULL,
-                        settings_json=?,updated_at=?, started_at=NULL, workbook_name=NULL, summary_json=NULL,
+                        settings_json=?,updated_at=?, started_at=NULL, workbook_name=NULL, summary_json=NULL, usage_json=NULL,
                         failed_count=failed_count-? WHERE id=? AND job_kind=?
                 """, (settings_json, timestamp, sum(row['status'] == 'failed' for row in selected), project_id, kind))
                 connection.executemany("""
                     UPDATE ai_quote_jobs SET status='queued',stage='queued',reasoning_effort=?,error=NULL,
-                        result_json=NULL,failed_stage=NULL,started_at=NULL,finished_at=NULL,updated_at=?
+                        result_json=NULL,usage_json=NULL,failed_stage=NULL,started_at=NULL,finished_at=NULL,updated_at=?
                     WHERE id=? AND job_kind=?
                 """, [(effort, timestamp, item['id'], kind) for item in selected])
                 if bom:

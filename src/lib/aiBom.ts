@@ -1,6 +1,6 @@
 import { aiRequestError } from './aiRequestError';
 import { supabase } from '@/lib/supabaseClient';
-import type { AiQuoteJobStage, AiQuoteJobStatus, AiQuoteMaterialUnit, AiQuoteReasoningEffort, ProjectStatus } from './aiQuote';
+import type { AiQuoteJobStage, AiQuoteJobStatus, AiQuoteMaterialUnit, AiQuoteReasoningEffort, AiRunMetrics, ProjectStatus } from './aiQuote';
 
 export const AI_BOM_DEPTH_LABELS = { smart: '智能分级', deep: '深度复核', fast: '标准快速' } as const;
 export type AiBomDepth = keyof typeof AI_BOM_DEPTH_LABELS;
@@ -117,6 +117,7 @@ export interface AiBomJobSummary extends Omit<AiBomModelOptions, 'criticModelKey
 }
 
 export interface AiBomJobDetail extends AiBomJobSummary {
+  runMetrics?: AiRunMetrics | null;
   notes: string;
   error: string | null;
   result: AiBomResult | null;
@@ -200,6 +201,7 @@ export interface AiBomProjectHistory extends Omit<AiBomProjectOptions, 'notes' |
 }
 
 export interface AiBomProject extends AiBomProjectHistory {
+  runMetrics?: AiRunMetrics | null;
   notes: string;
   items: AiBomProjectItem[];
   summary: AiBomProjectSummary | null;

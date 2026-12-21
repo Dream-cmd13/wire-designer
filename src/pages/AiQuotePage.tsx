@@ -1,6 +1,7 @@
 import { ProjectBatchPanel, type ProjectBatchImport } from '@/components/aiQuote/ProjectBatchPanel';
 import { ProjectReview } from '@/components/aiQuote/ProjectReview';
-import { useCallback, useEffect, useRef, useState, type RefObject, type SubmitEvent } from 'react';
+import { RunCostSummaryBar } from '@/components/ai/RunCostSummaryBar';
+import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject, type SubmitEvent } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -313,7 +314,8 @@ function EvidenceBoard({ summary }: { summary: AiQuoteEvidenceSummary }) {
   </section>;
 }
 
-function Review({ job, result, currentTime, downloading, onDownload, userId, onRevised, sidebarCollapsed, onToggleSidebar, onSetSidebarCollapsed, allowRevision = true, quantityLocked = false }: {
+function Review({ job, result, currentTime, downloading, onDownload, userId, onRevised, sidebarCollapsed, onToggleSidebar, onSetSidebarCollapsed, allowRevision = true, quantityLocked = false, runSummary }: {
+  runSummary?: ReactNode;
   allowRevision?: boolean; quantityLocked?: boolean;
   job: AiQuoteJobSummary; result: AiQuoteResult; currentTime: number; downloading: boolean; onDownload: () => void;
   userId: string; onRevised: (next: AiQuoteJobDetail) => void;
@@ -418,6 +420,7 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
           </button>
         </div>
       </div>
+      {runSummary}
       <div className="mt-3 flex flex-wrap items-center gap-1.5" role="tablist" aria-label="复核内容分区">
         {tabs.map(tab => {
           const active = activeFilter === tab.id;
@@ -1487,11 +1490,14 @@ function ExtendedRatesDrawer({ userId, onClose }: { userId: string; onClose: () 
   </div>;
 }
 
-export default function AiQuotePage({ userId }: { userId: string }) {
-  return <QuoteWorkspace key={userId} userId={userId} />;
+type PageProps = { userId: string; userRole?: string };
+
+export default function AiQuotePage(props: PageProps) {
+  return <QuoteWorkspace key={props.userId} {...props} />;
 }
 
-function QuoteWorkspace({ userId }: { userId: string }) {
+function QuoteWorkspace({ userId, userRole }: PageProps) {
+  const showMetrics = userRole === 'admin' || userRole === 'engineer';
   const [files, setFiles] = useState<File[]>([]);
   const [dragging, setDragging] = useState(false);
   const [importing, setImporting] = useState(false);
@@ -2093,6 +2099,9 @@ function QuoteWorkspace({ userId }: { userId: string }) {
           {projectId && <button type="button" className={secondary} onClick={() => openProject(projectId)}>刷新项目</button>}
         </div>}
         {activeProject && <ProjectReview key={activeProject.id} project={activeProject} busy={projectBusy}
+          runSummary={showMetrics && !isActiveProject(activeProject) && activeProject.status !== 'draft' &&
+            <RunCostSummaryBar userId={userId} metrics={activeProject.runMetrics} canEditPricing={userRole === 'admin'}
+              onPricingSaved={() => void readProject(activeProject.id)} />}
           wide={effectiveSidebarCollapsed} toggleWide={() => setSidebarCollapsed(value => !value)}
           onCancel={() => performProject('cancel-project')} onStart={() => performProject('start-project')}
           onRetry={jobId => performProject(jobId ? 'retry-project-item' : 'retry-project-failed', { jobId })}
@@ -2101,6 +2110,7 @@ function QuoteWorkspace({ userId }: { userId: string }) {
           onRemove={jobId => performProject('remove-project-item', { jobId })}
           onDownload={() => void mutateProject(signal => downloadQuoteProject(userId, activeProject, signal))}
           renderItem={item => item.result && <Review key={item.id} job={{ ...item, status: 'completed', stage: 'completed' }}
+            runSummary={showMetrics && <RunCostSummaryBar userId={userId} metrics={item.runMetrics} />}
             result={item.result} currentTime={currentTime} userId={userId} sidebarCollapsed={effectiveSidebarCollapsed}
             onToggleSidebar={() => setSidebarCollapsed(value => !value)} onSetSidebarCollapsed={setSidebarCollapsed}
             downloading={projectBusy} allowRevision={!isActiveProject(activeProject)} quantityLocked={activeProject.quantityMode === 'set'}
@@ -2122,6 +2132,8 @@ function QuoteWorkspace({ userId }: { userId: string }) {
         )}
         {selected?.status === 'completed' && currentDetail?.result && (
           <Review key={selected.id} job={selected} result={currentDetail.result} currentTime={currentTime} userId={userId}
+            runSummary={showMetrics && <RunCostSummaryBar userId={userId} metrics={currentDetail.runMetrics}
+              canEditPricing={userRole === 'admin'} onPricingSaved={() => void loadDetail(selected.id)} />}
             sidebarCollapsed={effectiveSidebarCollapsed}
             onToggleSidebar={() => setSidebarCollapsed(prev => !prev)}
             onSetSidebarCollapsed={setSidebarCollapsed}

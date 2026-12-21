@@ -1,4 +1,5 @@
 import { withRequestId } from '@/lib/aiRequestError';
+import { RunCostSummaryBar } from '@/components/ai/RunCostSummaryBar';
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, useTransition, type FormEvent } from 'react';
 import {
   AlertTriangle,
@@ -936,11 +937,14 @@ function RevisionEditor({ draft, change, save, cancel, reload, saving, error }: 
   </fieldset>;
 }
 
-export default function AiBomPage({ userId }: { userId: string }) {
-  return <BomWorkspace key={userId} userId={userId} />;
+type PageProps = { userId: string; userRole?: string };
+
+export default function AiBomPage(props: PageProps) {
+  return <BomWorkspace key={props.userId} {...props} />;
 }
 
-function BomWorkspace({ userId }: { userId: string }) {
+function BomWorkspace({ userId, userRole }: PageProps) {
+  const showMetrics = userRole === 'admin' || userRole === 'engineer';
   const [draft, setDraft] = useState<RevisionDraft | null>(null);
   const [saving, setSaving] = useState(false);
   const [revisionError, setRevisionError] = useState('');
@@ -1525,6 +1529,20 @@ function BomWorkspace({ userId }: { userId: string }) {
     updateDraftGroups([]);
     setProjectError('');
     setProjectNotice('');
+  }
+
+  async function refreshRunMetrics(detail: AiBomJobDetail | AiBomProject) {
+    try {
+      if ('items' in detail) {
+        const latest = await getAiBomProject(userId, detail.id);
+        setActiveProject(current => current === detail ? latest : current);
+      } else {
+        const latest = await getAiBomJob(userId, detail.id);
+        setActiveJob(current => current === detail ? latest : current);
+      }
+    } catch (error) {
+      setActionError('单价已保存，刷新费用失败。' + errorMessage(error));
+    }
   }
 
   async function handleSelectJob(jobId: string) {
@@ -2404,6 +2422,9 @@ function BomWorkspace({ userId }: { userId: string }) {
                     </div>
                   </div>
 
+                  {showMetrics && !isActiveStatus(activeJob.status) &&
+                    <RunCostSummaryBar key={activeJob.id} userId={userId} metrics={activeJob.runMetrics}
+                      canEditPricing={userRole === 'admin'} onPricingSaved={() => void refreshRunMetrics(activeJob)} />}
                   {isActiveStatus(activeJob.status) && (
                     <div className="flex items-center gap-2.5 rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-800">
                       <LoaderCircle className="h-4 w-4 animate-spin" />
@@ -3261,6 +3282,9 @@ function BomWorkspace({ userId }: { userId: string }) {
                       </div>
                     </div>
 
+                    {showMetrics && !isActiveStatus(activeProject.status) && activeProject.status !== 'draft' &&
+                      <RunCostSummaryBar key={activeProject.id} userId={userId} metrics={activeProject.runMetrics}
+                        canEditPricing={userRole === 'admin'} onPricingSaved={() => void refreshRunMetrics(activeProject)} />}
                     {isActiveStatus(activeProject.status) && (
                       <div className="space-y-2.5 rounded-xl border border-blue-200 bg-blue-50/70 px-4 py-3">
                         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-blue-900">
@@ -3516,6 +3540,7 @@ function BomWorkspace({ userId }: { userId: string }) {
 
                                 {expanded && item.result && (
                                   <div className="space-y-3 border-t border-slate-200 bg-white p-3.5">
+                                    {showMetrics && <RunCostSummaryBar userId={userId} metrics={item.runMetrics} />}
                                     {!item.included && <p className="text-sm text-amber-700">该子图未计入项目汇总</p>}
                                     {item.result.title !== item.title && <h4 className="font-semibold">{item.result.title}</h4>}
                                     {revisionPanel(item)}

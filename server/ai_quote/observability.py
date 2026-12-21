@@ -38,7 +38,7 @@ POLL = set('get get-job get-project list list-jobs list-projects'.split())
 ACTIONS = POLL | set("""create submit upload-project-item create-project remove-project-item start-project
     retry-project-item retry-project-failed rebuild-project-workbook revise-project-prices cancel-project
     delete-project download-project list-extended-rates save-extended-rates reset-extended-rates
-    download revise cancel delete revise-job cancel-job delete-job unknown""".split())
+    get-model-pricing save-model-pricing download revise cancel delete revise-job cancel-job delete-job unknown""".split())
 STAGES = set('draft queued running extracting analyzing researching auditing building publishing completed failed cancelled partial_failed rendering auth revision download cleanup recovery dispatch'.split())
 STATUSES = set('draft queued running completed failed partial_failed cancelled'.split())
 OUTCOMES = set('ok failed rejected degraded skipped cancelled unknown'.split())
@@ -1108,6 +1108,8 @@ class Work:
              scope='project' if project else 'item' if parent else 'single', origin=origin, status=status,
              error_code=code, error=error, failed_stage=failed_stage, cancel_request_id=cancel,
              job_id=None if project else key, project_id=key if project else parent, **data)
+        if data.get('timings_ms') or data.get('usage'):
+            return {k: data[k] for k in ('timings_ms', *LEDGERS, 'usage_partial') if k in data}
 
 
 def sqlite_code(error):

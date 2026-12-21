@@ -224,7 +224,21 @@ function deferredResponse() {
   return { promise, resolve, reject };
 }
 
+const runMetrics = {
+  wallMs: 12500, usage: { input_tokens: 2468 }, byChannel: {}, usagePartial: false,
+  estimatedCost: { enabled: true, currency: 'CNY', pricing_version: 'v1', amount: 9.8765, by_channel: {}, partial: false },
+} as const;
+
 describe('aiBom 导出与契约工具', () => {
+  it('任务和子图账本不进入单图或整套 JSON 与 CSV', () => {
+    const job = { ...sampleJob, runMetrics };
+    const project = { ...sampleProject, runMetrics, items: sampleProject.items.map(item => ({ ...item, runMetrics })) };
+    expect(buildSingleBomJsonPayload(job)).toEqual(buildSingleBomJsonPayload(sampleJob));
+    expect(buildProjectBomJsonPayload(project)).toEqual(buildProjectBomJsonPayload(sampleProject));
+    for (const csv of [buildSingleBomCsv(job.result!), buildProjectAggregatedBomCsv(project)]) {
+      expect(csv).not.toMatch(/runMetrics|estimatedCost|input_tokens|9\.8765|2468|花费/);
+    }
+  });
   it('escapeCsvCell 防止公式注入且保留纯数字与 RFC 4180 转义', () => {
     expect(escapeCsvCell('=SUM(A1)')).toBe("'=SUM(A1)");
     expect(escapeCsvCell('+cmd')).toBe("'+cmd");
@@ -314,7 +328,7 @@ describe('AiBomPage 页面交互', () => {
         expect(init.body.get('analysisDepth')).toBe('smart');
         expect(init.body.get('criticModelKey')).toBe('auto');
         expect(init.body.get('notes')).toBe('请核对端子品牌');
-        return Response.json(sampleJob, { status: 202 });
+        return Response.json({ ...sampleJob, runMetrics }, { status: 202 });
       }
       const parsed = JSON.parse(String(init.body)) as { action: string };
       if (parsed.action === 'bom-list-jobs') return Response.json({ jobs: [] });
@@ -323,7 +337,7 @@ describe('AiBomPage 页面交互', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    render(<AiBomPage userId="eng-1" />);
+    render(<AiBomPage userId="eng-1" userRole="engineer" />);
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
 
     const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
@@ -333,12 +347,15 @@ describe('AiBomPage 页面交互', () => {
     fireEvent.click(screen.getByRole('button', { name: '开始纯 BOM 拆解' }));
 
     expect(await screen.findByRole('heading', { name: '主控线束-版本A' })).toBeTruthy();
+    expect(screen.getByText('¥9.88')).toBeTruthy();
+    expect(screen.queryByText('单价设置')).toBeNull();
     expect(screen.getByText('24AWG 配 VE0508 偏松')).toBeTruthy();
     expect(screen.getByText('VE0508')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: '复制 JSON' }));
     await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
     expect(JSON.parse(writeText.mock.calls[0][0] as string).title).toBe('主控线束-版本A');
+    expect(writeText.mock.calls[0][0]).not.toMatch(/runMetrics|estimatedCost|input_tokens/);
 
     fireEvent.click(screen.getByRole('button', { name: '导出 CSV' }));
     expect(createObjectURL).toHaveBeenCalledTimes(1);
@@ -351,17 +368,19 @@ describe('AiBomPage 页面交互', () => {
       if (parsed.action === 'bom-list-jobs') return Response.json({ jobs: [] });
       if (parsed.action === 'bom-list-projects') return Response.json({ projects: [sampleProject] });
       if (parsed.action === 'bom-get-project' && parsed.projectId === 'bom-proj-1') {
-        return Response.json(sampleProject);
+        return Response.json({ ...sampleProject, runMetrics });
       }
       throw new Error(`Unexpected action: ${parsed.action}`);
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    render(<AiBomPage userId="eng-1" />);
+    render(<AiBomPage userId="eng-1" userRole="admin" />);
     fireEvent.click(await screen.findByRole('button', { name: /整套项目（1）/ }));
     fireEvent.click(await screen.findByText('控制柜整套线束'));
 
     expect(await screen.findByText('M01')).toBeTruthy();
+    expect(screen.getByText('¥9.88')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '单价设置' })).toBeTruthy();
     expect(screen.getByText('UL1007 24AWG 红')).toBeTruthy();
     expect(screen.getByText('需复核')).toBeTruthy();
 

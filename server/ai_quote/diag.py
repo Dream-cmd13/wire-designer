@@ -6,12 +6,15 @@ import math
 import os
 import re
 import sqlite3
+import stat
 import sys
+import tempfile
 from bisect import bisect_left
 from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 from . import observability as obs
 
@@ -158,7 +161,8 @@ def wall_ms(row):
 
 
 class Project:
-    def __init__(self):
+    def __init__(self, *, job=False):
+        self.job = job
         self.latest = ()
         self.queued = False
         self.terminal = None
@@ -166,9 +170,9 @@ class Project:
 
     def add(self, row, order):
         self.latest = max(order, self.latest)
-        if row['event'] == 'project_finished':
+        if row['event'] == ('job_finished' if self.job else 'project_finished'):
             self.terminal = row
-        elif row['event'] == 'work_queued' and row['data']['scope'] == 'project':
+        elif row['event'] == 'work_queued' and (self.job or row['data']['scope'] == 'project'):
             self.queued = True
         self.usage.add(row)
 
@@ -191,51 +195,93 @@ class Project:
 
 
 PRICE_LIMIT = 16 * 1024
+PRICE_FIELDS = {
+    'gemini': {'input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'},
+    'gpt': {'input_tokens', 'output_tokens', 'cached_tokens', 'reasoning_tokens'},
+}
 
 
-def read_pricing(root):
-    raw = os.getenv('AI_QUOTE_DIAG_PRICING_JSON')
-    if raw is None:
-        path = root / 'diag-pricing.json'
-        obs.check_parents(path)
-        info = obs.check_path(path, private=False)
-        if info.st_size > PRICE_LIMIT:
-            return
-        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
-        with os.fdopen(os.open(path, flags), 'rb') as stream:
-            if not os.path.samestat(info, os.fstat(stream.fileno())):
-                return
-            raw = stream.read(PRICE_LIMIT + 1).decode('utf-8')
-    if len(raw) > PRICE_LIMIT or len(raw.encode('utf-8')) > PRICE_LIMIT:
-        return
-    config = json.loads(raw, object_pairs_hook=distinct, parse_constant=invalid)
+def validate_pricing(config):
     if (not isinstance(config, dict) or config.keys() != {'currency', 'pricing_version', 'by_channel'}
-            or not re.fullmatch('[A-Z]{3}', config['currency'])
+            or config['currency'] not in ('CNY', 'USD') or not isinstance(config['pricing_version'], str)
             or not re.fullmatch(r'v?[0-9]{1,8}(?:[.-][0-9]{1,4}){0,3}', config['pricing_version'])):
         return
     channels = config['by_channel']
     if not isinstance(channels, dict) or not channels or not channels.keys() <= obs.CHANNELS:
         return
-    for prices in channels.values():
+    for channel, prices in channels.items():
         if (not isinstance(prices, dict)
-                or not {'input_tokens', 'output_tokens'} <= prices.keys() <= set(obs.TOKEN_KEYS)
+                or not {'input_tokens', 'output_tokens'} <= prices.keys() <= PRICE_FIELDS[channel]
                 or not all(type(v) in (int, float) and 0 <= v <= 10**12 for v in prices.values())):
             return
     return config
 
 
+def pricing_file(path):
+    obs.check_parents(path)
+    try:
+        info = obs.check_path(path)
+    except FileNotFoundError:
+        return None
+    if info.st_size > PRICE_LIMIT or (os.name != 'nt' and stat.S_IMODE(info.st_mode) != 0o600):
+        raise PermissionError
+    return info
+
+
+def read_pricing(root):
+    path = root / 'diag-pricing.json'
+    info = pricing_file(path)
+    if info is None:
+        # A saved file takes precedence over the legacy environment default.
+        raw = os.getenv('AI_QUOTE_DIAG_PRICING_JSON', '').encode('utf-8')
+    else:
+        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+        with os.fdopen(os.open(path, flags), 'rb') as stream:
+            if not os.path.samestat(info, os.fstat(stream.fileno())):
+                return
+            raw = stream.read(PRICE_LIMIT + 1)
+    if raw and len(raw) <= PRICE_LIMIT:
+        return validate_pricing(json.loads(raw.decode('utf-8'), object_pairs_hook=distinct, parse_constant=invalid))
+
+
+def write_pricing(root, config):
+    if not validate_pricing(config):
+        raise ValueError
+    raw = json.dumps(config, allow_nan=False).encode('utf-8')
+    if len(raw) > PRICE_LIMIT:
+        raise ValueError
+    path = root / 'diag-pricing.json'
+    pricing_file(path)
+    with tempfile.NamedTemporaryFile(dir=root, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            os.chmod(temporary, 0o600)
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+            stream.close()
+            os.replace(temporary, path)
+        finally:
+            stream.close()
+            temporary.unlink(missing_ok=True)
+    return config
+
+
 def estimated_cost(root, totals):
-    config = obs.safe(lambda: read_pricing(root))
+    return estimate_usage_cost(obs.safe(lambda: read_pricing(root)), totals)
+
+
+def estimate_usage_cost(config, totals):
     if not config:
         return dict(enabled=False, currency=None, pricing_version=None, amount=None, by_channel={}, partial=False)
     amounts = {}
     partial = totals['usage_partial']
     for channel, usage in totals['by_channel'].items():
-        if not usage['attempts'] and not usage['calls']:
+        if not usage.get('attempts') and not usage.get('calls') and not any(usage.get(k) for k in obs.TOKEN_KEYS):
             continue
         prices = config['by_channel'].get(channel, {})
         # GPT cached and reasoning tokens are subsets. Gemini cache reads/writes are additive.
-        units = {k: usage[k] for k in obs.TOKEN_KEYS}
+        units = {k: usage.get(k, 0) for k in obs.TOKEN_KEYS}
         units['input_tokens'] -= units['cached_tokens']
         units['output_tokens'] -= units['reasoning_tokens']
         if not prices or any(n < 0 or (n and k not in prices) for k, n in units.items()):
@@ -575,6 +621,56 @@ def scan(report):
         report.gap('no_input')
     if not c['first_ts'] or c['first_ts'] > args.window['start']:
         report.gap('window_incomplete')
+
+
+class HistoricalLedgers(Report):
+    """Keep only the latest run per target, even when scanning rotated files newest first."""
+    def __init__(self, root, jobs, projects, max_mib):
+        super().__init__(SimpleNamespace(command='history', logs=obs.log_directory(root),
+                                         max_mib=max_mib, window={'start': '', 'end': '9999'}))
+        self.targets = {'job': jobs, 'project': projects}
+        self.runs = {}
+
+    def inspect(self, row, event, data):
+        if event not in ('work_queued', 'upstream_attempt', 'upstream_call', 'job_finished', 'project_finished'):
+            return
+        order = row['ts'], row['boot_id'], row['seq']
+        request = row.get('request_id')
+        for kind, targets in self.targets.items():
+            key = row.get(kind + '_id')
+            if key not in targets or (kind == 'project' and event == 'work_queued' and data['scope'] != 'project'):
+                continue
+            current = self.runs.get((kind, key))
+            if not current or request != current[0]:
+                if current and order <= current[1].latest:
+                    continue
+                current = self.runs[kind, key] = request, Project(job=kind == 'job')
+            current[1].add(row, order)
+
+    def ledgers(self):
+        results = {'job': {}, 'project': {}}
+        incomplete = bool(set(self.coverage['reasons']) - {'window_incomplete'})
+        for (kind, key), (_, run) in self.runs.items():
+            if not run.terminal:
+                continue
+            summary = run.result(incomplete)
+            ledger = {}
+            if summary['wall_ms'] is not None:
+                ledger['timings_ms'] = dict(run.terminal['data'].get('timings_ms', {}), total=summary['wall_ms'])
+            if summary['from_terminal'] or summary['usage']['attempts'] or summary['usage']['calls']:
+                ledger.update(usage=summary['usage'], usage_partial=summary['usage_partial'])
+                for name, counts in summary['by_channel'].items():
+                    if name in obs.CHANNELS and any(counts.values()):
+                        ledger[name + '_usage'] = counts
+            if ledger:
+                results[kind][key] = ledger
+        return results['job'], results['project']
+
+
+def extract_historical_ledgers(root, target_job_ids, target_project_ids, max_mib=64):
+    report = HistoricalLedgers(root, target_job_ids, target_project_ids, max_mib)
+    scan(report)
+    return report.ledgers()
 
 
 def main(argv=None):
