@@ -1,6 +1,8 @@
 import { ProjectBatchPanel, type ProjectBatchImport } from '@/components/aiQuote/ProjectBatchPanel';
 import { ProjectReview } from '@/components/aiQuote/ProjectReview';
 import { RunCostSummaryBar } from '@/components/ai/RunCostSummaryBar';
+import { ConfirmToast } from '@/components/shared/ConfirmToast';
+import { DeleteConfirmToast } from '@/components/shared/DeleteConfirmToast';
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject, type SubmitEvent } from 'react';
 import {
   AlertTriangle,
@@ -1505,7 +1507,13 @@ function QuoteWorkspace({ userId, userRole }: PageProps) {
   const importRequest = useRef(false);
   const projectBatch = useRef<ProjectBatchImport>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmAction, setConfirmAction] = useState<
+    | { kind: 'cancel-project'; id: string; name: string }
+    | { kind: 'cancel-job'; job: AiQuoteJobSummary }
+    | { kind: 'delete-project'; id: string; name: string }
+    | { kind: 'delete-job'; job: AiQuoteJobSummary }
+    | null
+  >(null);
   const [showExtendedRates, setShowExtendedRates] = useState(false);
   const [modelKey, setModelKey] = useState<AiQuoteModelKey>('gemini');
   const [analysisDepth, setAnalysisDepth] = useState<AiQuoteDepth>(DEFAULT_AI_QUOTE_DEPTH);
@@ -1533,7 +1541,6 @@ function QuoteWorkspace({ userId, userRole }: PageProps) {
   const [project, setProject] = useState<QuoteProject | null>(null);
   const [projectError, setProjectError] = useState('');
   const [projectBusy, setProjectBusy] = useState(false);
-  const [projectDelete, setProjectDelete] = useState<string | null>(null);
   const projectActionRequest = useRef<AbortController | null>(null);
   const activeProject = project?.id === projectId ? project : null;
 
@@ -1716,7 +1723,6 @@ function QuoteWorkspace({ userId, userRole }: PageProps) {
       } else {
         await deleteAiQuoteJob(userId, job.id, controller.signal);
         if (controller.signal.aborted) return;
-        setConfirmDeleteId(null);
         setJobs(previous => previous?.filter(item => item.id !== job.id) ?? null);
         setSelectedId(id => id === job.id ? null : id);
         reloadHistory();
@@ -2013,19 +2019,9 @@ function QuoteWorkspace({ userId, userRole }: PageProps) {
                     {' · ' + (row.startedAt ? Math.max(0, Math.round((Date.parse(row.finishedAt ?? row.updatedAt) - Date.parse(row.startedAt)) / 1000)) + ' 秒' : '—')}
                     {' · 修订 ' + row.revisionCount}</span>
                 </button>
-                {!isActiveProject(row) && projectDelete !== row.id && <button type="button" className={secondary} disabled={projectBusy}
-                  aria-label={'删除项目 ' + row.name} onClick={() => setProjectDelete(row.id)}>删除</button>}
+                {!isActiveProject(row) && <button type="button" className={secondary} disabled={projectBusy}
+                  aria-label={'删除项目 ' + row.name} onClick={() => setConfirmAction({ kind: 'delete-project', id: row.id, name: row.name })}>删除</button>}
               </div>
-              {projectDelete === row.id && <div className="mt-2 flex gap-2 text-sm">
-                <button type="button" className={secondary} disabled={projectBusy} onClick={() => setProjectDelete(null)}>取消</button>
-                <button type="button" className={secondary} disabled={projectBusy} onClick={() => void mutateProject(async signal => {
-                  await deleteQuoteProject(userId, row.id, signal);
-                  if (signal.aborted) return;
-                  setProjectDelete(null);
-                  setProjects(list => list.filter(item => item.id !== row.id));
-                  setProjectId(id => id === row.id ? null : id);
-                })}>确认删除项目</button>
-              </div>}
             </li>)}
           </ul>}
           {historyFilter !== 'projects' && historyError && (
@@ -2041,7 +2037,6 @@ function QuoteWorkspace({ userId, userRole }: PageProps) {
           <ul className="mt-2.5 space-y-2">
             {historyFilter !== 'projects' && jobs?.map(job => {
               const isSelected = job.id === selectedId;
-              const confirmingDelete = confirmDeleteId === job.id;
               return <li key={job.id}
                 className={`rounded-xl border transition-colors ${
                   isSelected
@@ -2050,7 +2045,7 @@ function QuoteWorkspace({ userId, userRole }: PageProps) {
                 }`}>
                 <div className="flex items-center">
                   <button type="button" aria-pressed={isSelected}
-                    onClick={() => { setProjectId(null); setProjectError(''); setSelectedId(job.id); setConfirmDeleteId(null); setCurrentTime(Date.now()); }}
+                    onClick={() => { setProjectId(null); setProjectError(''); setSelectedId(job.id); setConfirmAction(null); setCurrentTime(Date.now()); }}
                     className="min-w-0 flex-1 rounded-xl p-3 text-left">
                     <span className="flex items-start justify-between gap-2">
                       <span className="truncate text-sm font-medium text-slate-900" title={job.title}>{job.title}</span>
@@ -2064,29 +2059,14 @@ function QuoteWorkspace({ userId, userRole }: PageProps) {
                       )}
                     </span>
                   </button>
-                  {!isActiveAiQuoteJob(job) && !confirmingDelete && (
+                  {!isActiveAiQuoteJob(job) && (
                     <button type="button" aria-label={`删除 ${job.title}`} disabled={busyAction !== null}
                       className="mr-2 rounded-md p-2 text-slate-400 transition-colors hover:bg-red-50 hover:text-red-700 disabled:opacity-50"
-                      onClick={() => setConfirmDeleteId(job.id)}>
+                      onClick={() => setConfirmAction({ kind: 'delete-job', job })}>
                       <Trash2 size={15} />
                     </button>
                   )}
                 </div>
-                {confirmingDelete && (
-                  <div className="flex items-center justify-between gap-2 border-t border-red-100 bg-red-50/70 px-3 py-2 text-xs">
-                    <span className="text-red-800">确认删除此拆图记录？</span>
-                    <div className="flex items-center gap-1.5">
-                      <button type="button" disabled={busyAction !== null}
-                        className="rounded-md border border-slate-300 bg-white px-2 py-1 font-medium text-slate-700 hover:bg-slate-50"
-                        onClick={() => setConfirmDeleteId(null)}>取消</button>
-                      <button type="button" disabled={busyAction !== null}
-                        className="rounded-md bg-red-600 px-2 py-1 font-medium text-white hover:bg-red-700 disabled:opacity-50"
-                        onClick={() => { void runAction(job, 'delete'); }}>
-                        {busyAction?.id === job.id && busyAction.type === 'delete' ? '删除中…' : '确认删除'}
-                      </button>
-                    </div>
-                  </div>
-                )}
               </li>;
             })}
           </ul>
@@ -2103,7 +2083,7 @@ function QuoteWorkspace({ userId, userRole }: PageProps) {
             <RunCostSummaryBar userId={userId} metrics={activeProject.runMetrics} canEditPricing={userRole === 'admin'}
               onPricingSaved={() => void readProject(activeProject.id)} />}
           wide={effectiveSidebarCollapsed} toggleWide={() => setSidebarCollapsed(value => !value)}
-          onCancel={() => performProject('cancel-project')} onStart={() => performProject('start-project')}
+          onCancel={() => setConfirmAction({ kind: 'cancel-project', id: activeProject.id, name: activeProject.name })} onStart={() => performProject('start-project')}
           onRetry={jobId => performProject(jobId ? 'retry-project-item' : 'retry-project-failed', { jobId })}
           onRebuild={() => performProject('rebuild-project-workbook')}
           onRevise={payload => performProject('revise-project-prices', payload)}
@@ -2128,7 +2108,7 @@ function QuoteWorkspace({ userId, userRole }: PageProps) {
         {selected && isActiveAiQuoteJob(selected) && (
           <Progress job={selected} currentTime={currentTime}
             cancelling={busyAction?.id === selected.id && busyAction.type === 'cancel'}
-            onCancel={() => { void runAction(selected, 'cancel'); }} />
+            onCancel={() => setConfirmAction({ kind: 'cancel-job', job: selected })} />
         )}
         {selected?.status === 'completed' && currentDetail?.result && (
           <Review key={selected.id} job={selected} result={currentDetail.result} currentTime={currentTime} userId={userId}
@@ -2222,5 +2202,64 @@ function QuoteWorkspace({ userId, userRole }: PageProps) {
       </section>
     </div>
     {showExtendedRates && <ExtendedRatesDrawer userId={userId} onClose={() => setShowExtendedRates(false)} />}
+    {confirmAction?.kind === 'cancel-project' && (
+      <ConfirmToast
+        title="确认取消项目"
+        message={`取消项目“${confirmAction.name}”？正在排队与解析的子图将被中断，已完成结果会保留，后续可重试失败或已取消项。`}
+        confirmLabel="确认取消"
+        cancelLabel="暂不取消"
+        onConfirm={() => {
+          const { id } = confirmAction;
+          setConfirmAction(null);
+          if (projectId === id) performProject('cancel-project');
+        }}
+        onCancel={() => setConfirmAction(null)}
+      />
+    )}
+    {confirmAction?.kind === 'cancel-job' && (
+      <ConfirmToast
+        title="确认取消任务"
+        message={`停止等待并取消任务“${confirmAction.job.title}”？取消后将放弃本次解析结果。`}
+        confirmLabel="确认取消"
+        cancelLabel="继续等待"
+        onConfirm={() => {
+          const { job } = confirmAction;
+          setConfirmAction(null);
+          void runAction(job, 'cancel');
+        }}
+        onCancel={() => setConfirmAction(null)}
+      />
+    )}
+    {confirmAction?.kind === 'delete-project' && (
+      <DeleteConfirmToast
+        title="确认删除项目"
+        message={`删除项目“${confirmAction.name}”？此操作不可撤销。`}
+        confirmLabel="确认删除"
+        onConfirm={() => {
+          const { id } = confirmAction;
+          setConfirmAction(null);
+          void mutateProject(async signal => {
+            await deleteQuoteProject(userId, id, signal);
+            if (signal.aborted) return;
+            setProjects(list => list.filter(item => item.id !== id));
+            setProjectId(current => current === id ? null : current);
+          });
+        }}
+        onCancel={() => setConfirmAction(null)}
+      />
+    )}
+    {confirmAction?.kind === 'delete-job' && (
+      <DeleteConfirmToast
+        title="确认删除记录"
+        message={`确认删除拆图记录“${confirmAction.job.title}”？此操作不可撤销。`}
+        confirmLabel="确认删除"
+        onConfirm={() => {
+          const { job } = confirmAction;
+          setConfirmAction(null);
+          void runAction(job, 'delete');
+        }}
+        onCancel={() => setConfirmAction(null)}
+      />
+    )}
   </div>;
 }

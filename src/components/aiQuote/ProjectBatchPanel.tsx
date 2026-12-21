@@ -1,5 +1,6 @@
 import { useImperativeHandle, useRef, useState, type Ref } from 'react';
 import { UploadCloud } from 'lucide-react';
+import { ConfirmToast } from '@/components/shared/ConfirmToast';
 import {
   AI_QUOTE_MODEL_LABELS, AI_QUOTE_REASONING_EFFORT_LABELS, AI_QUOTE_DEPTH_LABELS, AI_QUOTE_CRITIC_MODEL_LABELS,
   DEFAULT_AI_QUOTE_REASONING_EFFORT, createQuoteProject, uploadQuoteProjectItem, quoteProjectAction, deleteQuoteProject,
@@ -45,6 +46,7 @@ export function ProjectBatchPanel({ userId, onStarted, ref }: {
   const [progress, setProgress] = useState('');
   const [draft, setDraft] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [confirmAbandon, setConfirmAbandon] = useState(false);
   const [importing, setImporting] = useState(false);
   const [importNotice, setImportNotice] = useState('');
   const [dragging, setDragging] = useState(false);
@@ -271,8 +273,21 @@ export function ProjectBatchPanel({ userId, onStarted, ref }: {
     {progress && <p role="status">{progress}</p>}
     <div className="flex gap-2">
       <button className={projectButton} disabled={busy || importing || !groups.length}>{draft ? '继续上传并启动' : '上传并启动项目'}</button>
-      {draft && <button type="button" className={projectButton} disabled={busy} onClick={() => void abandon()}>放弃草稿</button>}
+      {draft && <button type="button" className={projectButton} disabled={busy} onClick={() => setConfirmAbandon(true)}>放弃草稿</button>}
     </div>
+    {confirmAbandon && (
+      <ConfirmToast
+        title="确认放弃草稿"
+        message="放弃当前上传草稿？已上传的临时子图将被删除，无法恢复。"
+        confirmLabel="确认放弃"
+        cancelLabel="继续上传"
+        onConfirm={() => {
+          setConfirmAbandon(false);
+          void abandon();
+        }}
+        onCancel={() => setConfirmAbandon(false)}
+      />
+    )}
   </form>;
 }
 

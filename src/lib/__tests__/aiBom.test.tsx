@@ -806,6 +806,35 @@ describe('AiBomPage 页面交互', () => {
     fireEvent.click(screen.getByRole('button', { name: /排队中\s*1/ }));
     expect(screen.getByText('6252141200463')).toBeTruthy();
     expect(screen.queryByText('6252141200461')).toBeNull();
+
+    // 取消项目需经过统一 ConfirmToast 二次确认
+    let cancelCalls = 0;
+    const cancelMock = vi.fn(async (_url: string, init: RequestInit) => {
+      const parsed = JSON.parse(String(init.body)) as { action: string; projectId?: string };
+      if (parsed.action === 'bom-cancel-project' && parsed.projectId === 'bom-running-1') {
+        cancelCalls += 1;
+        return Response.json({ ...runningProject, status: 'cancelled', stage: 'cancelled' });
+      }
+      throw new Error(`Unexpected action: ${parsed.action}`);
+    });
+    vi.stubGlobal('fetch', cancelMock);
+
+    fireEvent.click(screen.getByRole('button', { name: '取消项目' }));
+    expect(screen.getByRole('alertdialog')).toBeTruthy();
+    expect(screen.getByText('确认取消项目')).toBeTruthy();
+    expect(cancelCalls).toBe(0);
+    fireEvent.click(screen.getByRole('button', { name: '暂不取消' }));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(cancelCalls).toBe(0);
+
+    fireEvent.click(screen.getByRole('button', { name: '取消项目' }));
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(cancelCalls).toBe(0);
+
+    fireEvent.click(screen.getByRole('button', { name: '取消项目' }));
+    fireEvent.click(screen.getByRole('button', { name: '确认取消' }));
+    await waitFor(() => expect(cancelCalls).toBe(1));
   });
 
   it('项目汇总折叠态阻断提示会显示物料序号以区分同图多行同类规则', async () => {

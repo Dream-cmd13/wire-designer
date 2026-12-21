@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { ActionToast } from '@/components/shared/ActionToast';
+import { ConfirmToast } from '@/components/shared/ConfirmToast';
 import { DeleteConfirmToast } from '@/components/shared/DeleteConfirmToast';
 import { UndoToast } from '@/components/shared/UndoToast';
 
@@ -54,6 +55,27 @@ describe('Toast unified top positioning and backdrop behavior', () => {
       />,
     );
     expect(withBackdrop).toContain('data-testid="toast-backdrop"');
+  });
+
+  it('renders ConfirmToast at top position with backdrop and custom action labels', () => {
+    const html = renderToStaticMarkup(
+      <ConfirmToast
+        title="确认取消项目"
+        message="将中断正在执行的任务"
+        confirmLabel="确认取消"
+        cancelLabel="暂不取消"
+        onConfirm={() => undefined}
+        onCancel={() => undefined}
+      />,
+    );
+
+    expect(html).toContain('top-6');
+    expect(html).toContain('animate-toast-in-top');
+    expect(html).toContain('data-testid="toast-backdrop"');
+    expect(html).toContain('role="alertdialog"');
+    expect(html).toContain('确认取消项目');
+    expect(html).toContain('确认取消');
+    expect(html).toContain('暂不取消');
   });
 
   it('renders DeleteConfirmToast at top position with backdrop', () => {

@@ -1,5 +1,5 @@
 import { Trash2 } from 'lucide-react';
-import { ActionToast } from './ActionToast';
+import { ConfirmToast } from './ConfirmToast';
 
 interface DeleteConfirmToastProps {
   title?: string;
@@ -19,20 +19,17 @@ export function DeleteConfirmToast({
   position = 'center',
 }: DeleteConfirmToastProps) {
   return (
-    <ActionToast
-      role="alertdialog"
-      tone="danger"
-      position={position}
+    <ConfirmToast
       title={title}
       message={message}
-      primaryAction={{
-        label: confirmLabel,
-        onClick: onConfirm,
-        destructive: true,
-        icon: <Trash2 className="h-3.5 w-3.5" />,
-      }}
-      secondaryAction={{ label: '取消', onClick: onCancel }}
-      onClose={onCancel}
+      confirmLabel={confirmLabel}
+      cancelLabel="取消"
+      tone="danger"
+      destructive
+      confirmIcon={<Trash2 className="h-3.5 w-3.5" />}
+      position={position}
+      onConfirm={onConfirm}
+      onCancel={onCancel}
     />
   );
 }

@@ -443,9 +443,10 @@ it('switches between history records and downloads with authorization, loading s
   await waitFor(() => expect(filenames).toEqual(['线束估价-内部复核-350件-gemini.xlsx']));
   expect(createObjectURL).toHaveBeenCalledOnce();
   fireEvent.click(screen.getByRole('button', { name: '删除 产品 001' }));
-  expect(screen.getByText('确认删除此拆图记录？')).toBeTruthy();
+  expect(screen.getByRole('alertdialog')).toBeTruthy();
+  expect(screen.getByText('确认删除拆图记录“产品 001”？此操作不可撤销。')).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: '取消' }));
-  expect(screen.queryByText('确认删除此拆图记录？')).toBeNull();
+  expect(screen.queryByRole('alertdialog')).toBeNull();
   expect(screen.getByRole('button', { name: /产品 001.*已完成/ })).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: '删除 产品 001' }));
   fireEvent.click(screen.getByRole('button', { name: '确认删除' }));
@@ -470,6 +471,13 @@ it('only sends a cancellation when explicitly requested and leaves other jobs ac
   });
   const mounted = render(<AiQuotePage userId="eng" />);
   fireEvent.click(await detail().findByRole('button', { name: '停止等待并取消' }));
+  expect(screen.getByRole('alertdialog')).toBeTruthy();
+  expect(fetchMock.mock.calls.filter(([, init]) => typeof init.body === 'string' && init.body.includes('"action":"cancel"'))).toHaveLength(0);
+  fireEvent.click(screen.getByRole('button', { name: '继续等待' }));
+  expect(screen.queryByRole('alertdialog')).toBeNull();
+  expect(fetchMock.mock.calls.filter(([, init]) => typeof init.body === 'string' && init.body.includes('"action":"cancel"'))).toHaveLength(0);
+  fireEvent.click(detail().getByRole('button', { name: '停止等待并取消' }));
+  fireEvent.click(screen.getByRole('button', { name: '确认取消' }));
   expect(await detail().findByText('任务已取消。')).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: /第二份图纸.*进行中/ }));
   await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => typeof init.body === 'string' && init.body.includes('"jobId":"job-2"'))).toBe(true));

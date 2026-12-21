@@ -1,5 +1,7 @@
 import { withRequestId } from '@/lib/aiRequestError';
 import { RunCostSummaryBar } from '@/components/ai/RunCostSummaryBar';
+import { ConfirmToast } from '@/components/shared/ConfirmToast';
+import { DeleteConfirmToast } from '@/components/shared/DeleteConfirmToast';
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, useTransition, type FormEvent } from 'react';
 import {
   AlertTriangle,
@@ -1011,6 +1013,14 @@ function BomWorkspace({ userId, userRole }: PageProps) {
   // 复制提示反馈
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [actionError, setActionError] = useState('');
+  const [confirmAction, setConfirmAction] = useState<
+    | { kind: 'cancel-project'; projectId: string; name: string }
+    | { kind: 'cancel-job'; jobId: string; title: string }
+    | { kind: 'delete-project'; projectId: string; name: string }
+    | { kind: 'delete-job'; jobId: string; title: string }
+    | { kind: 'discard-draft' }
+    | null
+  >(null);
 
   const nextDraftId = useRef(0);
   const selectionSeqRef = useRef(0);
@@ -1856,7 +1866,10 @@ function BomWorkspace({ userId, userRole }: PageProps) {
                         {!isActiveStatus(job.status) && (
                           <button
                             type="button"
-                            onClick={() => void handleDeleteJob(job.id)}
+                            onClick={() => {
+                              if (!discardRevision()) return;
+                              setConfirmAction({ kind: 'delete-job', jobId: job.id, title: job.title });
+                            }}
                             title="删除记录"
                             aria-label={`删除 ${job.title}`}
                             className="absolute top-1.5 right-1.5 cursor-pointer rounded-md p-1 text-slate-400 opacity-0 transition-all hover:bg-red-50 hover:text-red-600 group-hover:opacity-100 focus:opacity-100"
@@ -1919,7 +1932,10 @@ function BomWorkspace({ userId, userRole }: PageProps) {
                       {!isActiveStatus(project.status) && (
                         <button
                           type="button"
-                          onClick={() => void handleDeleteProject(project.id)}
+                          onClick={() => {
+                            if (!discardRevision()) return;
+                            setConfirmAction({ kind: 'delete-project', projectId: project.id, name: project.name });
+                          }}
                           title="删除项目"
                           aria-label={`删除 ${project.name}`}
                           className="absolute top-1.5 right-1.5 cursor-pointer rounded-md p-1 text-slate-400 opacity-0 transition-all hover:bg-red-50 hover:text-red-600 group-hover:opacity-100 focus:opacity-100"
@@ -2392,7 +2408,11 @@ function BomWorkspace({ userId, userRole }: PageProps) {
 
                     <div className="flex flex-wrap items-center gap-2">
                       {isActiveStatus(activeJob.status) && (
-                        <button type="button" onClick={() => void handleCancelJob(activeJob.id)} className={secondaryBtn}>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmAction({ kind: 'cancel-job', jobId: activeJob.id, title: activeJob.title })}
+                          className={secondaryBtn}
+                        >
                           取消任务
                         </button>
                       )}
@@ -3141,7 +3161,7 @@ function BomWorkspace({ userId, userRole }: PageProps) {
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
                       {draftProjectId && !projectBusy && (
-                        <button type="button" onClick={() => void handleDiscardDraft()} className={secondaryBtn}>
+                        <button type="button" onClick={() => setConfirmAction({ kind: 'discard-draft' })} className={secondaryBtn}>
                           放弃草稿
                         </button>
                       )}
@@ -3165,6 +3185,73 @@ function BomWorkspace({ userId, userRole }: PageProps) {
           )}
         </div>
       </div>
+      {confirmAction?.kind === 'cancel-project' && (
+        <ConfirmToast
+          title="确认取消项目"
+          message={`取消项目“${confirmAction.name}”？正在排队与解析的子图将被中断，已完成结果会保留，后续可重试失败或已取消项。`}
+          confirmLabel="确认取消"
+          cancelLabel="暂不取消"
+          onConfirm={() => {
+            const { projectId } = confirmAction;
+            setConfirmAction(null);
+            void handleProjectAction(projectId, { action: 'bom-cancel-project' });
+          }}
+          onCancel={() => setConfirmAction(null)}
+        />
+      )}
+      {confirmAction?.kind === 'cancel-job' && (
+        <ConfirmToast
+          title="确认取消任务"
+          message={`取消任务“${confirmAction.title}”？正在执行的拆解将被中断。`}
+          confirmLabel="确认取消"
+          cancelLabel="暂不取消"
+          onConfirm={() => {
+            const { jobId } = confirmAction;
+            setConfirmAction(null);
+            void handleCancelJob(jobId);
+          }}
+          onCancel={() => setConfirmAction(null)}
+        />
+      )}
+      {confirmAction?.kind === 'discard-draft' && (
+        <ConfirmToast
+          title="确认放弃草稿"
+          message="放弃当前上传草稿？已上传的临时子图将被删除，无法恢复。"
+          confirmLabel="确认放弃"
+          cancelLabel="继续上传"
+          onConfirm={() => {
+            setConfirmAction(null);
+            void handleDiscardDraft();
+          }}
+          onCancel={() => setConfirmAction(null)}
+        />
+      )}
+      {confirmAction?.kind === 'delete-project' && (
+        <DeleteConfirmToast
+          title="确认删除项目"
+          message={`删除项目“${confirmAction.name}”？此操作不可撤销。`}
+          confirmLabel="确认删除"
+          onConfirm={() => {
+            const { projectId } = confirmAction;
+            setConfirmAction(null);
+            void handleDeleteProject(projectId);
+          }}
+          onCancel={() => setConfirmAction(null)}
+        />
+      )}
+      {confirmAction?.kind === 'delete-job' && (
+        <DeleteConfirmToast
+          title="确认删除记录"
+          message={`删除拆图记录“${confirmAction.title}”？此操作不可撤销。`}
+          confirmLabel="确认删除"
+          onConfirm={() => {
+            const { jobId } = confirmAction;
+            setConfirmAction(null);
+            void handleDeleteJob(jobId);
+          }}
+          onCancel={() => setConfirmAction(null)}
+        />
+      )}
     </div>
   );
 
@@ -3246,7 +3333,10 @@ function BomWorkspace({ userId, userRole }: PageProps) {
                         {isActiveStatus(activeProject.status) && (
                           <button
                             type="button"
-                            onClick={() => void handleProjectAction(activeProject.id, { action: 'bom-cancel-project' })}
+                            onClick={() => {
+                              if (!discardRevision()) return;
+                              setConfirmAction({ kind: 'cancel-project', projectId: activeProject.id, name: activeProject.name });
+                            }}
                             className={secondaryBtn}
                           >
                             取消项目
