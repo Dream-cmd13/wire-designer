@@ -2703,7 +2703,7 @@ function BomWorkspace({ userId, userRole }: PageProps) {
                       <div className="flex flex-wrap items-center gap-1.5 text-xs">
                         <span className="inline-flex items-center gap-1.5 font-semibold text-slate-700">
                           <SlidersHorizontal className="h-3.5 w-3.5 text-slate-500" />
-                          解析策略与公共说明
+                          大模型配置修改
                         </span>
                         <span className="rounded-md bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 ring-1 ring-inset ring-slate-200/80">
                           {MODEL_LABELS[projectOptions.modelKey]}
@@ -2726,7 +2726,7 @@ function BomWorkspace({ userId, userRole }: PageProps) {
                         )}
                       </div>
                       <span className="inline-flex items-center gap-1 text-xs font-medium text-blue-700">
-                        {projectStrategyExpanded ? '收起配置' : '调整策略与说明'}
+                        {projectStrategyExpanded ? '收起配置' : '展开配置'}
                         {projectStrategyExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
                       </span>
                     </button>

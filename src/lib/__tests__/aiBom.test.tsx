@@ -870,14 +870,14 @@ describe('AiBomPage 页面交互', () => {
       dataTransfer: { files: [archive] },
     });
 
-    // 策略与公共说明默认折叠，展开填写后收起显示「已填公共说明」
+    // 大模型配置默认折叠，展开填写后收起显示「已填公共说明」
     expect(await screen.findByLabelText('子图 P01 图号')).toBeTruthy();
     expect(screen.queryByPlaceholderText(/所有连接器统一按原厂品牌提取/)).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: /解析策略与公共说明/ }));
+    fireEvent.click(screen.getByRole('button', { name: /大模型配置修改/ }));
     fireEvent.change(screen.getByPlaceholderText(/所有连接器统一按原厂品牌提取/), {
       target: { value: '全部采用原厂连接器' },
     });
-    fireEvent.click(screen.getByRole('button', { name: /解析策略与公共说明/ }));
+    fireEvent.click(screen.getByRole('button', { name: /大模型配置修改/ }));
     expect(screen.getByText('已填公共说明')).toBeTruthy();
 
     // 超过 6 张子图支持快速筛选与清除
