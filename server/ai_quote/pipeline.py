@@ -1,5 +1,6 @@
 """One product per request. Only validated visual extraction crosses into the Excel builder."""
 import asyncio
+import atexit
 import base64
 import hashlib
 import random
@@ -46,7 +47,77 @@ MAX_PAGES = 6
 REASONING_EFFORTS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
 DEFAULT_REASONING_EFFORT = 'high'
 DEFAULT_MAX_OUTPUT_TOKENS = 24000
-MODEL_TIMEOUT = httpx.Timeout(connect=15.0, read=180.0, write=60.0, pool=30.0)
+MODEL_TIMEOUT = httpx.Timeout(connect=7.0, read=180.0, write=60.0, pool=30.0)
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
+_http_pool_lock = threading.Lock()
+_http_loop = None
+_http_thread = None
+_http_client = None
+
+
+def _ensure_http_client():
+    global _http_loop, _http_thread, _http_client
+    with _http_pool_lock:
+        if (_http_client is not None and _http_loop is not None and _http_loop.is_running()
+                and _http_thread is not None and _http_thread.is_alive()):
+            return _http_loop, _http_client
+        ready = threading.Event()
+        holder = {}
+
+        def _run_loop():
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            holder['loop'] = loop
+            holder['client'] = _REAL_ASYNC_CLIENT(
+                timeout=MODEL_TIMEOUT,
+                follow_redirects=False,
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=24, keepalive_expiry=60.0),
+            )
+            ready.set()
+            try:
+                loop.run_forever()
+            finally:
+                pending = asyncio.all_tasks(loop)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    with suppress(Exception):
+                        loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                with suppress(Exception):
+                    loop.run_until_complete(holder['client'].aclose())
+                with suppress(Exception):
+                    loop.run_until_complete(loop.shutdown_asyncgens())
+                loop.close()
+
+        thread = threading.Thread(target=_run_loop, name='ai-quote-http', daemon=True)
+        thread.start()
+        ready.wait()
+        _http_loop = holder['loop']
+        _http_thread = thread
+        _http_client = holder['client']
+        return _http_loop, _http_client
+
+
+def _get_shared_client():
+    return _ensure_http_client()
+
+
+@atexit.register
+def reset_http_pool():
+    global _http_loop, _http_thread, _http_client
+    with _http_pool_lock:
+        loop, thread, client = _http_loop, _http_thread, _http_client
+        _http_loop = _http_thread = _http_client = None
+    if loop is None:
+        return
+    if loop.is_running():
+        if client is not None:
+            with suppress(Exception):
+                asyncio.run_coroutine_threadsafe(client.aclose(), loop).result(timeout=5)
+        with suppress(Exception):
+            loop.call_soon_threadsafe(loop.stop)
+    if thread is not None and thread is not threading.current_thread():
+        thread.join(timeout=5)
 MODEL_TOTAL_TIMEOUT_SECONDS = 480.0
 MODEL_MAX_RETRIES = 1
 MODEL_CONNECT_MAX_RETRIES = 3
@@ -324,7 +395,7 @@ def strict_schema(schema):
 
 def inflight_limit():
     try:
-        return max(1, min(12, int(os.environ.get('AI_QUOTE_MAX_UPSTREAM_INFLIGHT', '6'))))
+        return max(1, min(24, int(os.environ.get('AI_QUOTE_MAX_UPSTREAM_INFLIGHT', '6'))))
     except ValueError:
         return 6
 
@@ -346,11 +417,40 @@ def model_scope(schema_name):
             raise
 
 
-def observe_response(metrics, response, sent_at):
+REQUEST_ID_HEADERS = ('x-request-id', 'x-oneapi-request-id', 'request-id', 'openai-request-id', 'anthropic-request-id')
+_REQUEST_ID_PATTERN = re.compile(r'[A-Za-z0-9._:-]{1,96}', re.ASCII)
+
+
+def _extract_upstream_request_id(headers, extra_secret=None):
+    secrets_list = [
+        val for name in ('AI_QUOTE_GEMINI_API_KEY', 'AI_QUOTE_GPT_API_KEY', 'AI_QUOTE_INTERNAL_TOKEN',
+                         'AI_QUOTE_SEARCH_API_KEY', 'SUPABASE_PUBLISHABLE_KEY')
+        if (val := os.getenv(name, '').strip())
+    ]
+    if extra_secret:
+        secrets_list.append(extra_secret)
+    for name in REQUEST_ID_HEADERS:
+        raw = headers.get(name)
+        if not isinstance(raw, str):
+            continue
+        value = raw.strip()
+        if not value or not _REQUEST_ID_PATTERN.fullmatch(value):
+            continue
+        folded = value.casefold()
+        if any(secret.casefold() in folded for secret in secrets_list):
+            continue
+        return value
+    return None
+
+
+def observe_response(metrics, response, sent_at, extra_secret=None):
     metrics.update(headers_ms=obs.ms(sent_at))
     length = response.request.headers.get('Content-Length', '')
     if re.fullmatch('[0-9]{1,18}', length):
         metrics['payload_bytes'] = int(length)
+    request_id = _extract_upstream_request_id(response.headers, extra_secret)
+    if request_id is not None:
+        metrics['upstream_request_id'] = request_id
 
 
 def usage(metrics, payload):
@@ -422,9 +522,7 @@ def call_model_json(channel, reasoning_effort, instructions, user_text, images, 
                      recovered=outcome == 'ok' and final['attempts'] > 1, **common, **final)
 
 
-def _execute_model(channel, reasoning_effort, instructions, user_text, images, schema, schema_name,
-                   max_tokens, cancel_event, common, final):
-    global _inflight
+def _build_request_payload(channel, reasoning_effort, instructions, user_text, images, schema, schema_name, max_tokens):
     if channel.key == 'gemini':
         headers = {'anthropic-version': '2023-06-01'}
         if channel.auth == 'x-api-key':
@@ -438,8 +536,12 @@ def _execute_model(channel, reasoning_effort, instructions, user_text, images, s
             'model': channel.model, 'max_tokens': max_tokens, 'stream': True,
             'thinking': {'type': 'adaptive'},
             'output_config': {'effort': reasoning_effort},
-            'system': f'{instructions}\n严格遵守以下 JSON Schema，只输出一个完整 JSON 对象。\n'
-                      f'{json.dumps(schema, ensure_ascii=False)}',
+            'system': [{
+                'type': 'text',
+                'text': f'{instructions}\n严格遵守以下 JSON Schema，只输出一个完整 JSON 对象。\n'
+                        f'{json.dumps(schema, ensure_ascii=False)}',
+                'cache_control': {'type': 'ephemeral'},
+            }],
             'messages': [{'role': 'user', 'content': content}],
         }
     else:
@@ -450,12 +552,23 @@ def _execute_model(channel, reasoning_effort, instructions, user_text, images, s
         body = {
             'model': channel.model, 'store': False, 'stream': True,
             'max_output_tokens': max_tokens, 'instructions': instructions,
+            'prompt_cache_key': f'ai-quote:{schema_name}:v1',
             'input': [{'role': 'user', 'content': content}], 'reasoning': {'effort': reasoning_effort},
             'text': {'format': {'type': 'json_schema', 'name': schema_name, 'strict': True, 'schema': strict_schema(schema)}},
         }
+    return headers, body
+
+
+def _execute_model(channel, reasoning_effort, instructions, user_text, images, schema, schema_name,
+                   max_tokens, cancel_event, common, final):
+    global _inflight
+    current_effort = reasoning_effort
     deadline = time.monotonic() + MODEL_TOTAL_TIMEOUT_SECONDS
     connect_retries = normal_retries = 0
     for attempt in range(1 + MODEL_MAX_RETRIES + MODEL_CONNECT_MAX_RETRIES):
+        headers, body = _build_request_payload(channel, current_effort, instructions, user_text, images,
+                                               schema, schema_name, max_tokens)
+        common['effort'] = current_effort
         start = obs.clock()
         metrics = dict(attempt=attempt+1, sent=False, phase='prepare',
                        roi_count=obs.capture_context().roi_count, image_count=obs.safe(lambda: len(images)),
@@ -467,33 +580,37 @@ def _execute_model(channel, reasoning_effort, instructions, user_text, images, s
         pool = UPSTREAM
         registered = False
 
-        async def request():
+        async def send_with_client(client):
             nonlocal upstream_status, retry_after
+            metrics.update(phase='connect', sent=True)
+            sent_at = obs.clock()
+            async with client.stream('POST', channel.endpoint, headers=headers, json=body,
+                                     timeout=MODEL_TIMEOUT) as response:
+                upstream_status = response.status_code
+                metrics.update(phase='headers', http_status=upstream_status)
+                obs.safe(lambda: observe_response(metrics, response, sent_at, channel.api_key))
+                check_deadline(deadline)
+                if upstream_status == 429:
+                    retry_after = retry_after_seconds(response.headers.get('retry-after'), retry)
+                    if retry['retry_after_kind'] in ('seconds', 'date'):
+                        metrics['retry_after_s'] = retry['retry_after_s'] = retry_after
+                if not response.is_success:
+                    raise await http_status_error(response, channel, attempt_started, deadline, cancel_event, metrics)
+                if 'text/event-stream' in response.headers.get('content-type', '').lower():
+                    metrics['phase'] = 'stream'
+                    return await read_model_stream(response, channel, attempt_started, deadline, cancel_event,
+                                                   metrics, sent_at)
+                metrics['phase'] = 'body'
+                await response.aread()
+                check_deadline(deadline)
+                metrics['phase'] = 'decode'
+                result = response.json()
+                obs.safe(lambda: usage(metrics, result))
+                return read_model_output(result, channel.key, metrics)
+
+        async def request():
             async with httpx.AsyncClient(timeout=MODEL_TIMEOUT, follow_redirects=False) as client:
-                metrics.update(phase='connect', sent=True)
-                sent_at = obs.clock()
-                async with client.stream('POST', channel.endpoint, headers=headers, json=body) as response:
-                    upstream_status = response.status_code
-                    metrics.update(phase='headers', http_status=upstream_status)
-                    obs.safe(lambda: observe_response(metrics, response, sent_at))
-                    check_deadline(deadline)
-                    if upstream_status == 429:
-                        retry_after = retry_after_seconds(response.headers.get('retry-after'), retry)
-                        if retry['retry_after_kind'] in ('seconds', 'date'):
-                            metrics['retry_after_s'] = retry['retry_after_s'] = retry_after
-                    if not response.is_success:
-                        raise await http_status_error(response, channel, attempt_started, deadline, cancel_event, metrics)
-                    if 'text/event-stream' in response.headers.get('content-type', '').lower():
-                        metrics['phase'] = 'stream'
-                        return await read_model_stream(response, channel, attempt_started, deadline, cancel_event,
-                                                       metrics, sent_at)
-                    metrics['phase'] = 'body'
-                    await response.aread()
-                    check_deadline(deadline)
-                    metrics['phase'] = 'decode'
-                    result = response.json()
-                    obs.safe(lambda: usage(metrics, result))
-                    return read_model_output(result, channel.key, metrics)
+                return await send_with_client(client)
 
         try:
             check_cancelled(cancel_event)
@@ -517,7 +634,19 @@ def _execute_model(channel, reasoning_effort, instructions, user_text, images, s
                     metrics['inflight_limit'] = UPSTREAM_LIMIT
                 check_cancelled(cancel_event)
                 check_deadline(deadline)
-                result = asyncio.run(await_upstream(request, deadline, cancel_event))
+                if httpx.AsyncClient is _REAL_ASYNC_CLIENT:
+                    loop, shared_client = _get_shared_client()
+                    future = asyncio.run_coroutine_threadsafe(
+                        await_upstream(lambda: send_with_client(shared_client), deadline, cancel_event),
+                        loop,
+                    )
+                    try:
+                        result = future.result()
+                    except BaseException:
+                        future.cancel()
+                        raise
+                else:
+                    result = asyncio.run(await_upstream(request, deadline, cancel_event))
                 outcome, code = 'ok', None
                 return result
             finally:
@@ -605,6 +734,8 @@ def _execute_model(channel, reasoning_effort, instructions, user_text, images, s
             obs.emit('upstream_retry', 'cancelled' if decision == 'cancelled' else 'degraded',
                      reason=decision, error_code=code, **retry, **common)
         final['cancel_phase'] = 'backoff'
+        if code == 'model_sse_timeout' and current_effort in ('high', 'xhigh', 'max'):
+            current_effort = 'medium'
         if connect:
             connect_retries += 1
         else:

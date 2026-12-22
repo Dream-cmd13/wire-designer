@@ -460,7 +460,8 @@ def graphics_risk(context):
                               or p.get('imageCount') != 0 for p in context)
 
 
-def decide_routing(kind, depth, effort, context=(), notes='', state=None, drawing=None, pricing=False):
+def decide_routing(kind, depth, effort, context=(), notes='', state=None, drawing=None, pricing=False,
+                   critic_key=None):
     if depth not in (('deep', 'fast', 'smart') if kind == 'bom' else ('deep', 'fast')):
         raise ValueError('depth')
     reasons = []
@@ -496,6 +497,8 @@ def decide_routing(kind, depth, effort, context=(), notes='', state=None, drawin
                 reasons.append('无法核实成品长度、用途或技术要求')
         critic = bool(reasons)
     strength = ('high' if depth == 'smart' and effort not in ('xhigh', 'max') else effort)
+    if kind == 'bom' and critic and critic_key == 'gemini' and strength in ('high', 'xhigh', 'max'):
+        strength = 'medium'
     return dict(requestedDepth=depth, requestedEffort=effort, extractionEffort=extraction,
                 criticEffort=strength if critic else None, criticExecuted=False,
                 escalationReasons=list(dict.fromkeys(reasons)),

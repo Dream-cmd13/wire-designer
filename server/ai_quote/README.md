@@ -47,9 +47,9 @@
 
 | 字段 | 允许值与默认行为 |
 | --- | --- |
-| `modelKey` | 默认 `auto`，优先 Gemini，未配置时使用 GPT；也可指定 `gemini` 或 `gpt`。 |
+| `modelKey` | 默认 `auto`，优先 GPT，未配置时使用 Gemini；也可指定 `gemini` 或 `gpt`。 |
 | `analysisDepth` | 默认 `deep`，先拆图再做独立视觉复核；`fast` 仅拆图。 |
-| `criticModelKey` | 默认 `auto`，深度模式优先使用另一个渠道，未配置时用主渠道。也可指定 `same`、`gemini` 或 `gpt`。 |
+| `criticModelKey` | 默认 `auto`，深度模式优先使用另一个渠道，未配置时用主渠道（Gemini 复核推理强度上限为 `medium`）。也可指定 `same`、`gemini` 或 `gpt`。 |
 | `reasoningEffort` | 默认 `high`，支持 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。 |
 
 后续操作使用 `Content-Type: application/json`。
@@ -149,7 +149,7 @@ location = /api/internal/bom {
 
    宿主机运维排查兼容性说明：当前生产宿主机为 **CentOS 7（systemd 219，系统默认 `python3` 为 Python 3.6.8）**，业务服务运行在独立 Python 3.12 运行时中；编写宿主机排查命令时避免使用 `systemctl show --value`（改用 `systemctl show <unit> -p <属性> | cut -d= -f2`）以及 Python 3.8+ 语法。systemd 219 **不支持 `StateDirectory=`**（systemd 235+ 才支持），在开启 `PrivateTmp=yes` 且代码目录只读的正式环境上，必须预先创建持久化目录（如 `/var/lib/wire-harness-ai-quote`，属主为服务运行用户、权限 `0700`）并显式配置 `AI_QUOTE_DATA_DIR`，否则会静默降级写入进程私有 `/tmp/wire-harness-ai-quote`，导致每次重启或发版清空历史任务、工作簿和自定义扩展工价。
 
-   数据存储边界与状态目录：服务对远程 Supabase **只读不写**，仅凭调用方 Bearer 令牌读取 `/auth/v1/user`、RPC `current_app_role`，以及 `pricing_settings`、`catalog_items`、`material_prices`、`finished_harness_cost_analyses` 四张表，不向远程库写入任务历史或上传图纸/Excel。所有任务与项目状态保存在本地状态目录（依次读取 `AI_QUOTE_DATA_DIR`、systemd 提供的 `STATE_DIRECTORY`、本地 `server/ai_quote/.data`；不可写时记录告警并降级至系统临时目录下的 `wire-harness-ai-quote`）。状态目录包含 `jobs.db`（WAL，含 `ai_quote_jobs`、`ai_quote_projects`、`ai_quote_extended_rates`、`ai_quote_kv`、`ai_bom_result_cache`、`ai_bom_revisions` 六张表）、`workbooks/`（单图与整套项目 Excel）、`pages/`（渲染后的 PNG 图页，不保留原始上传 PDF/原图，仅保留文件名列表与渲染图页以供修订嵌入原图及失败重试）、`pending/`（渲染期间临时目录，首次登录后请求接口时懒加载建库）以及 `logs/`（脱敏 JSONL 结构化运行日志与实例假名盐 `.actor-salt`，不写入任何业务图纸、BOM、备注或凭据）。进程重启恢复时会保留已完成结果：遗留活动任务标为 `failed`，活动项目按已完成子图情况标为 `partial_failed` 或 `failed`（若纯 BOM 项目全部子图均已完成则补齐汇总并转为 `completed`）。旧版 SQLite 启动时补齐新增字段并保留原记录。并发线程数由 `AI_QUOTE_MAX_CONCURRENT_JOBS` 控制，默认 4，范围 1 至 8；项目内子图并发由 `AI_QUOTE_PROJECT_MAX_CONCURRENCY` 控制，默认 2，范围 1 至 8；在途模型请求许可由 `AI_QUOTE_MAX_UPSTREAM_INFLIGHT` 控制，默认 6，范围 1 至 12。活动任务配额包括正在接收并渲染、排队和运行的任务，`AI_QUOTE_MAX_USER_ACTIVE_JOBS` 和 `AI_QUOTE_MAX_ACTIVE_JOBS` 分别默认 2 和 8。
+   数据存储边界与状态目录：服务对远程 Supabase **只读不写**，仅凭调用方 Bearer 令牌读取 `/auth/v1/user`、RPC `current_app_role`，以及 `pricing_settings`、`catalog_items`、`material_prices`、`finished_harness_cost_analyses` 四张表，不向远程库写入任务历史或上传图纸/Excel。所有任务与项目状态保存在本地状态目录（依次读取 `AI_QUOTE_DATA_DIR`、systemd 提供的 `STATE_DIRECTORY`、本地 `server/ai_quote/.data`；不可写时记录告警并降级至系统临时目录下的 `wire-harness-ai-quote`）。状态目录包含 `jobs.db`（WAL，含 `ai_quote_jobs`、`ai_quote_projects`、`ai_quote_extended_rates`、`ai_quote_kv`、`ai_bom_result_cache`、`ai_bom_revisions` 六张表）、`workbooks/`（单图与整套项目 Excel）、`pages/`（渲染后的 PNG 图页，不保留原始上传 PDF/原图，仅保留文件名列表与渲染图页以供修订嵌入原图及失败重试）、`pending/`（渲染期间临时目录，首次登录后请求接口时懒加载建库）以及 `logs/`（脱敏 JSONL 结构化运行日志与实例假名盐 `.actor-salt`，不写入任何业务图纸、BOM、备注或凭据）。进程重启恢复时会保留已完成结果：遗留活动任务标为 `failed`，活动项目按已完成子图情况标为 `partial_failed` 或 `failed`（若纯 BOM 项目全部子图均已完成则补齐汇总并转为 `completed`）。旧版 SQLite 启动时补齐新增字段并保留原记录。并发线程数由 `AI_QUOTE_MAX_CONCURRENT_JOBS` 控制，默认 4，范围 1 至 8；项目内子图并发由 `AI_QUOTE_PROJECT_MAX_CONCURRENCY` 控制，默认 2，范围 1 至 16；在途模型请求许可由 `AI_QUOTE_MAX_UPSTREAM_INFLIGHT` 控制，默认 6，范围 1 至 24。活动任务配额包括正在接收并渲染、排队和运行的任务，`AI_QUOTE_MAX_USER_ACTIVE_JOBS` 和 `AI_QUOTE_MAX_ACTIVE_JOBS` 分别默认 2 和 8。
 
 ## 结构化观测日志与只读诊断
 

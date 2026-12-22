@@ -27,11 +27,11 @@ def resolve_models(model_key, depth, critic_key):
 def _resolve_models(model_key, depth, critic_key):
     if model_key == 'auto':
         try:
-            channel = pipeline.load_channel('gemini')
+            channel = pipeline.load_channel('gpt')
         except pipeline.QuoteError as error:
             if error.status != 503:
                 raise
-            channel = pipeline.load_channel('gpt')
+            channel = pipeline.load_channel('gemini')
     else:
         channel = pipeline.load_channel(model_key)
     if depth == 'fast':
@@ -353,7 +353,8 @@ def try_direct_bom(context, notes, effort, depth, event, version):
 
 def analyze(pages, notes, channel, critic, effort, depth, event, version, on_audit, *, private=None):
     context = pdf_extract.load_page_context(pages)
-    plan = bom_rules.decide_routing('bom', depth, effort, context, notes)
+    critic_key = critic.key if critic else None
+    plan = bom_rules.decide_routing('bom', depth, effort, context, notes, critic_key=critic_key)
     obs.routing(plan)
     first = extract_bom(pages, notes, channel, plan['extractionEffort'], event)
     pipeline.check_cancelled(event)
@@ -362,8 +363,9 @@ def analyze(pages, notes, channel, critic, effort, depth, event, version, on_aud
     rule_start = obs.clock()
     drawing, state = bom_rules.check_drawing(first, context, notes, 'bom', version)
     obs.rules(state, rule_start)
-    route = bom_rules.decide_routing('bom', depth, effort, context, notes, state, drawing)
+    route = bom_rules.decide_routing('bom', depth, effort, context, notes, state, drawing, critic_key=critic_key)
     review = error = None
+    actual_critic = critic
     if route['criticEffort']:
         on_audit()
         pipeline.check_cancelled(event)
@@ -377,10 +379,27 @@ def analyze(pages, notes, channel, critic, effort, depth, event, version, on_aud
         except pipeline.QuoteError as cause:
             pipeline.check_cancelled(event)
             obs.critic(cause, critic)
-            error = '反方复核失败，保留初审结果，请人工核对。'
+            fallback_codes = ('model_sse_timeout', 'model_http_504', 'model_connect_timeout', 'model_timeout')
+            if (critic.key == 'gemini' and channel.key != critic.key
+                    and (cause.status == 504 or obs.code_of(cause) in fallback_codes)):
+                try:
+                    pipeline.check_cancelled(event)
+                    fallback_effort = effort if effort in ('low', 'medium', 'high') else 'high'
+                    review = audit_bom(pages, drawing, state.items, notes, channel, fallback_effort, event, state)
+                    pipeline.check_cancelled(event)
+                    actual_critic = channel
+                    rule_start = obs.clock()
+                    drawing, state = bom_rules.check_drawing(drawing, context, notes, 'bom', version, state=state, review=review)
+                    obs.rules(state, rule_start)
+                except pipeline.QuoteError as fallback_cause:
+                    pipeline.check_cancelled(event)
+                    obs.critic(fallback_cause, channel)
+                    error = '反方复核失败，保留初审结果，请人工核对。'
+            else:
+                error = '反方复核失败，保留初审结果，请人工核对。'
     obs.routing(route, state=state)
     result = build_bom_result(drawing, notes, channel.label, effort, depth,
-                              critic.label if route['criticExecuted'] else None, review, error,
+                              actual_critic.label if route['criticExecuted'] else None, review, error,
                               state=state, routing=route, originals=first.bomItems)
     if private is not None and review and review.overallVerdict != 'pass' and not review.findings:
         private['manual'] = True

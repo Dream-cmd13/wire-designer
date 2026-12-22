@@ -281,7 +281,7 @@ class JobStore:
         self.salt = obs.safe(lambda: self.sink.salt(self.directory))
 
         self.worker_count = configured_int('AI_QUOTE_MAX_CONCURRENT_JOBS', 4, 8)
-        self.project_concurrency = configured_int('AI_QUOTE_PROJECT_MAX_CONCURRENCY', 2, 8)
+        self.project_concurrency = configured_int('AI_QUOTE_PROJECT_MAX_CONCURRENCY', 2, 16)
         self.user_limit = configured_int('AI_QUOTE_MAX_USER_ACTIVE_JOBS', 2)
         self.active_limit = configured_int('AI_QUOTE_MAX_ACTIVE_JOBS', 8)
         self.internal_active_limit = configured_int('AI_QUOTE_INTERNAL_MAX_ACTIVE_JOBS', 4)

@@ -136,7 +136,7 @@ SPEC = {
     'state_unknown': 'scope',
     'job_finished': 'scope status origin | failed_stage timings_ms cancel_request_id ' + WORK + TERMINAL,
     'project_finished': 'scope status origin | failed_stage timings_ms cancel_request_id ' + PROJECT + TERMINAL,
-    'upstream_attempt': MODEL + ' attempt phase sent | queue_wait_ms inflight inflight_limit image_count roi_count prompt_chars payload_bytes headers_ms first_event_ms http_status mapped_status stop_reason retry_after_s body_issue ' + TOKENS,
+    'upstream_attempt': MODEL + ' attempt phase sent | queue_wait_ms inflight inflight_limit image_count roi_count prompt_chars payload_bytes headers_ms first_event_ms http_status mapped_status stop_reason retry_after_s body_issue upstream_request_id ' + TOKENS,
     'upstream_retry': MODEL + ' attempt reason retry_after_kind | retry_after_s backoff_s remaining_s',
     'upstream_call': MODEL + ' attempts sent_count total_queue_wait_ms final_outcome recovered | cancel_phase backoff_ms ' + ' '.join(ATTEMPT_KEYS),
     'schema_validation_failed': 'schema_name reason | error_count field_errors',
@@ -257,6 +257,7 @@ upload_project_item upload_project_item_locked user_bom valid_slot validate vali
 warn wire_features wires_match workbook_path write_page_context write_rates
 usage attempt_usage begin_call record_call add_call map_queued invoke
 _execute_model _request_model validate_response render_locked observed _validate_response _render_pages
+_build_request_payload _ensure_http_client _get_shared_client reset_http_pool _extract_upstream_request_id observe_response
 """.split())
 
 
@@ -281,6 +282,8 @@ def valid(event, key, value):
         return type(value) is bool
     if key in ('request_id', 'boot_id', 'call_id', 'cancel_request_id', 'job_id', 'project_id'):
         return isinstance(value, str) and len(value) == (32 if key in ('job_id', 'project_id') else 16) and bool(re.fullmatch('[a-f0-9]+', value))
+    if key == 'upstream_request_id':
+        return isinstance(value, str) and bool(re.fullmatch(r'[A-Za-z0-9._:-]{1,96}', value, re.ASCII))
     if key == 'actor':
         return isinstance(value, str) and bool(re.fullmatch('[ui]:[a-f0-9]{24}', value))
     if key == 'runtime':
@@ -904,7 +907,7 @@ def http_end(route, method, status, size, start):
 
 
 def selection(model, critic_key, channel, critic, depth):
-    reason = ('auto_primary_fallback' if model == 'auto' and channel.key != 'gemini' else
+    reason = ('auto_primary_fallback' if model == 'auto' and channel.key != 'gpt' else
               'fast' if depth == 'fast' else 'auto_critic_same' if critic_key == 'auto'
               and critic and critic.key == channel.key else 'explicit')
     emit('channel_selected', reason=reason, requested=model, requested_critic=critic_key,

@@ -147,10 +147,10 @@ class BomApiTest(TestCase):
         job_id = response.json['id']
         self.wait()
         self.assertEqual([call[:3] for call in self.calls],
-                         [('harness_bom', 'gemini', 'high'), ('harness_bom_audit', 'gpt', 'high')])
+                         [('harness_bom', 'gpt', 'high'), ('harness_bom_audit', 'gemini', 'medium')])
         self.assertEqual(self.calls[0][3], '补充说明：无')
         job = self.action('get-job', jobId=job_id).json
-        self.assertEqual((job['modelKey'], job['criticModelKey']), ('gemini', 'gpt'))
+        self.assertEqual((job['modelKey'], job['criticModelKey']), ('gpt', 'gemini'))
         self.assertEqual(job['status'], 'completed')
         self.assertEqual(job['result']['audit']['overallVerdict'], 'high_risk')
         self.assertEqual(job['result']['bomItems'][0]['auditSeverity'], 'blocker')
@@ -171,12 +171,12 @@ class BomApiTest(TestCase):
         self.assertEqual(self.action('get-job', jobId=job_id).status_code, 404)
 
     def test_same_channel_fast_and_audit_failure(self):
-        with patch.dict(os.environ, {'AI_QUOTE_GEMINI_API_KEY': ''}):
+        with patch.dict(os.environ, {'AI_QUOTE_GPT_API_KEY': ''}):
             response = self.upload()
             self.assertEqual(response.status_code, 202, response.json)
             self.wait()
         job = self.action('get-job', jobId=response.json['id']).json
-        self.assertEqual((job['modelKey'], job['criticModelKey']), ('gpt', 'gpt'))
+        self.assertEqual((job['modelKey'], job['criticModelKey']), ('gemini', 'gemini'))
         with patch.dict(os.environ, {'AI_QUOTE_GEMINI_API_KEY': '', 'AI_QUOTE_GPT_API_KEY': ''}):
             self.assertEqual(self.upload().status_code, 503)
         self.fail_critic = True
@@ -638,3 +638,152 @@ class ReadActorRetryTest(TestCase):
             user_id, settings, error = app_module.read_actor('Bearer tok-1', include_settings=False)
         self.assertEqual((user_id, settings, error), ('user-admin', None, None))
         self.assertEqual(calls['count'], 2)
+
+
+class PlanBAndRelayOptimizationTest(TestCase):
+    def setUp(self):
+        env = {}
+        for key in ('GEMINI', 'GPT'):
+            env.update({
+                f'AI_QUOTE_{key}_ENDPOINT': f'https://{key.lower()}.invalid/v1/model',
+                f'AI_QUOTE_{key}_MODEL': f'{key.lower()}-test',
+                f'AI_QUOTE_{key}_API_KEY': f'secret-{key.lower()}-key',
+            })
+        self.enterContext(patch.dict(os.environ, env))
+        self.addCleanup(pipeline.reset_http_pool)
+
+    def test_plan_b_routing_and_gemini_critic_cap(self):
+        from . import bom_cache, bom_rules, observability as obs
+
+        primary, critic = bom_extract.resolve_models('auto', 'smart', 'auto')
+        self.assertEqual((primary.key, critic.key), ('gpt', 'gemini'))
+
+        for effort in ('high', 'xhigh', 'max'):
+            route = bom_rules.decide_routing('bom', 'deep', effort, critic_key='gemini')
+            self.assertEqual(route['criticEffort'], 'medium')
+            gpt_route = bom_rules.decide_routing('bom', 'deep', effort, critic_key='gpt')
+            self.assertEqual(gpt_route['criticEffort'], effort)
+        self.assertEqual(bom_rules.decide_routing('bom', 'deep', 'low', critic_key='gemini')['criticEffort'], 'low')
+        self.assertEqual(bom_rules.decide_routing('bom', 'smart', 'low', critic_key='gemini')['criticEffort'], 'medium')
+
+        with patch.object(obs, 'emit') as emit_mock:
+            bom_extract.resolve_models('auto', 'deep', 'auto')
+            self.assertEqual(emit_mock.call_args.kwargs['reason'], 'explicit')
+        with patch.dict(os.environ, AI_QUOTE_GPT_API_KEY=''), patch.object(obs, 'emit') as emit_mock:
+            fallback, fallback_critic = bom_extract.resolve_models('auto', 'deep', 'auto')
+            self.assertEqual((fallback.key, fallback_critic.key), ('gemini', 'gemini'))
+            self.assertEqual(emit_mock.call_args.kwargs['reason'], 'auto_primary_fallback')
+        self.assertGreaterEqual(bom_cache.VERSIONS['routing'], 2)
+        self.assertGreaterEqual(bom_cache.VERSIONS['prompts'], 2)
+
+    def test_concurrency_limits_relaxed_and_clamped(self):
+        with TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, AI_QUOTE_PROJECT_MAX_CONCURRENCY='16', AI_QUOTE_MAX_UPSTREAM_INFLIGHT='24'):
+                store = JobStore(Path(tmp) / 's1')
+                self.addCleanup(store.close)
+                self.assertEqual(store.project_concurrency, 16)
+                self.assertEqual(pipeline.inflight_limit(), 24)
+            with patch.dict(os.environ, AI_QUOTE_PROJECT_MAX_CONCURRENCY='99', AI_QUOTE_MAX_UPSTREAM_INFLIGHT='99'):
+                store2 = JobStore(Path(tmp) / 's2')
+                self.addCleanup(store2.close)
+                self.assertEqual(store2.project_concurrency, 16)
+                self.assertEqual(pipeline.inflight_limit(), 24)
+
+    def test_shared_http_pool_reuse_reset_and_connect_timeout(self):
+        self.assertEqual(pipeline.MODEL_TIMEOUT.connect, 7.0)
+        pipeline.reset_http_pool()
+        loop1, client1 = pipeline._get_shared_client()
+        loop2, client2 = pipeline._get_shared_client()
+        self.assertIs(loop1, loop2)
+        self.assertIs(client1, client2)
+        self.assertIsInstance(client1, httpx.AsyncClient)
+        self.assertFalse(client1.is_closed)
+        pipeline.reset_http_pool()
+        self.assertTrue(client1.is_closed)
+        loop3, client3 = pipeline._get_shared_client()
+        self.assertIsNot(client1, client3)
+        self.assertIsNot(loop1, loop3)
+        self.assertFalse(client3.is_closed)
+
+    def test_prompt_cache_payload_markers(self):
+        gpt = pipeline.load_channel('gpt')
+        gemini = pipeline.load_channel('gemini')
+        schema = bom_extract.BomDrawing.model_json_schema()
+        _, gpt_body = pipeline._build_request_payload(gpt, 'high', 'inst', 'txt', [], schema, 'harness_bom', 1024)
+        self.assertEqual(gpt_body['prompt_cache_key'], 'ai-quote:harness_bom:v1')
+        _, gemini_body = pipeline._build_request_payload(gemini, 'medium', 'inst', 'txt', [], schema, 'harness_bom_audit', 1024)
+        self.assertIsInstance(gemini_body['system'], list)
+        self.assertEqual(gemini_body['system'][0]['type'], 'text')
+        self.assertEqual(gemini_body['system'][0]['cache_control'], {'type': 'ephemeral'})
+        self.assertIn('inst', gemini_body['system'][0]['text'])
+
+    def test_sse_504_retry_downgrades_effort_to_medium(self):
+        ch = pipeline.load_channel('gpt')
+        schema = bom_extract.BomDrawing.model_json_schema()
+        seen_efforts = []
+        valid_json = json.dumps({
+            'title': '线束', 'lengthMm': 100, 'questions': [], 'techRequirements': [], 'manualReview': False,
+            'bomItems': [{'category': '线材', 'spec': 'UL1007 22AWG', 'brand': '未指定', 'colorOrCode': '红',
+                          'unit': 'M', 'netQty': 0.1, 'cutQty': 0.2, 'customerSupplied': False,
+                          'note': 'p1', 'drawingQty': '1PCS', 'sourceTag': '图纸BOM', 'style': 'normal'}],
+        })
+
+        def sse_bytes(events):
+            return b''.join(f'data: {json.dumps(e, ensure_ascii=False)}\n\n'.encode() for e in events)
+
+        def handler(request):
+            body = json.loads(request.content)
+            seen_efforts.append(body['reasoning']['effort'])
+            if len(seen_efforts) == 1:
+                return httpx.Response(200, headers={'content-type': 'text/event-stream'},
+                                      content=sse_bytes([{'type': 'error', 'error': {
+                                          'type': 'api_error', 'message': 'status_code=504, 等待首个响应超时'}}]))
+            return httpx.Response(200, headers={'content-type': 'text/event-stream'},
+                                  content=sse_bytes([{'type': 'response.completed', 'response': {
+                                      'status': 'completed',
+                                      'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': valid_json}]}]}}]))
+
+        real_client = httpx.AsyncClient
+        with patch.object(pipeline, 'MODEL_RETRY_BACKOFF_SECONDS', 0), \
+                patch('server.ai_quote.pipeline.httpx.AsyncClient',
+                      side_effect=lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw)):
+            out = pipeline.call_model_json(ch, 'high', 'inst', 'txt', [], schema, schema_name='harness_bom')
+        self.assertEqual(seen_efforts, ['high', 'medium'])
+        self.assertEqual(json.loads(out)['title'], '线束')
+
+    def test_gemini_critic_timeout_falls_back_to_gpt(self):
+        with TemporaryDirectory() as tmp:
+            page = Path(tmp) / 'page-0.png'
+            content = io.BytesIO()
+            Image.new('RGB', (16, 16), 'white').save(content, 'PNG')
+            page.write_bytes(content.getvalue())
+
+            gpt = pipeline.load_channel('gpt')
+            gemini = pipeline.load_channel('gemini')
+            calls = []
+
+            def fake_model(channel, effort, instructions, text, images, schema, *, schema_name, cancel_event):
+                calls.append((schema_name, channel.key, effort))
+                if schema_name == 'harness_bom':
+                    return json.dumps({
+                        'title': '线束', 'lengthMm': 100, 'questions': [], 'techRequirements': [], 'manualReview': False,
+                        'bomItems': [{'category': '线材', 'spec': 'UL1007 22AWG', 'brand': '未指定', 'colorOrCode': '红',
+                                      'unit': 'M', 'netQty': 0.1, 'cutQty': 0.2, 'customerSupplied': False,
+                                      'note': 'p1', 'drawingQty': '1PCS', 'sourceTag': '图纸BOM', 'style': 'normal'}],
+                    })
+                if channel.key == 'gemini':
+                    raise pipeline.QuoteError(pipeline.MODEL_TIMEOUT_MESSAGE, 504)
+                return json.dumps({'patches': [], 'overallVerdict': 'pass', 'summary': 'GPT 容灾复核通过', 'findings': []})
+
+            with patch.object(pipeline, 'call_model_json', side_effect=fake_model):
+                result = bom_extract.analyze([page], '', gpt, gemini, 'high', 'deep', Event(), 'v1', lambda: None)
+
+            self.assertEqual(calls, [
+                ('harness_bom', 'gpt', 'high'),
+                ('harness_bom_audit', 'gemini', 'medium'),
+                ('harness_bom_audit', 'gpt', 'high'),
+            ])
+            self.assertEqual(result['criticModelLabel'], gpt.label)
+            self.assertEqual(result['audit']['status'], 'completed')
+            self.assertEqual(result['audit']['summary'], 'GPT 容灾复核通过')
+

@@ -172,8 +172,8 @@ class QuoteTest(TestCase):
         self.assertIn(url, ('https://gemini.invalid/v1/messages', 'https://gpt.invalid/v1/responses'))
         key = 'gemini' if url == 'https://gemini.invalid/v1/messages' else 'gpt'
         body = kwargs['json']
-        is_audit = ('overallVerdict' in body['system'] if key == 'gemini' else
-                    body['text']['format']['name'] == 'harness_audit')
+        is_audit = ('overallVerdict' in (body['system'][0]['text'] if isinstance(body['system'], list) else body['system'])
+                    if key == 'gemini' else body['text']['format']['name'] == 'harness_audit')
         return sse(self.model_events(key, self.audit if is_audit else None))
 
     def request(self, method='GET', token='test', **query):
@@ -1270,7 +1270,10 @@ class QuoteTest(TestCase):
                     self.assertNotIn('laborRates', json.dumps(body))
                     if key == 'gemini':
                         self.assertIn('anthropic-version', headers)
-                        self.assertIn('bomItems', body['system'])
+                        self.assertIsInstance(body['system'], list)
+                        self.assertEqual(body['system'][0]['type'], 'text')
+                        self.assertEqual(body['system'][0]['cache_control'], {'type': 'ephemeral'})
+                        self.assertIn('bomItems', body['system'][0]['text'])
                         self.assertEqual(body['thinking'], {'type': 'adaptive'})
                         self.assertEqual(body['output_config'], {'effort': 'high'})
                         self.assertEqual(body['max_tokens'], 24000)
@@ -1282,6 +1285,7 @@ class QuoteTest(TestCase):
                             self.assertEqual(block['source']['media_type'], 'image/png')
                             self.assertTrue(base64.b64decode(block['source']['data']).startswith(b'\x89PNG'))
                     else:
+                        self.assertEqual(body['prompt_cache_key'], 'ai-quote:harness:v1')
                         self.assertEqual(body['reasoning'], {'effort': 'high'})
                         self.assertEqual(body['max_output_tokens'], 24000)
                         self.assertTrue(body['text']['format']['strict'])
@@ -1330,7 +1334,7 @@ class QuoteTest(TestCase):
 
     def test_connect_retry_limits_and_independent_delays(self):
         self.assertEqual(pipeline.MODEL_TIMEOUT.as_dict(),
-                         dict(connect=15.0, read=180.0, write=60.0, pool=30.0))
+                         dict(connect=7.0, read=180.0, write=60.0, pool=30.0))
         channel = pipeline.load_channel('gpt')
         args = (channel, 'high', 'i', 't', [], {}, 'harness')
         for faults, delays, recover in (

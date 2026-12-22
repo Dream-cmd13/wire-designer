@@ -13,7 +13,7 @@ from . import observability as obs
 from . import bom_extract as bom, bom_rules, pdf_extract, pipeline
 
 logger = logging.getLogger(__name__)
-VERSIONS = dict(cache=1, prompts=1, rules=1, identity=1, routing=1, render=1, roi=1, channel=1)
+VERSIONS = dict(cache=1, prompts=2, rules=1, identity=1, routing=2, render=1, roi=1, channel=1)
 
 
 def digest(value):
@@ -57,7 +57,8 @@ def cache_key(user, selection, channel, critic, depth, effort, notes, pages, con
                 if all(a == b for a, b in image.convert('RGB').getextrema()):
                     event_log('key', 'solid')
                     return None
-        route = bom_rules.decide_routing('bom', depth, effort, context, notes)
+        route = bom_rules.decide_routing('bom', depth, effort, context, notes,
+                                         critic_key=critic.key if critic else None)
         with obs.bind_context(purpose='cache'):
             key = digest(dict(user=user, entry='internal' if internal else 'login', kind='bom',
                                policy=VERSIONS, approvals=[bom.TABLE_VERSION, bom.APPROVED_TABLES],
@@ -93,7 +94,11 @@ def eligible(result, context):
     drawing = bom.drawing_from_result(result)
     report = bom_rules.run_bom_rules(drawing, result['bomItems'], page_context=context, notes=result['notes'])
     state = bom_rules.ReviewState(result['bomItems'], report, report.riskReasons, '')
-    expected = bom_rules.decide_routing('bom', depth, effort, context, result['notes'], state, drawing)
+    critic_label = result.get('criticModelLabel')
+    critic_key = ('gemini' if isinstance(critic_label, str) and critic_label.startswith('Gemini (') else
+                  'gpt' if isinstance(critic_label, str) and critic_label.startswith('GPT (') else None)
+    expected = bom_rules.decide_routing('bom', depth, effort, context, result['notes'], state, drawing,
+                                        critic_key=critic_key)
     reviewed = expected['criticEffort'] is not None
     expected['criticExecuted'] = reviewed
     if (report.findings or report.proposals or digest(route) != digest(expected)

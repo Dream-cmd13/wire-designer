@@ -1075,3 +1075,57 @@ class DiagCliTest(BaseObsTest):
         self.assertTrue(payload['coverage']['truncated'])
         self.assertIn('byte_limit', payload['coverage']['reasons'])
         self.assertLessEqual(payload['coverage']['bytes_scanned'], 1024 * 1024)
+
+
+class UpstreamRequestIdTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, {
+            'AI_QUOTE_GPT_ENDPOINT': 'https://gpt.invalid/v1/responses',
+            'AI_QUOTE_GPT_MODEL': 'gpt-test',
+            'AI_QUOTE_GPT_API_KEY': 'super-secret-gpt-key',
+        }))
+
+    def tearDown(self):
+        reset_store()
+
+    def test_upstream_request_id_captured_and_sanitized(self):
+        sink = obs.acquire(self.root, True)
+        self.addCleanup(obs.release, sink)
+        ch = pipeline.load_channel('gpt')
+        schema = bom_extract.BomDrawing.model_json_schema()
+
+        def make_transport(headers):
+            def handler(_request):
+                return httpx.Response(
+                    200,
+                    headers={'content-type': 'application/json', **headers},
+                    json={'status': 'completed', 'output': [
+                        {'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(valid_bom_payload())}]}
+                    ]},
+                )
+            return httpx.MockTransport(handler)
+
+        cases = [
+            ({'x-request-id': '  req_abc-123.45:ok  '}, 'req_abc-123.45:ok'),
+            ({'x-oneapi-request-id': 'oneapi-2026'}, 'oneapi-2026'),
+            ({'x-request-id': 'bad value with spaces'}, None),
+            ({'x-request-id': 'prefix-super-secret-gpt-key-suffix'}, None),
+            ({'x-request-id': 'a' * 97}, None),
+        ]
+        for hdrs, expected in cases:
+            with obs.bind_context(obs.Context(sink, entry='internal', job_kind='bom', request_id=obs.new_id())), \
+                    patch('server.ai_quote.pipeline.httpx.AsyncClient',
+                          side_effect=lambda **kw: REAL_ASYNC_CLIENT(transport=make_transport(hdrs), **kw)):
+                pipeline.call_model_json(ch, 'low', 'inst', 'txt', [], schema, schema_name='harness_bom')
+        sink.flush()
+        log_path = self.root / 'logs' / 'events.jsonl'
+        events = [json.loads(line) for line in log_path.read_text(encoding='utf-8').splitlines() if line.strip()]
+        attempts = [e for e in events if e['event'] == 'upstream_attempt']
+        self.assertEqual(len(attempts), len(cases))
+        for attempt, (_, expected) in zip(attempts, cases):
+            self.assertTrue(obs.validate(attempt), attempt)
+            self.assertEqual(attempt['data'].get('upstream_request_id'), expected)
+        self.assertFalse(obs.valid('upstream_attempt', 'upstream_request_id', 'has space'))
+        self.assertFalse(obs.valid('upstream_attempt', 'upstream_request_id', 'x' * 97))
+        self.assertTrue(obs.valid('upstream_attempt', 'upstream_request_id', 'req_1:a-b.c'))
