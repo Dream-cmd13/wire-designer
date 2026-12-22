@@ -147,10 +147,10 @@ class BomApiTest(TestCase):
         job_id = response.json['id']
         self.wait()
         self.assertEqual([call[:3] for call in self.calls],
-                         [('harness_bom', 'gpt', 'high'), ('harness_bom_audit', 'gemini', 'medium')])
+                         [('harness_bom', 'gpt', 'high'), ('harness_bom_audit', 'gpt', 'high')])
         self.assertEqual(self.calls[0][3], '补充说明：无')
         job = self.action('get-job', jobId=job_id).json
-        self.assertEqual((job['modelKey'], job['criticModelKey']), ('gpt', 'gemini'))
+        self.assertEqual((job['modelKey'], job['criticModelKey']), ('gpt', 'gpt'))
         self.assertEqual(job['status'], 'completed')
         self.assertEqual(job['result']['audit']['overallVerdict'], 'high_risk')
         self.assertEqual(job['result']['bomItems'][0]['auditSeverity'], 'blocker')
@@ -656,7 +656,9 @@ class PlanBAndRelayOptimizationTest(TestCase):
         from . import bom_cache, bom_rules, observability as obs
 
         primary, critic = bom_extract.resolve_models('auto', 'smart', 'auto')
-        self.assertEqual((primary.key, critic.key), ('gpt', 'gemini'))
+        self.assertEqual((primary.key, critic.key), ('gpt', 'gpt'))
+        explicit_primary, explicit_critic = bom_extract.resolve_models('gpt', 'deep', 'gemini')
+        self.assertEqual((explicit_primary.key, explicit_critic.key), ('gpt', 'gemini'))
 
         for effort in ('high', 'xhigh', 'max'):
             route = bom_rules.decide_routing('bom', 'deep', effort, critic_key='gemini')
@@ -668,7 +670,7 @@ class PlanBAndRelayOptimizationTest(TestCase):
 
         with patch.object(obs, 'emit') as emit_mock:
             bom_extract.resolve_models('auto', 'deep', 'auto')
-            self.assertEqual(emit_mock.call_args.kwargs['reason'], 'explicit')
+            self.assertEqual(emit_mock.call_args.kwargs['reason'], 'auto_critic_same')
         with patch.dict(os.environ, AI_QUOTE_GPT_API_KEY=''), patch.object(obs, 'emit') as emit_mock:
             fallback, fallback_critic = bom_extract.resolve_models('auto', 'deep', 'auto')
             self.assertEqual((fallback.key, fallback_critic.key), ('gemini', 'gemini'))

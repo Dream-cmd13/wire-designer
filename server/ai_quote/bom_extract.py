@@ -36,16 +36,9 @@ def _resolve_models(model_key, depth, critic_key):
         channel = pipeline.load_channel(model_key)
     if depth == 'fast':
         return channel, None
-    if critic_key == 'same':
+    if critic_key in ('same', 'auto'):
         return channel, channel
-    if critic_key != 'auto':
-        return channel, channel if critic_key == channel.key else pipeline.load_channel(critic_key)
-    try:
-        return channel, pipeline.load_channel('gpt' if channel.key == 'gemini' else 'gemini')
-    except pipeline.QuoteError as error:
-        if error.status != 503:
-            raise
-        return channel, channel
+    return channel, channel if critic_key == channel.key else pipeline.load_channel(critic_key)
 
 
 class BomMaterial(pipeline.Fields):

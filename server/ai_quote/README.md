@@ -49,7 +49,7 @@
 | --- | --- |
 | `modelKey` | 默认 `auto`，优先 GPT，未配置时使用 Gemini；也可指定 `gemini` 或 `gpt`。 |
 | `analysisDepth` | 默认 `deep`，先拆图再做独立视觉复核；`fast` 仅拆图。 |
-| `criticModelKey` | 默认 `auto`，深度模式优先使用另一个渠道，未配置时用主渠道（Gemini 复核推理强度上限为 `medium`）。也可指定 `same`、`gemini` 或 `gpt`。 |
+| `criticModelKey` | 默认 `auto`，默认与主渠道相同（即 GPT 主提 + GPT 独立反方复核）；也可指定 `same`、`gemini` 或 `gpt`（选 Gemini 复核时推理强度上限为 `medium`）。 |
 | `reasoningEffort` | 默认 `high`，支持 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。 |
 
 后续操作使用 `Content-Type: application/json`。
