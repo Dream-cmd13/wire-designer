@@ -82,14 +82,16 @@ def build_run_metrics(row, pricing):
     return dict(wallMs=wall, usage=usage, byChannel=channels, usagePartial=partial, estimatedCost=cost)
 
 
-def normalize_external_project_no(value):
+def normalize_external_project_no(value, *, allow_blank=True):
     if value is None:
         return None
     if not isinstance(value, str):
         raise pipeline.QuoteError('外部项目编号必须为文本。', 400)
     cleaned = value.strip()
     if not cleaned:
-        return None
+        if allow_blank:
+            return None
+        raise pipeline.QuoteError('筛选外部项目编号不能为空。', 400)
     if len(cleaned) > 100 or re.search(r'[\x00-\x1f\x7f]', cleaned):
         raise pipeline.QuoteError('外部项目编号长度不能超过 100 个字符且不能包含控制字符。', 400)
     return cleaned
@@ -669,7 +671,7 @@ class JobStore:
         return bom_extract.pure(view) if row['job_kind'] == 'bom' else view
 
     def list_projects(self, user_id, limit, *, kind='quote', external_project_no=None):
-        ext_no = normalize_external_project_no(external_project_no)
+        ext_no = normalize_external_project_no(external_project_no, allow_blank=False)
         with self.connection() as connection:
             if ext_no is not None:
                 rows = connection.execute("""
@@ -1781,12 +1783,12 @@ class JobStore:
             pipeline.check_cancelled(cancel_event)
             if row['project_id'] is None:
                 page_directory.mkdir(mode=0o700, exist_ok=True)
+                moved_pages = True
                 context_file = pages[0].parent / pdf_extract.FILE
                 if context_file.is_file():
                     context_file.replace(page_directory / pdf_extract.FILE)
                 for page in pages:
                     page.replace(page_directory / page.name)
-                moved_pages = True
             obs.safe(lambda: self.work.record(row['id'], result, path))
             completed = self.transition(row, 'running', """status='completed',stage='completed',title=?,result_json=?,
                                         finished_at=?,critic_model_label=?,meta_json=?""",
@@ -1830,7 +1832,7 @@ class JobStore:
                 self.futures_changed.notify_all()
 
     def list(self, user_id, limit, *, kind='quote', external_project_no=None):
-        ext_no = normalize_external_project_no(external_project_no)
+        ext_no = normalize_external_project_no(external_project_no, allow_blank=False)
         with self.connection() as connection:
             if ext_no is not None:
                 rows = connection.execute("""
@@ -2128,7 +2130,7 @@ class JobStore:
             raise pipeline.QuoteError('页码无效。', 400)
         with self.connection() as connection:
             row = connection.execute(
-                'SELECT id, page_count FROM ai_quote_jobs WHERE id = ? AND user_id = ? AND job_kind = ?',
+                'SELECT id, page_count, status, project_id FROM ai_quote_jobs WHERE id = ? AND user_id = ? AND job_kind = ?',
                 (job_id, user_id, kind),
             ).fetchone()
         if not row:
@@ -2139,6 +2141,8 @@ class JobStore:
             folder = self.pages / row['id']
             target = folder / f'page-{page_index}.png'
             if target.is_symlink() or not target.is_file() or target.resolve().parent != folder.resolve():
+                if row['project_id'] is None and row['status'] in ACTIVE:
+                    raise pipeline.QuoteError('任务仍在解析中，请稍后查看渲染图页。', 409)
                 raise pipeline.QuoteError('未找到该任务的渲染图页（可能为旧版历史记录）。', 404)
             data = target.read_bytes()
         return io.BytesIO(data), f'page-{page_index + 1}.png'

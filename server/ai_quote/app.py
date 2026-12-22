@@ -778,10 +778,10 @@ def internal_bom_action(user_id, body):
     store = get_store()
     job_id, project_id = body.get('jobId'), body.get('projectId')
     if action == 'list-jobs':
-        ext_no = normalize_external_project_no(body.get('externalProjectNo'))
+        ext_no = normalize_external_project_no(body.get('externalProjectNo'), allow_blank=False)
         return {'jobs': store.list_bom_jobs(user_id, limit, external_project_no=ext_no)}
     if action == 'list-projects':
-        ext_no = normalize_external_project_no(body.get('externalProjectNo'))
+        ext_no = normalize_external_project_no(body.get('externalProjectNo'), allow_blank=False)
         return {'projects': store.list_bom_projects(user_id, limit, external_project_no=ext_no)}
     if action in INTERNAL_JOB_ACTIONS or action in ('remove-project-item', 'retry-project-item'):
         if not isinstance(job_id, str) or not job_id.strip():

@@ -792,27 +792,28 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
 
       <p className="pb-2 text-xs text-slate-500">工作簿含内部成本与原图，仅供内部工程复核，可在历史记录中重复下载。</p>
     </div>
-    {previewOpen && (
-      <DrawingPagePreviewModal
-        key={job.id}
-        title={result.title || job.title}
-        pageCount={job.pageCount}
-        fileNames={job.fileNames}
-        fetchPage={fetchPage}
-        onClose={() => setPreviewOpen(false)}
-      />
-    )}
     {diffOpen && (
       <RevisionDiffModal
-        key={job.id}
+        key={`diff-${job.id}`}
         mode="quote"
         title={result.title || job.title}
         currentRevision={revisionCount}
         currentUpdatedAt={job.updatedAt}
         currentResult={result}
         loadRevisions={loadRevisions}
+        suspended={previewOpen}
         onClose={() => setDiffOpen(false)}
         onOpenPages={job.pageCount > 0 ? () => setPreviewOpen(true) : undefined}
+      />
+    )}
+    {previewOpen && (
+      <DrawingPagePreviewModal
+        key={`preview-${job.id}`}
+        title={result.title || job.title}
+        pageCount={job.pageCount}
+        fileNames={job.fileNames}
+        fetchPage={fetchPage}
+        onClose={() => setPreviewOpen(false)}
       />
     )}
   </div>;

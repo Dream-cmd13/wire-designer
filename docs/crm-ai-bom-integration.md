@@ -29,6 +29,8 @@
 ```dotenv
 AI_QUOTE_INTERNAL_TOKEN=<至少16个可见非空白ASCII字符的随机令牌>
 AI_QUOTE_INTERNAL_MAX_ACTIVE_JOBS=4
+# 可选：为指定内部调用方启用 BOM 解析结果缓存（多个调用方用逗号分隔）
+AI_QUOTE_BOM_CACHE_CALLERS=crm-ai
 ```
 
 ### `crm-ai` 后端环境变量
@@ -69,7 +71,7 @@ location = /api/internal/bom {
   - 允许同一 `externalProjectNo` 对应多个 BOM 整套项目或单图任务（**1 对多**）。
   - 整套项目创建（`create-project`）时保存 `externalProjectNo`，后续上传到该项目的子图自动继承父项目的 `external_project_no`（子图上传表单**不要**重复传递 `externalProjectNo`）。
   - 单图上传（multipart 表单，无 `projectId`）支持直接附带表单字段 `externalProjectNo`。
-  - `list-projects` 与 `list-jobs` 支持传入 `"externalProjectNo": "XM261222A3F2"` 精确筛选。
+  - `list-projects` 与 `list-jobs` 支持传入 `"externalProjectNo": "XM261222A3F2"` 精确筛选；若显式传入空字符串 `""` 或纯空白字符串（如 `"   "`），服务端返回 `400`（不筛选时请省略该字段或传 `null`）。
   - `externalProjectNo` 仅保存在外层任务/项目信封字段中，不写入 `result_json`，不影响纯 BOM 结构与缓存键。
 
 ---
@@ -99,7 +101,7 @@ location = /api/internal/bom {
 - 约束：
   - `pageIndex` 必须为严格整数（布尔值返回 `400`），范围 `0 <= pageIndex < pageCount`。
   - 同时支持单图 BOM 任务与项目子图。
-  - 跨调用方访问或任务不存在返回 `404`；旧版历史单图无磁盘图页返回 `404`；越界页码返回 `404`。
+  - 跨调用方访问或任务不存在返回 `404`；单图任务解析中（`queued`/`running`）尚无落盘图页时返回 `409`；旧版历史单图无磁盘图页返回 `404`；越界页码返回 `404`。
 - 成功响应：`200 OK`，`Content-Type: image/png`，`Cache-Control: private, no-store`，响应体为 PNG 二进制流。
 
 ### 5.2 读取修订历史 `list-revisions`

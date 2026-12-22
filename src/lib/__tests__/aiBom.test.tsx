@@ -1044,3 +1044,105 @@ it('拉取 BOM 图页与修订历史，并可在页面打开原图预览与版�
     Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: prevRevoke });
   }
 });
+
+it('BOM 人工修订后对比弹窗优先展示 v0 排查线索，叠加原图弹窗层级置顶且 Escape 逐层关闭', async () => {
+  const prevCreate = URL.createObjectURL;
+  const prevRevoke = URL.revokeObjectURL;
+  Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: vi.fn(() => 'blob:bom-stacked-0') });
+  Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() });
+  try {
+    const revisedResult: AiBomResult = {
+      ...sampleResult,
+      appliedPatches: [],
+      rejectedPatches: [],
+      audit: {
+        status: 'completed',
+        overallVerdict: 'pass',
+        summary: '人工修订后摘要，不应覆盖 AI 初版线索',
+      },
+    };
+    const initialResult: AiBomResult = {
+      ...sampleResult,
+      title: '主控线束-初版',
+      appliedPatches: [{
+        origin: 'rule',
+        ruleId: 'length-check',
+        location: '第 1 页线表',
+        targetIndex: 0,
+        fingerprint: 'fp-1',
+        evidenceId: 'ev-1',
+        reason: '长度换算修正为米',
+        before: { netQty: 1200, cutQty: 1230 },
+        after: { netQty: 1.2, cutQty: 1.23 },
+      }],
+      rejectedPatches: [{ targetIndex: 1, reason: '端子规格待人工确认' }],
+      audit: {
+        status: 'completed',
+        overallVerdict: 'needs_review',
+        summary: 'AI 初版真实反方摘要：端子规格偏松',
+      },
+    };
+    const revisedJob: AiBomJobDetail = {
+      ...sampleJob,
+      revisionCount: 1,
+      result: revisedResult,
+    };
+
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+      switch (body.action) {
+        case 'bom-list-jobs': return Response.json({ jobs: [revisedJob] });
+        case 'bom-list-projects': return Response.json({ projects: [] });
+        case 'bom-get-job': return Response.json(revisedJob);
+        case 'bom-get-page':
+          return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), {
+            status: 200,
+            headers: { 'Content-Type': 'image/png' },
+          });
+        case 'bom-list-revisions':
+          return Response.json({
+            jobId: revisedJob.id,
+            currentRevision: 1,
+            revisions: [{
+              revision: 0,
+              revisedAt: '2026-12-17T04:01:00.000Z',
+              result: initialResult,
+            }],
+          });
+        default: throw new Error(`unexpected action: ${String(body.action)}`);
+      }
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<AiBomPage userId="eng-1" />);
+    fireEvent.click(await screen.findByText('主控线束-版本A'));
+    fireEvent.click(await screen.findByRole('button', { name: '版本对比 / 排查' }));
+
+    const diffDialog = await screen.findByRole('dialog', { name: /版本对比与排查/ });
+    expect(await within(diffDialog).findByText('AI 过程排查线索（AI 初版 v0）')).toBeTruthy();
+    expect(within(diffDialog).getByText(/AI 初版真实反方摘要：端子规格偏松/)).toBeTruthy();
+    expect(within(diffDialog).queryByText(/人工修订后摘要，不应覆盖 AI 初版线索/)).toBeNull();
+    expect(within(diffDialog).getByText(/规则自动修正补丁：1 条 · 未采纳建议：1 条/)).toBeTruthy();
+    expect(within(diffDialog).getByText(/长度换算修正为米/)).toBeTruthy();
+
+    fireEvent.click(within(diffDialog).getByRole('button', { name: '查看原图' }));
+    const previewDialog = await screen.findByRole('dialog', { name: /原图预览/ });
+    expect(await within(previewDialog).findByRole('img')).toBeTruthy();
+    expect(diffDialog.compareDocumentPosition(previewDialog) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(previewDialog.parentElement?.className).toContain('z-[60]');
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /原图预览/ })).toBeNull();
+    });
+    expect(screen.getByRole('dialog', { name: /版本对比与排查/ })).toBeTruthy();
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /版本对比与排查/ })).toBeNull();
+    });
+  } finally {
+    Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: prevCreate });
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: prevRevoke });
+  }
+});

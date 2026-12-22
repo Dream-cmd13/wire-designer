@@ -1181,3 +1181,61 @@ it('拉取报价图页与修订历史，并可在复核页打开原图预览与�
     Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: prevRevoke });
   }
 });
+
+it('报价复核页从版本对比弹窗叠加打开原图预览时置顶且 Escape 逐层关闭', async () => {
+  const prevCreate = URL.createObjectURL;
+  const prevRevoke = URL.revokeObjectURL;
+  Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: vi.fn(() => 'blob:quote-stacked-0') });
+  Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() });
+  try {
+    mockApi(query => {
+      switch (query.get('action')) {
+        case 'list': return Response.json({ jobs: [completed({ revisionCount: 1 })] });
+        case 'get': return Response.json(completed({ revisionCount: 1 }));
+        case 'get-page':
+          return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), {
+            status: 200,
+            headers: { 'Content-Type': 'image/png' },
+          });
+        case 'list-revisions':
+          return Response.json({
+            jobId: 'job-1',
+            currentRevision: 1,
+            revisions: [{
+              revision: 0,
+              revisedAt: '2026-12-15T00:00:10.000Z',
+              result: { ...result, title: '产品 001 初版' },
+            }],
+          });
+        default: throw new Error(`unexpected action: ${query.get('action')}`);
+      }
+    });
+
+    render(<AiQuotePage userId="eng" />);
+    fireEvent.click(await screen.findByRole('button', { name: /产品 001.*已完成/ }));
+    fireEvent.click(await detail().findByRole('button', { name: '版本对比 / 排查' }));
+
+    const diffDialog = await screen.findByRole('dialog', { name: /版本对比与排查/ });
+    expect(await within(diffDialog).findByText('图面信息变更')).toBeTruthy();
+
+    fireEvent.click(within(diffDialog).getByRole('button', { name: '查看原图' }));
+    const previewDialog = await screen.findByRole('dialog', { name: /原图预览/ });
+    expect(await within(previewDialog).findByRole('img')).toBeTruthy();
+    expect(diffDialog.compareDocumentPosition(previewDialog) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(previewDialog.parentElement?.className).toContain('z-[60]');
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /原图预览/ })).toBeNull();
+    });
+    expect(screen.getByRole('dialog', { name: /版本对比与排查/ })).toBeTruthy();
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /版本对比与排查/ })).toBeNull();
+    });
+  } finally {
+    Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: prevCreate });
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: prevRevoke });
+  }
+});

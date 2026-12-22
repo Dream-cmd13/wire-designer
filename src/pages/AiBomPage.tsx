@@ -3312,25 +3312,16 @@ function BomWorkspace({ userId, userRole }: PageProps) {
           onCancel={() => setConfirmAction(null)}
         />
       )}
-      {previewTarget && (
-        <DrawingPagePreviewModal
-          key={previewTarget.jobId}
-          title={previewTarget.title}
-          pageCount={previewTarget.pageCount}
-          fileNames={previewTarget.fileNames}
-          fetchPage={fetchPreviewPage}
-          onClose={() => setPreviewTarget(null)}
-        />
-      )}
       {diffTarget && (
         <RevisionDiffModal
-          key={diffTarget.jobId}
+          key={`diff-${diffTarget.jobId}`}
           mode="bom"
           title={diffTarget.title}
           currentRevision={diffTarget.currentRevision}
           currentUpdatedAt={diffTarget.currentUpdatedAt}
           currentResult={diffTarget.currentResult}
           loadRevisions={loadDiffRevisions}
+          suspended={Boolean(previewTarget)}
           onClose={() => setDiffTarget(null)}
           onOpenPages={diffTarget.pageCount > 0 ? () => {
             setPreviewTarget({
@@ -3340,6 +3331,16 @@ function BomWorkspace({ userId, userRole }: PageProps) {
               fileNames: diffTarget.fileNames,
             });
           } : undefined}
+        />
+      )}
+      {previewTarget && (
+        <DrawingPagePreviewModal
+          key={`preview-${previewTarget.jobId}`}
+          title={previewTarget.title}
+          pageCount={previewTarget.pageCount}
+          fileNames={previewTarget.fileNames}
+          fetchPage={fetchPreviewPage}
+          onClose={() => setPreviewTarget(null)}
         />
       )}
     </div>

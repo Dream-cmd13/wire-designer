@@ -402,6 +402,11 @@ class BomApiTest(TestCase):
         self.wait()
         filtered_jobs = self.action('list-jobs', externalProjectNo='XM261222A3F2').json['jobs']
         self.assertEqual([row['id'] for row in filtered_jobs], [j1.json['id']])
+        for blank in ('', '   '):
+            self.assertEqual(self.action('list-jobs', externalProjectNo=blank).status_code, 400)
+        self.assertEqual({row['id'] for row in self.action('list-jobs').json['jobs']}, {j1.json['id'], j2.json['id']})
+        self.assertEqual({row['id'] for row in self.action('list-jobs', externalProjectNo=None).json['jobs']},
+                         {j1.json['id'], j2.json['id']})
 
         p1 = self.project(analysisDepth='fast', externalProjectNo='XM261222A3F2')
         p2 = self.project(analysisDepth='fast', externalProjectNo='XM261222A3F2')
@@ -415,6 +420,28 @@ class BomApiTest(TestCase):
         filtered_projects = self.action('list-projects', externalProjectNo='XM261222A3F2').json['projects']
         self.assertEqual({row['id'] for row in filtered_projects}, {p1, p2})
         self.assertNotIn(p_other, {row['id'] for row in filtered_projects})
+        for blank in ('', '   '):
+            self.assertEqual(self.action('list-projects', externalProjectNo=blank).status_code, 400)
+        self.assertEqual({row['id'] for row in self.action('list-projects').json['projects']}, {p1, p2, p_other})
+        self.assertEqual({row['id'] for row in self.action('list-projects', externalProjectNo=None).json['projects']},
+                         {p1, p2, p_other})
+
+    def test_get_page_returns_409_while_single_job_active(self):
+        job_id = 'a' * 32
+        ts = '2026-12-22T08:00:00.000+00:00'
+        for status in ('queued', 'running'):
+            with self.subTest(status=status):
+                with self.store.connection() as conn:
+                    conn.execute('DELETE FROM ai_quote_jobs WHERE id = ?', (job_id,))
+                    conn.execute("""
+                        INSERT INTO ai_quote_jobs (
+                            id, user_id, title, file_names_json, page_count, notes, quantity, mode,
+                            model_key, model_label, reasoning_effort, status, stage, created_at, updated_at, job_kind
+                        ) VALUES (?, 'internal:crm-ai', '解析中图纸', '["a.png"]', 1, '', 1, 'bom', 'gpt', 'GPT', 'high', ?, ?, ?, ?, 'bom')
+                    """, (job_id, status, 'analyzing' if status == 'running' else 'queued', ts, ts))
+                resp = self.action('get-page', jobId=job_id, pageIndex=0)
+                self.assertEqual(resp.status_code, 409)
+                self.assertIn('解析中', resp.json['error'])
 
     def test_internal_bom_jobs_are_never_auto_pruned_and_login_bom_prunes(self):
         with self.store.connection() as conn:

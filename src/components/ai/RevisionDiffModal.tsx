@@ -19,6 +19,7 @@ interface BaseProps {
   title: string;
   currentRevision: number;
   currentUpdatedAt: string;
+  suspended?: boolean;
   onClose: () => void;
   onOpenPages?: () => void;
 }
@@ -99,13 +100,15 @@ function ChangePills({ changes }: { changes: RevisionFieldChange[] }) {
   );
 }
 
-function BomDiagnostics({ result }: { result: AiBomResult }) {
+function BomDiagnostics({ result, fromInitial = false }: { result: AiBomResult; fromInitial?: boolean }) {
   const applied = result.appliedPatches ?? [];
   const rejected = result.rejectedPatches ?? [];
   return (
     <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 text-xs text-slate-700">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-        <span className="font-semibold text-slate-900">AI 过程排查线索</span>
+        <span className="font-semibold text-slate-900">
+          {fromInitial ? 'AI 过程排查线索（AI 初版 v0）' : 'AI 过程排查线索'}
+        </span>
         <span>模型：{result.modelLabel}</span>
         <span>推理强度：{result.reasoningEffort}</span>
         <span>反方复核：{result.criticModelLabel || '未调用'}</span>
@@ -184,6 +187,7 @@ export function RevisionDiffModal(props: RevisionDiffModalProps) {
     currentUpdatedAt,
     currentResult,
     loadRevisions,
+    suspended = false,
     onClose,
     onOpenPages,
   } = props;
@@ -193,6 +197,7 @@ export function RevisionDiffModal(props: RevisionDiffModalProps) {
   const [changedOnly, setChangedOnly] = useState(true);
 
   useEffect(() => {
+    if (suspended) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.stopPropagation();
@@ -201,7 +206,7 @@ export function RevisionDiffModal(props: RevisionDiffModalProps) {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
+  }, [onClose, suspended]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -240,6 +245,9 @@ export function RevisionDiffModal(props: RevisionDiffModalProps) {
     () => (loadState.status === 'ready' ? loadState.entries : []),
     [loadState],
   );
+  const initialBomEntry = mode === 'bom'
+    ? entries.find(e => e.revision === 0) ?? null
+    : null;
   const effectiveBaseRev = selectedBase !== null && entries.some(e => e.revision === selectedBase)
     ? selectedBase
     : entries[0]?.revision ?? null;
@@ -315,7 +323,10 @@ export function RevisionDiffModal(props: RevisionDiffModalProps) {
 
         <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-5">
           {mode === 'bom' ? (
-            <BomDiagnostics result={currentResult} />
+            <BomDiagnostics
+              result={(initialBomEntry?.result as AiBomResult | undefined) ?? currentResult}
+              fromInitial={Boolean(initialBomEntry && currentRevision > 0)}
+            />
           ) : (
             <QuoteDiagnostics result={currentResult} />
           )}

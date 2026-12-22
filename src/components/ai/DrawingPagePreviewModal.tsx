@@ -133,7 +133,7 @@ export function DrawingPagePreviewModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/70 p-3 backdrop-blur-xs sm:p-5"
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-900/70 p-3 backdrop-blur-xs sm:p-5"
       onClick={onClose}
     >
       <div
