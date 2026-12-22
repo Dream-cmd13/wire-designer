@@ -13,7 +13,14 @@ from werkzeug.exceptions import RequestEntityTooLarge
 
 from . import observability as obs
 from . import bom_extract, catalog_match, diag, pipeline
-from .jobs import BOM_FAILURE_ERROR, FAILURE_ERROR, STANDARD_NAMES, JobStore, build_run_metrics
+from .jobs import (
+    BOM_FAILURE_ERROR,
+    FAILURE_ERROR,
+    STANDARD_NAMES,
+    JobStore,
+    build_run_metrics,
+    normalize_external_project_no,
+)
 
 
 class QuoteApp(Flask):
@@ -413,10 +420,13 @@ def quote():
     elif request.method == 'DELETE':
         set_action('delete')
     elif action in PROJECT_ACTIONS | {'get', 'list', 'download', 'revise', 'cancel', 'delete',
+                                      'get-page', 'list-revisions',
                                       'list-extended-rates', 'save-extended-rates', 'reset-extended-rates'}:
         set_action(action)
     if (is_project_action or project_upload) and (request.method != 'POST' or request.query_string):
         return {'error': '项目操作仅支持无查询参数的 POST。'}, 400
+    if action in ('get-page', 'list-revisions') and (request.method != 'POST' or request.query_string):
+        return {'error': '该操作仅支持无查询参数的 POST。'}, 400
     try:
         user_id, settings, error = read_actor(request.headers.get('Authorization', ''), creating and not project_upload)
     except pipeline.QuoteError as error:
@@ -502,6 +512,24 @@ def quote():
             contents, name = workbook
             return send_file(contents, mimetype=WORKBOOK_MIME, as_attachment=True,
                              download_name=name, etag=False)
+        if action == 'get-page':
+            page_index = body.get('pageIndex')
+            if type(page_index) is not int:
+                return {'error': '页码必须为整数。'}, 400
+            try:
+                page = store.read_page(user_id, job_id, page_index, kind='quote')
+            except pipeline.QuoteError as error:
+                if code := obs.code_of(error, None):
+                    obs.mark(code)
+                return {'error': str(error)}, error.status
+            if not page:
+                return NOT_FOUND, 404
+            contents, name = page
+            return send_file(contents, mimetype='image/png', as_attachment=False,
+                             download_name=name, etag=False)
+        if action == 'list-revisions':
+            revisions = store.list_revisions(user_id, job_id, kind='quote')
+            return revisions if revisions is not None else (NOT_FOUND, 404)
         if action == 'revise':
             try:
                 revision_payload = {k: v for k, v in body.items() if k not in ('action', 'jobId')} if isinstance(payload, dict) else payload
@@ -590,7 +618,7 @@ def submit_job(user_id, settings):
         app.logger.error('AI quote failed (%s)', obs.exception_type(error, request.headers.get('Authorization', '').removeprefix('Bearer '), request.headers.get('X-Internal-Token')))
         return {'error': FAILURE_ERROR}, 500
 
-INTERNAL_JOB_ACTIONS = {'revise-job', 'list-jobs', 'get-job', 'cancel-job', 'delete-job'}
+INTERNAL_JOB_ACTIONS = {'revise-job', 'list-jobs', 'get-job', 'cancel-job', 'delete-job', 'get-page', 'list-revisions'}
 INTERNAL_PROJECT_ACTIONS = PROJECT_ACTIONS - {
     'rebuild-project-workbook', 'revise-project-prices', 'download-project',
 }
@@ -655,7 +683,7 @@ def internal_bom_upload(user_id, *, allow_channel_field=False):
     if project_upload:
         fields.update(('projectId', 'clientItemId', 'itemOrder', 'partNo', 'title', 'qtyPerSet', 'quantity', 'included'))
     else:
-        fields.update(('modelKey', 'analysisDepth', 'criticModelKey', 'reasoningEffort', 'bypassCache'))
+        fields.update(('modelKey', 'analysisDepth', 'criticModelKey', 'reasoningEffort', 'bypassCache', 'externalProjectNo'))
         if form.get('bypassCache', 'false') not in ('true', 'false'):
             raise pipeline.QuoteError('强制重新识图参数无效。', 400)
     if (set(form) - fields or set(request.files) - {'drawings'}
@@ -699,6 +727,7 @@ def internal_bom_upload(user_id, *, allow_channel_field=False):
     depth = form.get('analysisDepth', 'smart')
     critic_key = form.get('criticModelKey', 'auto')
     effort = form.get('reasoningEffort', 'high')
+    external_project_no = normalize_external_project_no(form.get('externalProjectNo'))
     if (model_key not in ('auto', 'gemini', 'gpt') or depth not in bom_extract.ANALYSIS_DEPTHS
             or critic_key not in ('auto', *pipeline.CRITIC_MODEL_KEYS) or effort not in pipeline.REASONING_EFFORTS):
         raise pipeline.QuoteError('分析模型、深度或推理强度无效。', 400)
@@ -706,6 +735,7 @@ def internal_bom_upload(user_id, *, allow_channel_field=False):
     return get_store().submit_bom_job(
         user_id, files, notes, channel.key, channel, effort, depth, critic.key if critic else None, critic,
         selection=(model_key, critic_key), bypass_cache=form.get('bypassCache') == 'true',
+        external_project_no=external_project_no,
     ), 202
 
 
@@ -725,7 +755,9 @@ def internal_bom_action(user_id, body):
     if action == 'create-project':
         return get_store().create_bom_project(user_id, {key: value for key, value in body.items() if key != 'action'}), 201
     if action in ('list-jobs', 'list-projects'):
-        allowed = {'limit'}
+        allowed = {'limit', 'externalProjectNo'}
+    elif action == 'get-page':
+        allowed = {'jobId', 'pageIndex'}
     elif action in INTERNAL_JOB_ACTIONS:
         allowed = {'jobId'}
     else:
@@ -746,13 +778,28 @@ def internal_bom_action(user_id, body):
     store = get_store()
     job_id, project_id = body.get('jobId'), body.get('projectId')
     if action == 'list-jobs':
-        return {'jobs': store.list_bom_jobs(user_id, limit)}
+        ext_no = normalize_external_project_no(body.get('externalProjectNo'))
+        return {'jobs': store.list_bom_jobs(user_id, limit, external_project_no=ext_no)}
     if action == 'list-projects':
-        return {'projects': store.list_bom_projects(user_id, limit)}
+        ext_no = normalize_external_project_no(body.get('externalProjectNo'))
+        return {'projects': store.list_bom_projects(user_id, limit, external_project_no=ext_no)}
     if action in INTERNAL_JOB_ACTIONS or action in ('remove-project-item', 'retry-project-item'):
         if not isinstance(job_id, str) or not job_id.strip():
             raise pipeline.QuoteError('请指定 BOM 任务或子图。', 400)
     if action in INTERNAL_JOB_ACTIONS:
+        if action == 'get-page':
+            page_index = body.get('pageIndex')
+            if type(page_index) is not int:
+                raise pipeline.QuoteError('页码必须为整数。', 400)
+            page = store.read_page(user_id, job_id, page_index, kind='bom')
+            if page is None:
+                return NOT_FOUND, 404
+            contents, name = page
+            return send_file(contents, mimetype='image/png', as_attachment=False,
+                             download_name=name, etag=False)
+        if action == 'list-revisions':
+            revisions = store.list_revisions(user_id, job_id, kind='bom')
+            return revisions if revisions is not None else (NOT_FOUND, 404)
         if action == 'delete-job':
             status = store.delete_bom_job(user_id, job_id)
             if status == 409:

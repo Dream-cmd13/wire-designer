@@ -38,7 +38,7 @@ POLL = set('get get-job get-project list list-jobs list-projects'.split())
 ACTIONS = POLL | set("""create submit upload-project-item create-project remove-project-item start-project
     retry-project-item retry-project-failed rebuild-project-workbook revise-project-prices cancel-project
     delete-project download-project list-extended-rates save-extended-rates reset-extended-rates
-    get-model-pricing save-model-pricing download revise cancel delete revise-job cancel-job delete-job unknown""".split())
+    get-model-pricing save-model-pricing download revise cancel delete revise-job cancel-job delete-job get-page list-revisions unknown""".split())
 STAGES = set('draft queued running extracting analyzing researching auditing building publishing completed failed cancelled partial_failed rendering auth revision download cleanup recovery dispatch'.split())
 STATUSES = set('draft queued running completed failed partial_failed cancelled'.split())
 OUTCOMES = set('ok failed rejected degraded skipped cancelled unknown'.split())
@@ -235,16 +235,16 @@ format_context_for_prompt format_match fragments get get_bom_job get_bom_project
 graphics_risk grid_only has_price_signal historical_model_tokens historical_spec http_status_error
 inflight_limit initialize inspection_digest internal_bom internal_bom_action internal_bom_upload invalidate
 is_alphanumeric_model is_historical_alphanumeric_model is_object is_searchable_material iter_stream_events
-job_lock json_data label labor_reference labor_row list list_bom_jobs list_bom_projects list_projects
+job_lock json_data label labor_reference labor_row list list_bom_jobs list_bom_projects list_projects list_revisions
 load_channel load_page_context load_rois load_search_config log_upstream_failure lookup mark_pending
 match_historical_material match_material matches material_groups material_price_changed material_source
-merge_engineering model_key name_key no_store normalize normalize_bom_items normalized_box now
+merge_engineering model_key name_key no_store normalize normalize_bom_items normalize_external_project_no normalized_box now
 numeric_model_key numeric_token_key on_audit original_rows outside page_content parse_revision png_record
 prepare_images prepare_quote project project_action project_copy_price project_evidence project_item
 project_items project_models project_order_quantity project_paths project_result_hold project_row
 project_snapshot project_stage project_view project_worker_active prompt prompt_page prune publish
 publish_project publish_rois pure quantity quote read_actor read_internal_caller read_model_output
-read_model_stream read_project_workbook read_settings read_text_blocks read_workbook read_workbook_locked
+read_model_stream read_page read_project_workbook read_settings read_text_blocks read_workbook read_workbook_locked
 rebuild_project rebuild_quote refresh_project_counts refresh_project_result release_reservation
 remove_bom_project_item remove_file remove_project_item remove_workbook render_pages replace_extended_rates
 request request_results reserve reset_extended_rates reset_store resolve_models retry_after_seconds revise

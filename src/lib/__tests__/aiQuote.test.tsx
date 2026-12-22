@@ -3,7 +3,15 @@ import { readFileSync } from 'node:fs';
 import { afterEach, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { strToU8, zipSync } from 'fflate';
-import { listAiQuoteJobs, type AiQuoteJobDetail, type AiQuoteResult, type AiQuoteRevisionPayload, type ExtendedLaborRateItem } from '@/lib/aiQuote';
+import {
+  fetchAiQuotePageBlob,
+  listAiQuoteJobRevisions,
+  listAiQuoteJobs,
+  type AiQuoteJobDetail,
+  type AiQuoteResult,
+  type AiQuoteRevisionPayload,
+  type ExtendedLaborRateItem,
+} from '@/lib/aiQuote';
 import AiQuotePage from '@/pages/AiQuotePage';
 
 vi.mock('@/lib/supabaseClient', () => ({ supabase: { auth: { getSession: async () => ({
@@ -1120,4 +1128,56 @@ it('取消与成功响应校验错误保留原语义', async () => {
   await expect(listAiQuoteJobs('eng', controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
   expect(send).not.toHaveBeenCalled();
   await expect(listAiQuoteJobs('eng')).rejects.toThrow('服务响应无效，请稍后再试。');
+});
+
+it('拉取报价图页与修订历史，并可在复核页打开原图预览与版本对比弹窗', async () => {
+  const prevCreate = URL.createObjectURL;
+  const prevRevoke = URL.revokeObjectURL;
+  Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: vi.fn(() => 'blob:quote-page-0') });
+  Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() });
+  try {
+    mockApi(query => {
+      switch (query.get('action')) {
+        case 'list': return Response.json({ jobs: [completed({ revisionCount: 1 })] });
+        case 'get': return Response.json(completed({ revisionCount: 1 }));
+        case 'get-page':
+          return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), {
+            status: 200,
+            headers: { 'Content-Type': 'image/png' },
+          });
+        case 'list-revisions':
+          return Response.json({
+            jobId: 'job-1',
+            currentRevision: 1,
+            revisions: [{
+              revision: 0,
+              revisedAt: '2026-12-15T00:00:10.000Z',
+              result: { ...result, title: '产品 001 初版' },
+            }],
+          });
+        default: throw new Error(`unexpected action: ${query.get('action')}`);
+      }
+    });
+
+    const blob = await fetchAiQuotePageBlob('eng', 'job-1', 0);
+    expect(blob.type).toBe('image/png');
+    const history = await listAiQuoteJobRevisions('eng', 'job-1');
+    expect(history.revisions).toHaveLength(1);
+
+    render(<AiQuotePage userId="eng" />);
+    fireEvent.click(await screen.findByRole('button', { name: /产品 001.*已完成/ }));
+
+    fireEvent.click(await detail().findByRole('button', { name: '查看原图（3 页）' }));
+    const imgDialog = await screen.findByRole('dialog', { name: /原图预览/ });
+    expect(await within(imgDialog).findByRole('img')).toBeTruthy();
+    fireEvent.click(within(imgDialog).getByRole('button', { name: '关闭原图预览' }));
+
+    fireEvent.click(detail().getByRole('button', { name: '版本对比 / 排查' }));
+    const diffDialog = await screen.findByRole('dialog', { name: /版本对比与排查/ });
+    expect(await within(diffDialog).findByText('图面信息变更')).toBeTruthy();
+    expect(within(diffDialog).getByText('产品 001 初版')).toBeTruthy();
+  } finally {
+    Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: prevCreate });
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: prevRevoke });
+  }
 });

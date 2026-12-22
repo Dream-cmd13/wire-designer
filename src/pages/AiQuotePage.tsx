@@ -1,5 +1,7 @@
 import { ProjectBatchPanel, type ProjectBatchImport } from '@/components/aiQuote/ProjectBatchPanel';
 import { ProjectReview } from '@/components/aiQuote/ProjectReview';
+import { DrawingPagePreviewModal } from '@/components/ai/DrawingPagePreviewModal';
+import { RevisionDiffModal } from '@/components/ai/RevisionDiffModal';
 import { RunCostSummaryBar } from '@/components/ai/RunCostSummaryBar';
 import { ConfirmToast } from '@/components/shared/ConfirmToast';
 import { DeleteConfirmToast } from '@/components/shared/DeleteConfirmToast';
@@ -15,6 +17,8 @@ import {
   EyeOff,
   FileSpreadsheet,
   FileText,
+  GitCompareArrows,
+  Image as ImageIcon,
   LoaderCircle,
   PanelLeftClose,
   PanelLeftOpen,
@@ -41,9 +45,11 @@ import {
   cancelAiQuoteJob,
   deleteAiQuoteJob,
   downloadAiQuoteWorkbook,
+  fetchAiQuotePageBlob,
   getAiQuoteJob,
   isActiveAiQuoteJob,
   isAiQuoteReasoningEffort,
+  listAiQuoteJobRevisions,
   listAiQuoteJobs,
   listExtendedLaborRates,
   resetExtendedLaborRates,
@@ -60,7 +66,7 @@ import {
   type AiQuoteMaterialUnit,
   type AiQuoteRevisionPayload,
   type ExtendedLaborRateItem,
-  type ProjectRevision, type QuoteProject, type QuoteProjectHistory,
+  type ProjectItem, type ProjectRevision, type QuoteProject, type QuoteProjectHistory,
   PROJECT_STATUS_LABELS, isActiveProject, listQuoteProjects, quoteProjectAction, deleteQuoteProject, downloadQuoteProject,
 } from '@/lib/aiQuote';
 import {
@@ -324,7 +330,17 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
   sidebarCollapsed: boolean; onToggleSidebar: () => void; onSetSidebarCollapsed: (collapsed: boolean) => void;
 }) {
   const [editing, setEditing] = useState(false);
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [diffOpen, setDiffOpen] = useState(false);
   const [suggestion, setSuggestion] = useState<AiQuoteAuditFinding>();
+  const fetchPage = useCallback(
+    (pageIndex: number, signal: AbortSignal) => fetchAiQuotePageBlob(userId, job.id, pageIndex, signal),
+    [userId, job.id],
+  );
+  const loadRevisions = useCallback(
+    (signal: AbortSignal) => listAiQuoteJobRevisions(userId, job.id, signal),
+    [userId, job.id],
+  );
   const sidebarBeforeRevisionRef = useRef<boolean | null>(null);
   const findings = result.auditFindings ?? [];
   const auditTitle = result.evidenceSummary?.audit.status === 'skipped' ? '工程规则' : '反方挑刺';
@@ -381,9 +397,22 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
   const visibleFindings = effectiveFindingsExpanded ? sortedFindings : sortedFindings.slice(0, DEFAULT_VISIBLE_FINDINGS);
 
   if (editing) {
-    return <RevisionEditor userId={userId} jobId={job.id} result={result} suggestion={suggestion}
-      sidebarCollapsed={sidebarCollapsed} onToggleSidebar={onToggleSidebar} quantityLocked={quantityLocked}
-      onClose={closeRevision} onSaved={next => { onRevised(next); closeRevision(); }} />;
+    return <>
+      <RevisionEditor userId={userId} jobId={job.id} result={result} suggestion={suggestion}
+        sidebarCollapsed={sidebarCollapsed} onToggleSidebar={onToggleSidebar} quantityLocked={quantityLocked}
+        onViewPages={job.pageCount > 0 ? () => setPreviewOpen(true) : undefined}
+        onClose={closeRevision} onSaved={next => { onRevised(next); closeRevision(); }} />
+      {previewOpen && (
+        <DrawingPagePreviewModal
+          key={job.id}
+          title={result.title || job.title}
+          pageCount={job.pageCount}
+          fileNames={job.fileNames}
+          fetchPage={fetchPage}
+          onClose={() => setPreviewOpen(false)}
+        />
+      )}
+    </>;
   }
 
   const tabs: Array<{ id: ReviewSectionFilter; label: string; count?: number; tone?: 'amber' | 'slate' }> = [
@@ -412,6 +441,14 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
             className="hidden items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 lg:inline-flex">
             {sidebarCollapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
             {sidebarCollapsed ? '展开资料栏' : '宽屏复核'}
+          </button>
+          {job.pageCount > 0 && (
+            <button type="button" className={secondary} onClick={() => setPreviewOpen(true)}>
+              <ImageIcon size={15} />查看原图（{job.pageCount} 页）
+            </button>
+          )}
+          <button type="button" className={secondary} onClick={() => setDiffOpen(true)}>
+            <GitCompareArrows size={15} />版本对比 / 排查
           </button>
           <button type="button" className={secondary} disabled={!allowRevision} onClick={() => openRevision()}>
             <Pencil size={15} />在线修订
@@ -755,6 +792,29 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
 
       <p className="pb-2 text-xs text-slate-500">工作簿含内部成本与原图，仅供内部工程复核，可在历史记录中重复下载。</p>
     </div>
+    {previewOpen && (
+      <DrawingPagePreviewModal
+        key={job.id}
+        title={result.title || job.title}
+        pageCount={job.pageCount}
+        fileNames={job.fileNames}
+        fetchPage={fetchPage}
+        onClose={() => setPreviewOpen(false)}
+      />
+    )}
+    {diffOpen && (
+      <RevisionDiffModal
+        key={job.id}
+        mode="quote"
+        title={result.title || job.title}
+        currentRevision={revisionCount}
+        currentUpdatedAt={job.updatedAt}
+        currentResult={result}
+        loadRevisions={loadRevisions}
+        onClose={() => setDiffOpen(false)}
+        onOpenPages={job.pageCount > 0 ? () => setPreviewOpen(true) : undefined}
+      />
+    )}
   </div>;
 }
 
@@ -859,12 +919,13 @@ function serializeRevisionState(draft: AiQuoteRevisionPayload, questionItems: Dr
   });
 }
 
-function RevisionEditor({ jobId, userId, result, suggestion, sidebarCollapsed, onToggleSidebar, onClose, onSaved, quantityLocked = false }: {
+function RevisionEditor({ jobId, userId, result, suggestion, sidebarCollapsed, onToggleSidebar, onClose, onSaved, quantityLocked = false, onViewPages }: {
   quantityLocked?: boolean;
   suggestion?: AiQuoteAuditFinding;
   jobId: string; userId: string; result: AiQuoteResult;
   sidebarCollapsed: boolean; onToggleSidebar: () => void;
   onClose: () => void; onSaved: (job: AiQuoteJobDetail) => void;
+  onViewPages?: () => void;
 }) {
   const [draft, setDraft] = useState(() => buildInitialDraft(result, suggestion));
   const [questionItems, setQuestionItems] = useState<DraftQuestionItem[]>(() => buildInitialQuestions(result.questions));
@@ -1050,6 +1111,12 @@ function RevisionEditor({ jobId, userId, result, suggestion, sidebarCollapsed, o
           <button type="button" onClick={() => scrollToLaborRow(firstMissingLaborIndex)}
             className="rounded-full bg-amber-100 px-2.5 py-1 text-xs font-medium text-amber-900 transition-colors hover:bg-amber-200/80">
             待填工价 {missingLaborPriceCount}
+          </button>
+        )}
+        {onViewPages && (
+          <button type="button" onClick={onViewPages}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-900">
+            <ImageIcon size={14} />查看原图
           </button>
         )}
         <button type="button" onClick={onToggleSidebar}
@@ -1514,6 +1581,12 @@ function QuoteWorkspace({ userId, userRole }: PageProps) {
     | { kind: 'delete-job'; job: AiQuoteJobSummary }
     | null
   >(null);
+  const [projectPreviewItem, setProjectPreviewItem] = useState<ProjectItem | null>(null);
+  const fetchProjectPreviewPage = useCallback(
+    (pageIndex: number, signal: AbortSignal) =>
+      fetchAiQuotePageBlob(userId, projectPreviewItem?.id ?? '', pageIndex, signal),
+    [userId, projectPreviewItem?.id],
+  );
   const [showExtendedRates, setShowExtendedRates] = useState(false);
   const [modelKey, setModelKey] = useState<AiQuoteModelKey>('gemini');
   const [analysisDepth, setAnalysisDepth] = useState<AiQuoteDepth>(DEFAULT_AI_QUOTE_DEPTH);
@@ -2088,6 +2161,7 @@ function QuoteWorkspace({ userId, userRole }: PageProps) {
           onRebuild={() => performProject('rebuild-project-workbook')}
           onRevise={payload => performProject('revise-project-prices', payload)}
           onRemove={jobId => performProject('remove-project-item', { jobId })}
+          onViewItemPages={item => setProjectPreviewItem(item)}
           onDownload={() => void mutateProject(signal => downloadQuoteProject(userId, activeProject, signal))}
           renderItem={item => item.result && <Review key={item.id} job={{ ...item, status: 'completed', stage: 'completed' }}
             runSummary={showMetrics && <RunCostSummaryBar userId={userId} metrics={item.runMetrics} />}
@@ -2259,6 +2333,16 @@ function QuoteWorkspace({ userId, userRole }: PageProps) {
           void runAction(job, 'delete');
         }}
         onCancel={() => setConfirmAction(null)}
+      />
+    )}
+    {projectPreviewItem && (
+      <DrawingPagePreviewModal
+        key={projectPreviewItem.id}
+        title={`${projectPreviewItem.partNo} · ${projectPreviewItem.title}`}
+        pageCount={projectPreviewItem.pageCount}
+        fileNames={projectPreviewItem.fileNames}
+        fetchPage={fetchProjectPreviewPage}
+        onClose={() => setProjectPreviewItem(null)}
       />
     )}
   </div>;

@@ -10,6 +10,8 @@ import {
   buildSingleBomWorkbook,
   buildSingleBomJsonPayload,
   copyTextToClipboard,
+  fetchAiBomPageBlob,
+  listAiBomJobRevisions,
   listAiBomJobs,
   sanitizeExcelCell,
   type AiBomJobDetail,
@@ -985,4 +987,60 @@ it('取消与成功响应校验错误保留原语义', async () => {
   await expect(listAiBomJobs('eng-1', controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
   expect(send).not.toHaveBeenCalled();
   await expect(listAiBomJobs('eng-1')).rejects.toThrow('服务响应无效，请稍后再试。');
+});
+
+it('拉取 BOM 图页与修订历史，并可在页面打开原图预览与版本对比弹窗', async () => {
+  const prevCreate = URL.createObjectURL;
+  const prevRevoke = URL.revokeObjectURL;
+  Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: vi.fn(() => 'blob:bom-page-0') });
+  Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() });
+  try {
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+      switch (body.action) {
+        case 'bom-list-jobs': return Response.json({ jobs: [{ ...sampleJob, externalProjectNo: 'XM261222A3F2' }] });
+        case 'bom-list-projects': return Response.json({ projects: [] });
+        case 'bom-get-job': return Response.json({ ...sampleJob, revisionCount: 1, externalProjectNo: 'XM261222A3F2' });
+        case 'bom-get-page':
+          return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), {
+            status: 200,
+            headers: { 'Content-Type': 'image/png' },
+          });
+        case 'bom-list-revisions':
+          return Response.json({
+            jobId: sampleJob.id,
+            currentRevision: 1,
+            revisions: [{
+              revision: 0,
+              revisedAt: '2026-12-17T04:01:00.000Z',
+              result: { ...sampleResult, title: '主控线束-初版' },
+            }],
+          });
+        default: throw new Error(`unexpected action: ${String(body.action)}`);
+      }
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const blob = await fetchAiBomPageBlob('eng-1', sampleJob.id, 0);
+    expect(blob.type).toBe('image/png');
+    const history = await listAiBomJobRevisions('eng-1', sampleJob.id);
+    expect(history.currentRevision).toBe(1);
+
+    render(<AiBomPage userId="eng-1" />);
+    fireEvent.click(await screen.findByText('主控线束-版本A'));
+    expect(await screen.findByText('项目 XM261222A3F2')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: '查看原图（2 页）' }));
+    const imgDialog = await screen.findByRole('dialog', { name: /原图预览/ });
+    expect(await within(imgDialog).findByRole('img')).toBeTruthy();
+    fireEvent.click(within(imgDialog).getByRole('button', { name: '关闭原图预览' }));
+
+    fireEvent.click(screen.getByRole('button', { name: '版本对比 / 排查' }));
+    const diffDialog = await screen.findByRole('dialog', { name: /版本对比与排查/ });
+    expect(await within(diffDialog).findByText('图面信息变更')).toBeTruthy();
+    expect(within(diffDialog).getByText('主控线束-初版')).toBeTruthy();
+  } finally {
+    Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: prevCreate });
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: prevRevoke });
+  }
 });

@@ -170,7 +170,7 @@ class P0(unittest.TestCase):
                 self.assertEqual(bool(detail['criticModelLabel']), len(expected)==2)
                 bom_extract.assert_pure(detail)
                 self.assertFalse(list(store.pending.iterdir()))
-                self.assertFalse(list(store.pages.iterdir()))
+                self.assertTrue((store.pages / job['id'] / 'page-0.png').is_file())
         with store.connection() as connection:
             self.assertEqual(connection.execute('pragma integrity_check').fetchone()[0], 'ok')
             row = dict(connection.execute('SELECT * FROM ai_quote_jobs LIMIT 1').fetchone())

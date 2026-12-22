@@ -208,7 +208,7 @@ class StoreTest(TestCase):
         job = self.submit()
         body = payload(job)
         self.assertFalse(list(self.store.pending.iterdir()))
-        self.assertFalse(list(self.store.pages.iterdir()))
+        self.assertTrue((self.store.pages / job['id'] / 'page-0.png').is_file())
         self.request(body, 'B', 404)
         for bad in (True, None, -1, '0', .5):
             self.request(dict(body, expectedRevision=bad), status=400)

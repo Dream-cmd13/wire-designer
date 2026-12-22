@@ -490,3 +490,39 @@ export async function downloadAiQuoteWorkbook(userId: string, job: AiQuoteJobSum
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+
+export interface AiQuoteRevisionEntry {
+  revision: number;
+  revisedAt: string;
+  result: AiQuoteResult;
+}
+
+export interface AiQuoteRevisionHistory {
+  jobId: string;
+  currentRevision: number;
+  revisions: AiQuoteRevisionEntry[];
+}
+
+export async function fetchAiQuotePageBlob(
+  userId: string,
+  jobId: string,
+  pageIndex: number,
+  signal?: AbortSignal,
+): Promise<Blob> {
+  const response = await postJsonAction(userId, { action: 'get-page', jobId, pageIndex }, signal);
+  if (!response.headers.get('Content-Type')?.startsWith('image/png')) {
+    throw new Error('图页响应格式无效，请稍后再试。');
+  }
+  const blob = await response.blob();
+  signal?.throwIfAborted();
+  return blob;
+}
+
+export async function listAiQuoteJobRevisions(
+  userId: string,
+  jobId: string,
+  signal?: AbortSignal,
+): Promise<AiQuoteRevisionHistory> {
+  const response = await postJsonAction(userId, { action: 'list-revisions', jobId }, signal);
+  return readQuoteJson<AiQuoteRevisionHistory>(response, 'revisions', Array.isArray);
+}

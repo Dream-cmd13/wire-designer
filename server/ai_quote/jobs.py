@@ -82,6 +82,19 @@ def build_run_metrics(row, pricing):
     return dict(wallMs=wall, usage=usage, byChannel=channels, usagePartial=partial, estimatedCost=cost)
 
 
+def normalize_external_project_no(value):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise pipeline.QuoteError('外部项目编号必须为文本。', 400)
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > 100 or re.search(r'[\x00-\x1f\x7f]', cleaned):
+        raise pipeline.QuoteError('外部项目编号长度不能超过 100 个字符且不能包含控制字符。', 400)
+    return cleaned
+
+
 def serialize(row, detail=False):
     fields = {
         'id': 'id', 'title': 'title', 'pageCount': 'page_count', 'quantity': 'quantity',
@@ -90,6 +103,7 @@ def serialize(row, detail=False):
         'criticModelLabel': 'critic_model_label', 'reasoningEffort': 'reasoning_effort', 'status': 'status', 'stage': 'stage',
         'createdAt': 'created_at', 'startedAt': 'started_at', 'finishedAt': 'finished_at',
         'updatedAt': 'updated_at', 'revisionCount': 'revision_count', 'failedStage': 'failed_stage',
+        'externalProjectNo': 'external_project_no',
     }
     result = {key: row[column] for key, column in fields.items()}
     if row['job_kind'] == 'bom':
@@ -127,6 +141,7 @@ PROJECT_FIELDS = {
     'itemCount': 'item_count', 'completedCount': 'completed_count', 'failedCount': 'failed_count',
     'revisionCount': 'revision_count', 'createdAt': 'created_at', 'startedAt': 'started_at',
     'finishedAt': 'finished_at', 'updatedAt': 'updated_at',
+    'externalProjectNo': 'external_project_no',
 }
 PROJECT_NOT_FOUND = '未找到该报价项目或子图。'
 BOM_PROJECT_NOT_FOUND = '未找到该 BOM 项目或子图。'
@@ -170,6 +185,7 @@ class BomProjectOptions(ProjectDemand):
     analysisDepth: bom_extract.AnalysisDepth = 'smart'
     modelKey: bom_extract.ModelKey = 'auto'
     criticModelKey: bom_extract.CriticModelKey = 'auto'
+    externalProjectNo: str | None = None
 
 
 class ProjectPrice(pipeline.RevisionFields):
@@ -423,6 +439,12 @@ class JobStore:
                 )
             """)
             connection.execute("""
+                CREATE TABLE IF NOT EXISTS ai_quote_revisions (
+                    user_id TEXT NOT NULL, job_id TEXT NOT NULL, revision INTEGER NOT NULL,
+                    previous_result_json TEXT NOT NULL, revised_at TEXT NOT NULL, PRIMARY KEY (user_id, job_id, revision)
+                )
+            """)
+            connection.execute("""
                 CREATE TABLE IF NOT EXISTS ai_quote_jobs (
                     id TEXT PRIMARY KEY, user_id TEXT NOT NULL, title TEXT NOT NULL,
                     file_names_json TEXT NOT NULL, page_count INTEGER NOT NULL,
@@ -447,6 +469,7 @@ class JobStore:
                 ('included', 'INTEGER NOT NULL DEFAULT 1'), ('client_item_id', 'TEXT'),
                 ('job_kind', "TEXT NOT NULL DEFAULT 'quote'"),
                 ('usage_json', 'TEXT'),
+                ('external_project_no', 'TEXT'),
             ):
                 if name not in columns:
                     connection.execute(f'ALTER TABLE ai_quote_jobs ADD COLUMN {name} {definition}')
@@ -468,8 +491,12 @@ class JobStore:
                 connection.execute("ALTER TABLE ai_quote_projects ADD COLUMN job_kind TEXT NOT NULL DEFAULT 'quote'")
             if 'usage_json' not in project_columns:
                 connection.execute('ALTER TABLE ai_quote_projects ADD COLUMN usage_json TEXT')
+            if 'external_project_no' not in project_columns:
+                connection.execute('ALTER TABLE ai_quote_projects ADD COLUMN external_project_no TEXT')
             connection.execute('CREATE INDEX IF NOT EXISTS idx_ai_quote_projects_user_created ON ai_quote_projects(user_id, created_at DESC)')
             connection.execute('CREATE INDEX IF NOT EXISTS idx_ai_quote_jobs_project_order ON ai_quote_jobs(project_id, item_order)')
+            connection.execute('CREATE INDEX IF NOT EXISTS idx_ai_quote_jobs_external_no ON ai_quote_jobs(user_id, job_kind, external_project_no)')
+            connection.execute('CREATE INDEX IF NOT EXISTS idx_ai_quote_projects_external_no ON ai_quote_projects(user_id, job_kind, external_project_no)')
             connection.execute("""
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_ai_quote_jobs_project_client_item
                 ON ai_quote_jobs(project_id, client_item_id) WHERE project_id IS NOT NULL AND client_item_id IS NOT NULL
@@ -519,6 +546,9 @@ class JobStore:
             retained = {row[0] for row in connection.execute('SELECT id FROM ai_quote_jobs WHERE project_id IS NOT NULL')}
             project_revisions = {f"project-{row['id']}": row['revision_count'] for row in connection.execute(
                 "SELECT id, revision_count FROM ai_quote_projects WHERE job_kind = 'quote'")}
+            completed_pages = {row['id'] for row in connection.execute(
+                "SELECT id FROM ai_quote_jobs WHERE status = 'completed' AND job_kind IN ('quote', 'bom')"
+            )}
             completed = {row['id']: row['revision_count'] for row in connection.execute(
                 "SELECT id, revision_count FROM ai_quote_jobs WHERE status = 'completed' AND job_kind = 'quote'"
             )}
@@ -536,7 +566,7 @@ class JobStore:
                               item_count=project['item_count'], completed_count=project['completed_count'],
                               failed_count=project['failed_count'])
         for folder in self.pages.iterdir():
-            if folder.is_dir() and folder.name not in completed and folder.name not in retained:
+            if folder.is_dir() and folder.name not in completed_pages and folder.name not in retained:
                 remove_tree(folder, 'orphan')
         revisions = {**completed, **project_revisions}
         for backup in self.workbooks.glob('*.revision-*.bak'):
@@ -638,11 +668,19 @@ class JobStore:
             view['aggregatedBom'] = view['summary']['aggregatedBom'] if view['summary'] else []
         return bom_extract.pure(view) if row['job_kind'] == 'bom' else view
 
-    def list_projects(self, user_id, limit, *, kind='quote'):
+    def list_projects(self, user_id, limit, *, kind='quote', external_project_no=None):
+        ext_no = normalize_external_project_no(external_project_no)
         with self.connection() as connection:
-            rows = connection.execute("""
-                SELECT * FROM ai_quote_projects WHERE user_id = ? AND job_kind = ? ORDER BY created_at DESC, rowid DESC LIMIT ?
-            """, (user_id, kind, limit)).fetchall()
+            if ext_no is not None:
+                rows = connection.execute("""
+                    SELECT * FROM ai_quote_projects WHERE user_id = ? AND job_kind = ? AND external_project_no = ?
+                    ORDER BY created_at DESC, rowid DESC LIMIT ?
+                """, (user_id, kind, ext_no, limit)).fetchall()
+            else:
+                rows = connection.execute("""
+                    SELECT * FROM ai_quote_projects WHERE user_id = ? AND job_kind = ?
+                    ORDER BY created_at DESC, rowid DESC LIMIT ?
+                """, (user_id, kind, limit)).fetchall()
         return [self.project_view(row) for row in rows]
 
     def get_project(self, user_id, project_id, *, kind='quote'):
@@ -660,6 +698,7 @@ class JobStore:
         name = options.name.strip()
         if not name or options.reasoningEffort not in pipeline.REASONING_EFFORTS:
             raise pipeline.QuoteError('请填写项目名称并选择有效的推理强度。', 400)
+        external_project_no = normalize_external_project_no(options.externalProjectNo) if bom else None
         resolve = bom_extract.resolve_models if bom else self.project_models
         channel, critic = resolve(options.modelKey, options.analysisDepth, options.criticModelKey)
         model_key = channel.key if bom else options.modelKey
@@ -669,13 +708,14 @@ class JobStore:
             row = connection.execute("""
                 INSERT INTO ai_quote_projects (id,user_id,name,quantity_mode,set_quantity,notes,mode,model_key,
                     model_label,reasoning_effort,analysis_depth,critic_model_key,critic_model_label,
-                    status,stage,created_at,updated_at,job_kind,settings_json)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'draft','draft',?,?,?,?) RETURNING *
+                    status,stage,created_at,updated_at,job_kind,settings_json,external_project_no)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'draft','draft',?,?,?,?,?) RETURNING *
             """, (project_id, user_id, name, options.quantityMode, options.setQuantity, options.notes.strip(),
                   'bom' if bom else options.mode, model_key, channel.label, options.reasoningEffort, options.analysisDepth,
                   critic_key, critic.label if critic else None, timestamp, timestamp, kind,
                   json_data({'modelKey': options.modelKey, 'criticModelKey': options.criticModelKey,
-                             'reasoningEffort': options.reasoningEffort}) if bom else None)).fetchone()
+                             'reasoningEffort': options.reasoningEffort}) if bom else None,
+                  external_project_no)).fetchone()
         obs.update(project_id=project_id)
         return self.project_view(row, [])
 
@@ -755,12 +795,12 @@ class JobStore:
                     row = connection.execute("""
                         INSERT INTO ai_quote_jobs (id,user_id,title,file_names_json,page_count,notes,quantity,mode,
                             model_key,model_label,reasoning_effort,analysis_depth,critic_model_key,critic_model_label,
-                            status,stage,created_at,updated_at,project_id,item_order,part_no,qty_per_set,included,client_item_id,job_kind)
-                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'draft','draft',?,?,?,?,?,?,?,?,?) RETURNING *
+                            status,stage,created_at,updated_at,project_id,item_order,part_no,qty_per_set,included,client_item_id,job_kind,external_project_no)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'draft','draft',?,?,?,?,?,?,?,?,?,?) RETURNING *
                     """, (job_id,user_id,title,json_data([upload.filename for upload in files]),len(pages),notes,
                           quantity,project['mode'],project['model_key'],project['model_label'],project['reasoning_effort'],
                           project['analysis_depth'],project['critic_model_key'],project['critic_model_label'],
-                          timestamp,timestamp,project_id,order,part,per_set,included,client_id,kind)).fetchone()
+                          timestamp,timestamp,project_id,order,part,per_set,included,client_id,kind,project['external_project_no'])).fetchone()
                     connection.execute('UPDATE ai_quote_projects SET item_count = ?, updated_at = ? WHERE id = ? AND job_kind = ?',
                                        (len(items) + 1, timestamp, project_id, kind))
             return project_item(row), 201
@@ -780,6 +820,9 @@ class JobStore:
                     raise pipeline.QuoteError('仅草稿项目可以移除子图。', 409)
                 if kind == 'bom':
                     bom_cache.forget(connection, user_id, job_id)
+                    connection.execute('DELETE FROM ai_bom_revisions WHERE user_id = ? AND job_id = ?', (user_id, job_id))
+                else:
+                    connection.execute('DELETE FROM ai_quote_revisions WHERE user_id = ? AND job_id = ?', (user_id, job_id))
                 connection.execute('DELETE FROM ai_quote_jobs WHERE id = ? AND project_id = ? AND user_id = ? AND job_kind = ?',
                                    (job_id, project_id, user_id, kind))
                 connection.execute('UPDATE ai_quote_projects SET item_count = item_count - 1, updated_at = ? WHERE id = ? AND job_kind = ?',
@@ -1163,6 +1206,17 @@ class JobStore:
                 if kind == 'bom':
                     for item in rows:
                         bom_cache.forget(connection, user_id, item['id'])
+                    connection.execute("""
+                        DELETE FROM ai_bom_revisions WHERE user_id=? AND job_id IN (
+                            SELECT id FROM ai_quote_jobs WHERE project_id=? AND user_id=? AND job_kind='bom'
+                        )
+                    """, (user_id, project_id, user_id))
+                else:
+                    connection.execute("""
+                        DELETE FROM ai_quote_revisions WHERE user_id=? AND job_id IN (
+                            SELECT id FROM ai_quote_jobs WHERE project_id=? AND user_id=? AND job_kind='quote'
+                        )
+                    """, (user_id, project_id, user_id))
                 connection.execute('DELETE FROM ai_quote_jobs WHERE project_id=? AND user_id=? AND job_kind=?',
                                    (project_id, user_id, kind))
                 connection.execute('DELETE FROM ai_quote_projects WHERE id=? AND user_id=? AND job_kind=?',
@@ -1190,8 +1244,8 @@ class JobStore:
         return self.start_project(user_id, project_id, retry=retry, job_id=job_id, effort=effort, kind='bom',
                                   bypass_cache=bypass_cache)
 
-    def list_bom_projects(self, user_id, limit):
-        return self.list_projects(user_id, limit, kind='bom')
+    def list_bom_projects(self, user_id, limit, *, external_project_no=None):
+        return self.list_projects(user_id, limit, kind='bom', external_project_no=external_project_no)
 
     def get_bom_project(self, user_id, project_id):
         return self.get_project(user_id, project_id, kind='bom')
@@ -1255,6 +1309,10 @@ class JobStore:
                 settings = json.loads(project['settings_json'])
                 pages = self.project_paths(items)
                 results = {row['id']: json.loads(row['result_json']) for row in items if row['result_json']}
+                original_snapshots = {
+                    item['id']: (item['revision_count'], item['result_json'])
+                    for item in items if item.get('result_json')
+                }
                 previous = {job_id: json_data(result) for job_id, result in results.items()}
                 snapshot = json.loads(project['summary_json'] or '{}')
                 visible = {g.get('materialKey') for g in snapshot.get('aggregatedBom', [])}
@@ -1325,6 +1383,14 @@ class JobStore:
                 timestamp = now()
                 for item in items:
                     result = results.get(item['id'])
+                    if (result is not None and item['id'] in original_snapshots
+                            and result['revisionCount'] > original_snapshots[item['id']][0]):
+                        prev_rev, prev_json = original_snapshots[item['id']]
+                        connection.execute("""
+                            INSERT OR IGNORE INTO ai_quote_revisions
+                                (user_id, job_id, revision, previous_result_json, revised_at)
+                            VALUES (?, ?, ?, ?, ?)
+                        """, (user_id, item['id'], prev_rev, prev_json, timestamp))
                     connection.execute("""
                         UPDATE ai_quote_jobs SET title=?,quantity=?,qty_per_set=?,included=?,
                             result_json=?,revision_count=?,updated_at=? WHERE id=? AND project_id=? AND user_id=? AND job_kind='quote'
@@ -1465,9 +1531,10 @@ class JobStore:
     def submit(self, user_id, files, model_key, channel, reasoning_effort, notes, quantity, mode, settings,
                catalog_prices=(), extended_rates=None, analysis_depth=pipeline.DEFAULT_ANALYSIS_DEPTH,
                critic_model_key=pipeline.DEFAULT_CRITIC_MODEL_KEY, critic_channel=None, historical_prices=(), *, kind='quote',
-               selection=None, bypass_cache=False):
+               selection=None, bypass_cache=False, external_project_no=None):
         critic_channel = (critic_channel or channel) if analysis_depth != 'fast' else None
         bom = kind == 'bom'
+        normalized_external_no = normalize_external_project_no(external_project_no)
         self.reserve(user_id, kind)
         reserved = True
         folder = future = None
@@ -1483,12 +1550,13 @@ class JobStore:
                         INSERT INTO ai_quote_jobs (
                             id, user_id, title, file_names_json, page_count, notes, quantity, mode,
                             model_key, model_label, reasoning_effort, analysis_depth, critic_model_key, critic_model_label,
-                            status, stage, created_at, updated_at, job_kind
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'queued', ?, ?, ?)
+                            status, stage, created_at, updated_at, job_kind, external_project_no
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'queued', ?, ?, ?, ?)
                         RETURNING *
                     """, (job_id, user_id, file_names[0], json.dumps(file_names), len(pages), notes,
                           quantity, mode, model_key, channel.label, reasoning_effort, analysis_depth,
-                          critic_model_key, critic_channel.label if critic_channel else None, timestamp, timestamp, kind)).fetchone()
+                          critic_model_key, critic_channel.label if critic_channel else None, timestamp, timestamp, kind,
+                          normalized_external_no)).fetchone()
                 self.release_reservation(user_id, kind)
                 reserved = False
             obs.update(job_id=job_id)
@@ -1524,10 +1592,12 @@ class JobStore:
         return serialize(row, detail=True)
 
     def submit_bom_job(self, caller_user_id, files, notes, model_key, channel, reasoning_effort,
-                       analysis_depth, critic_model_key, critic_channel, *, selection=None, bypass_cache=False):
+                       analysis_depth, critic_model_key, critic_channel, *, selection=None, bypass_cache=False,
+                       external_project_no=None):
         return self.submit(caller_user_id, files, model_key, channel, reasoning_effort, notes, 1, 'bom', None,
                            analysis_depth=analysis_depth, critic_model_key=critic_model_key or 'auto',
-                           critic_channel=critic_channel, kind='bom', selection=selection, bypass_cache=bypass_cache)
+                           critic_channel=critic_channel, kind='bom', selection=selection, bypass_cache=bypass_cache,
+                           external_project_no=external_project_no)
 
     def release_reservation(self, user_id, kind='quote'):
         obs.emit('quota_event', scope='internal' if user_id.startswith('internal:') else 'user', op='release')
@@ -1661,6 +1731,9 @@ class JobStore:
 
     def run_bom_job(self, row, pages, channel, critic, cancel_event, *, notes=None, selection=None, bypass_cache=False):
         stage = 'analyzing'
+        page_directory = self.pages / row['id']
+        moved_pages = False
+        completed = False
         try:
             if not self.transition(row, 'queued', "status='running',stage='analyzing',started_at=?", (now(),)):
                 return
@@ -1706,6 +1779,14 @@ class JobStore:
             if row['project_id'] is None and context:
                 meta.update(contextVersion=1, context=context, contextDigest=bom_cache.digest(context))
             pipeline.check_cancelled(cancel_event)
+            if row['project_id'] is None:
+                page_directory.mkdir(mode=0o700, exist_ok=True)
+                context_file = pages[0].parent / pdf_extract.FILE
+                if context_file.is_file():
+                    context_file.replace(page_directory / pdf_extract.FILE)
+                for page in pages:
+                    page.replace(page_directory / page.name)
+                moved_pages = True
             obs.safe(lambda: self.work.record(row['id'], result, path))
             completed = self.transition(row, 'running', """status='completed',stage='completed',title=?,result_json=?,
                                         finished_at=?,critic_model_label=?,meta_json=?""",
@@ -1722,6 +1803,9 @@ class JobStore:
         except Exception as error:
             logger.error('Internal BOM processing failed (%s)', obs.exception_type(error))
             self.fail(row, BOM_FAILURE_ERROR, failed_stage=stage)
+        finally:
+            if moved_pages and not completed:
+                remove_tree(page_directory, 'publish')
 
     def finish(self, future, user_id, job_id, folder, *, kind='quote'):
         try:
@@ -1745,12 +1829,19 @@ class JobStore:
                 self.cancel_events.pop(job_id, None)
                 self.futures_changed.notify_all()
 
-    def list(self, user_id, limit, *, kind='quote'):
+    def list(self, user_id, limit, *, kind='quote', external_project_no=None):
+        ext_no = normalize_external_project_no(external_project_no)
         with self.connection() as connection:
-            rows = connection.execute("""
-                SELECT * FROM ai_quote_jobs WHERE user_id = ? AND job_kind = ? AND project_id IS NULL
-                ORDER BY created_at DESC, rowid DESC LIMIT ?
-            """, (user_id, kind, limit)).fetchall()
+            if ext_no is not None:
+                rows = connection.execute("""
+                    SELECT * FROM ai_quote_jobs WHERE user_id = ? AND job_kind = ? AND project_id IS NULL
+                    AND external_project_no = ? ORDER BY created_at DESC, rowid DESC LIMIT ?
+                """, (user_id, kind, ext_no, limit)).fetchall()
+            else:
+                rows = connection.execute("""
+                    SELECT * FROM ai_quote_jobs WHERE user_id = ? AND job_kind = ? AND project_id IS NULL
+                    ORDER BY created_at DESC, rowid DESC LIMIT ?
+                """, (user_id, kind, limit)).fetchall()
         return [serialize(row) for row in rows]
 
     def get(self, user_id, job_id, *, kind='quote'):
@@ -1880,8 +1971,8 @@ class JobStore:
         obs.emit('cache_event', op='invalidate', reason='revision')
         return response
 
-    def list_bom_jobs(self, caller_user_id, limit):
-        return self.list(caller_user_id, limit, kind='bom')
+    def list_bom_jobs(self, caller_user_id, limit, *, external_project_no=None):
+        return self.list(caller_user_id, limit, kind='bom', external_project_no=external_project_no)
 
     def get_bom_job(self, caller_user_id, job_id):
         return self.get(caller_user_id, job_id, kind='bom')
@@ -1973,13 +2064,19 @@ class JobStore:
                 if workbook.exists():
                     with obs.workbook('publish', 'single', reason='hardlink'):
                         os.link(workbook, backup)
+                timestamp = now()
                 with self.connection() as connection:
+                    connection.execute("""
+                        INSERT OR IGNORE INTO ai_quote_revisions
+                            (user_id, job_id, revision, previous_result_json, revised_at)
+                        VALUES (?, ?, ?, ?, ?)
+                    """, (user_id, job_id, row['revision_count'], row['result_json'], timestamp))
                     updated = connection.execute("""
                         UPDATE ai_quote_jobs SET title = ?, quantity = ?, result_json = ?, revision_count = ?,
                             updated_at = ?, settings_json = ?
                         WHERE id = ? AND user_id = ? AND job_kind = 'quote' RETURNING *
                     """, (result['title'], result['quantity'], json.dumps(result, ensure_ascii=False),
-                          revision, now(), json.dumps(settings), job_id, user_id)).fetchone()
+                          revision, timestamp, json.dumps(settings), job_id, user_id)).fetchone()
                     with obs.workbook('publish', 'single'):
                         os.replace(temporary, workbook)
                     replaced = True
@@ -2013,12 +2110,70 @@ class JobStore:
                 """, (job_id, user_id, kind)).fetchone() else 404
             if kind == 'bom':
                 bom_cache.forget(connection, user_id, job_id)
+                connection.execute('DELETE FROM ai_bom_revisions WHERE user_id = ? AND job_id = ?', (user_id, job_id))
+            else:
+                connection.execute('DELETE FROM ai_quote_revisions WHERE user_id = ? AND job_id = ?', (user_id, job_id))
         obs.update(job_id=row['id'])
         if kind == 'bom':
             obs.emit('cache_event', op='forget', reason='delete')
+            remove_tree(self.pages / row['id'], 'pages')
         if kind == 'quote':
             self.remove_workbook(row)
         return 200
+
+    def read_page(self, user_id, job_id, page_index, *, kind='quote'):
+        if not isinstance(job_id, str) or not re.fullmatch(r'[a-f0-9]{32}', job_id):
+            return None
+        if type(page_index) is not int or not 0 <= page_index < pipeline.MAX_PAGES:
+            raise pipeline.QuoteError('页码无效。', 400)
+        with self.connection() as connection:
+            row = connection.execute(
+                'SELECT id, page_count FROM ai_quote_jobs WHERE id = ? AND user_id = ? AND job_kind = ?',
+                (job_id, user_id, kind),
+            ).fetchone()
+        if not row:
+            return None
+        if page_index >= row['page_count']:
+            raise pipeline.QuoteError('页码超出该任务总页数。', 404)
+        with self.job_lock(row['id']):
+            folder = self.pages / row['id']
+            target = folder / f'page-{page_index}.png'
+            if target.is_symlink() or not target.is_file() or target.resolve().parent != folder.resolve():
+                raise pipeline.QuoteError('未找到该任务的渲染图页（可能为旧版历史记录）。', 404)
+            data = target.read_bytes()
+        return io.BytesIO(data), f'page-{page_index + 1}.png'
+
+    def list_revisions(self, user_id, job_id, *, kind='quote'):
+        if not isinstance(job_id, str) or not re.fullmatch(r'[a-f0-9]{32}', job_id):
+            return None
+        table = 'ai_bom_revisions' if kind == 'bom' else 'ai_quote_revisions'
+        with self.connection() as connection:
+            row = connection.execute(
+                'SELECT id, revision_count FROM ai_quote_jobs WHERE id = ? AND user_id = ? AND job_kind = ?',
+                (job_id, user_id, kind),
+            ).fetchone()
+            if not row:
+                return None
+            rows = connection.execute(
+                f'SELECT revision, previous_result_json, revised_at FROM {table} WHERE user_id = ? AND job_id = ? ORDER BY revision ASC',
+                (user_id, job_id),
+            ).fetchall()
+        revisions = []
+        for entry in rows:
+            parsed = json.loads(entry['previous_result_json'])
+            if kind == 'bom':
+                parsed = bom_extract.assert_pure(bom_extract.pure(parsed))
+            revisions.append({
+                'revision': entry['revision'],
+                'revisedAt': entry['revised_at'],
+                'result': parsed,
+            })
+        response = {
+            'jobId': row['id'],
+            'currentRevision': row['revision_count'],
+            'revisions': revisions,
+        }
+        return bom_extract.assert_pure(response) if kind == 'bom' else response
 
     def prune(self, user_id, *, kind='quote'):
         with self.connection() as connection:

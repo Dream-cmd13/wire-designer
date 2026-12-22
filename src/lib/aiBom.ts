@@ -101,6 +101,7 @@ export interface AiBomModelOptions {
 
 export interface AiBomJobSummary extends Omit<AiBomModelOptions, 'criticModelKey'> {
   revisionCount?: number;
+  externalProjectNo?: string | null;
   id: string;
   title: string;
   pageCount: number;
@@ -129,6 +130,7 @@ export interface AiBomProjectOptions extends AiBomModelOptions {
   quantityMode: 'set' | 'independent';
   setQuantity: number;
   notes: string;
+  externalProjectNo?: string | null;
 }
 
 export interface AiBomProjectItem extends Omit<AiBomJobDetail, 'status' | 'stage'> {
@@ -185,6 +187,7 @@ export interface AiBomProjectSummary {
 
 export interface AiBomProjectHistory extends Omit<AiBomProjectOptions, 'notes' | 'criticModelKey'> {
   revisionCount?: number;
+  externalProjectNo?: string | null;
   id: string;
   status: ProjectStatus;
   stage: string;
@@ -278,6 +281,66 @@ export const runAiBomProjectAction = (userId: string, projectId: string, operati
   requestBom<AiBomProject>(userId, { ...operation, projectId }, 'id', stringId, signal);
 export const deleteAiBomProject = (userId: string, projectId: string) =>
   requestBom<{ deleted: true }>(userId, { action: 'bom-delete-project', projectId }, 'deleted', deleted);
+
+export interface AiBomRevisionEntry {
+  revision: number;
+  revisedAt: string;
+  result: AiBomResult;
+}
+
+export interface AiBomRevisionHistory {
+  jobId: string;
+  currentRevision: number;
+  revisions: AiBomRevisionEntry[];
+}
+
+export async function fetchAiBomPageBlob(
+  userId: string,
+  jobId: string,
+  pageIndex: number,
+  signal?: AbortSignal,
+): Promise<Blob> {
+  const session = await supabase?.auth.getSession();
+  const current = session?.data.session;
+  signal?.throwIfAborted();
+  if (session?.error || !current || current.user.id !== userId) throw new Error('请重新登录后再查看原图。');
+  let response: Response;
+  try {
+    response = await fetch('/api/ai-quote', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'bom-get-page', jobId, pageIndex }),
+      headers: {
+        Authorization: 'Bearer ' + current.access_token,
+        'Content-Type': 'application/json',
+      },
+      signal,
+      cache: 'no-store',
+      redirect: 'error',
+    });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throw new Error('连接 BOM 服务失败，请稍后再试。', { cause: error });
+  }
+  if (!response.ok) {
+    const body = await response.json().catch(() => null);
+    throw aiRequestError(response, body?.error || '未能加载该图页（可能为旧版历史记录）。');
+  }
+  if (!response.headers.get('Content-Type')?.startsWith('image/png')) {
+    throw new Error('图页响应格式无效，请稍后再试。');
+  }
+  const blob = await response.blob();
+  signal?.throwIfAborted();
+  return blob;
+}
+
+export const listAiBomJobRevisions = (userId: string, jobId: string, signal?: AbortSignal) =>
+  requestBom<AiBomRevisionHistory>(
+    userId,
+    { action: 'bom-list-revisions', jobId },
+    'revisions',
+    Array.isArray,
+    signal,
+  );
 
 // Never forward an object, even when a legacy response puts it in a scalar slot.
 function fields<T extends object, K extends keyof T>(source: T, ...keys: K[]): Pick<T, K> {

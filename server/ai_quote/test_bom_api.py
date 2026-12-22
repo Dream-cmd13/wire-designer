@@ -159,7 +159,15 @@ class BomApiTest(TestCase):
         bom_extract.assert_pure(job)
         self.assertNotIn('runMetrics', json.dumps(job))
         self.assertFalse(list(self.store.pending.iterdir()))
-        self.assertFalse(list(self.store.pages.iterdir()))
+        self.assertTrue((self.store.pages / job_id / 'page-0.png').is_file())
+        page_resp = self.action('get-page', jobId=job_id, pageIndex=0)
+        self.assertEqual(page_resp.status_code, 200)
+        self.assertEqual(page_resp.mimetype, 'image/png')
+        self.assertTrue(page_resp.data.startswith(b'\x89PNG'))
+        self.assertEqual(self.action('get-page', caller='other', jobId=job_id, pageIndex=0).status_code, 404)
+        self.assertEqual(self.action('get-page', jobId=job_id, pageIndex=True).status_code, 400)
+        self.assertEqual(self.action('get-page', jobId=job_id, pageIndex=9).status_code, 400)
+        self.assertEqual(self.action('get-page', jobId=job_id, pageIndex=1).status_code, 404)
         self.assertFalse(list(self.store.workbooks.iterdir()))
         self.assertEqual(self.action('list-jobs', caller='other').json, {'jobs': []})
         self.assertEqual(self.action('get-job', caller='other', jobId=job_id).status_code, 404)
@@ -168,6 +176,7 @@ class BomApiTest(TestCase):
             self.assertEqual(quote.status_code, 404)
             self.assertEqual(self.client.get('/api/ai-quote').json, {'jobs': []})
         self.assertEqual(self.action('delete-job', jobId=job_id).json, {'deleted': True})
+        self.assertFalse((self.store.pages / job_id).exists())
         self.assertEqual(self.action('get-job', jobId=job_id).status_code, 404)
 
     def test_same_channel_fast_and_audit_failure(self):
@@ -319,10 +328,13 @@ class BomApiTest(TestCase):
         with self.store.connection() as connection:
             connection.execute("UPDATE ai_quote_projects SET job_kind='quote' WHERE id=?", (project,))
             connection.execute("UPDATE ai_quote_jobs SET job_kind='quote' WHERE id=?", (item['id'],))
+            connection.execute('DROP INDEX IF EXISTS idx_ai_quote_jobs_external_no')
+            connection.execute('DROP INDEX IF EXISTS idx_ai_quote_projects_external_no')
             connection.execute('ALTER TABLE ai_quote_jobs DROP COLUMN job_kind')
             connection.execute('ALTER TABLE ai_quote_projects DROP COLUMN job_kind')
             for table in ('ai_quote_jobs', 'ai_quote_projects'):
                 connection.execute(f'ALTER TABLE {table} DROP COLUMN usage_json')
+                connection.execute(f'ALTER TABLE {table} DROP COLUMN external_project_no')
         reset_store()
         self.store = JobStore(self.path)
         self.store.initialize()
@@ -374,6 +386,123 @@ class BomApiTest(TestCase):
         line, = recorded.output
         self.assertNotIn(TOKEN.casefold(), line.casefold())
         self.assertIn('error_type=unknown', line)
+
+    def test_external_project_no_one_to_many_filtering_and_validation(self):
+        bad_ctrl = self.upload(analysisDepth='fast', externalProjectNo='XM\x001')
+        self.assertEqual(bad_ctrl.status_code, 400)
+        bad_len = self.upload(analysisDepth='fast', externalProjectNo='X' * 101)
+        self.assertEqual(bad_len.status_code, 400)
+
+        j1 = self.upload(analysisDepth='fast', externalProjectNo='  XM261222A3F2  ')
+        self.assertEqual(j1.status_code, 202, j1.json)
+        self.wait()
+        self.assertEqual(j1.json['externalProjectNo'], 'XM261222A3F2')
+        j2 = self.upload(analysisDepth='fast', externalProjectNo='XM261222OTHER')
+        self.assertEqual(j2.status_code, 202, j2.json)
+        self.wait()
+        filtered_jobs = self.action('list-jobs', externalProjectNo='XM261222A3F2').json['jobs']
+        self.assertEqual([row['id'] for row in filtered_jobs], [j1.json['id']])
+
+        p1 = self.project(analysisDepth='fast', externalProjectNo='XM261222A3F2')
+        p2 = self.project(analysisDepth='fast', externalProjectNo='XM261222A3F2')
+        p_other = self.project(analysisDepth='fast', externalProjectNo='XM261222OTHER')
+        child = self.item(p1)
+        self.assertEqual(child['externalProjectNo'], 'XM261222A3F2')
+        self.assertEqual(self.upload(projectId=p1, externalProjectNo='XM261222A3F2').status_code, 400)
+        child_page = self.action('get-page', jobId=child['id'], pageIndex=0)
+        self.assertEqual(child_page.status_code, 200)
+        self.assertEqual(child_page.mimetype, 'image/png')
+        filtered_projects = self.action('list-projects', externalProjectNo='XM261222A3F2').json['projects']
+        self.assertEqual({row['id'] for row in filtered_projects}, {p1, p2})
+        self.assertNotIn(p_other, {row['id'] for row in filtered_projects})
+
+    def test_internal_bom_jobs_are_never_auto_pruned_and_login_bom_prunes(self):
+        with self.store.connection() as conn:
+            for idx in range(52):
+                jid = f'{idx:032x}'
+                ts = f'2026-12-01T00:{idx:02d}:00.000+00:00'
+                (self.store.pages / jid).mkdir(parents=True, exist_ok=True)
+                (self.store.pages / jid / 'page-0.png').write_bytes(b'\x89PNG')
+                conn.execute("""
+                    INSERT INTO ai_quote_jobs (
+                        id, user_id, title, file_names_json, page_count, notes, quantity, mode,
+                        model_key, model_label, reasoning_effort, status, stage, created_at, updated_at, job_kind
+                    ) VALUES (?, 'internal:crm-ai', ?, '["a.png"]', 1, '', 1, 'bom', 'gpt', 'GPT', 'high', 'completed', 'completed', ?, ?, 'bom')
+                """, (jid, f'j-{idx}', ts, ts))
+        resp = self.upload(analysisDepth='fast')
+        self.assertEqual(resp.status_code, 202)
+        self.wait()
+        with self.store.connection() as conn:
+            internal_count = conn.execute(
+                "SELECT COUNT(*) FROM ai_quote_jobs WHERE user_id='internal:crm-ai' AND job_kind='bom' AND project_id IS NULL"
+            ).fetchone()[0]
+        self.assertEqual(internal_count, 53)
+        self.assertTrue((self.store.pages / f'{0:032x}' / 'page-0.png').is_file())
+
+        with self.store.connection() as conn:
+            for idx in range(52):
+                jid = f'{idx + 1000:032x}'
+                ts = f'2026-12-01T01:{idx:02d}:00.000+00:00'
+                (self.store.pages / jid).mkdir(parents=True, exist_ok=True)
+                (self.store.pages / jid / 'page-0.png').write_bytes(b'\x89PNG')
+                conn.execute("""
+                    INSERT INTO ai_quote_jobs (
+                        id, user_id, title, file_names_json, page_count, notes, quantity, mode,
+                        model_key, model_label, reasoning_effort, status, stage, created_at, updated_at, job_kind
+                    ) VALUES (?, 'user-eng', ?, '["a.png"]', 1, '', 1, 'bom', 'gpt', 'GPT', 'high', 'completed', 'completed', ?, ?, 'bom')
+                """, (jid, f'u-{idx}', ts, ts))
+        self.store.prune('user-eng', kind='bom')
+        with self.store.connection() as conn:
+            user_count = conn.execute(
+                "SELECT COUNT(*) FROM ai_quote_jobs WHERE user_id='user-eng' AND job_kind='bom' AND project_id IS NULL"
+            ).fetchone()[0]
+        self.assertEqual(user_count, 50)
+        self.assertFalse((self.store.pages / f'{1000:032x}').exists())
+        self.assertFalse((self.store.pages / f'{1001:032x}').exists())
+        self.assertTrue((self.store.pages / f'{1002:032x}' / 'page-0.png').is_file())
+
+    def test_bom_list_revisions_returns_pure_history(self):
+        resp = self.upload(analysisDepth='fast')
+        self.assertEqual(resp.status_code, 202)
+        self.wait()
+        job = self.action('get-job', jobId=resp.json['id']).json
+        item = job['result']['bomItems'][0]
+        revised = self.action(
+            'revise-job',
+            jobId=job['id'],
+            expectedRevision=0,
+            title='修订后标题',
+            lengthMm=job['result']['lengthMm'],
+            questions=[],
+            techRequirements=[],
+            bomItems=[{
+                'previousIndex': 0,
+                'category': item['category'],
+                'spec': item['spec'],
+                'brand': item['brand'],
+                'colorOrCode': item['colorOrCode'],
+                'unit': item['unit'],
+                'netQty': item['netQty'],
+                'cutQty': item['cutQty'],
+                'customerSupplied': item['customerSupplied'],
+                'note': '人工修订',
+                'drawingQty': item['drawingQty'],
+                'sourceTag': item['sourceTag'],
+            }],
+        )
+        self.assertEqual(revised.status_code, 200, revised.json)
+        history = self.action('list-revisions', jobId=job['id'])
+        self.assertEqual(history.status_code, 200, history.json)
+        self.assertEqual(history.json['currentRevision'], 1)
+        self.assertEqual(len(history.json['revisions']), 1)
+        self.assertEqual(history.json['revisions'][0]['revision'], 0)
+        bom_extract.assert_pure(history.json)
+        self.assertEqual(self.action('list-revisions', caller='other', jobId=job['id']).status_code, 404)
+        self.assertEqual(self.action('delete-job', jobId=job['id']).status_code, 200)
+        with self.store.connection() as conn:
+            left = conn.execute('SELECT COUNT(*) FROM ai_bom_revisions WHERE job_id=?', (job['id'],)).fetchone()[0]
+        self.assertEqual(left, 0)
+        self.assertFalse((self.store.pages / job['id']).exists())
 
 
 class LoginBomApiTest(BomApiTest):

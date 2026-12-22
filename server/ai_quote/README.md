@@ -22,6 +22,8 @@
 | JSON `{ "action": "list", "limit": 20 }` | 返回 `{ "jobs": [...] }`。默认 20 条，最多 50 条。 |
 | JSON `{ "action": "get", "jobId": "..." }` | 返回任务详情，含 `notes`、`error` 和 `result`。完成后提供结构化 `result`。 |
 | JSON `{ "action": "download", "jobId": "..." }` | 下载已完成任务的二进制 XLSX 附件。 |
+| JSON `{ "action": "get-page", "jobId": "...", "pageIndex": 0 }` | 获取任务或子图的渲染图页 PNG（`image/png`，`pageIndex` 从 0 开始）。 |
+| JSON `{ "action": "list-revisions", "jobId": "..." }` | 获取任务或子图的修订前快照历史（`v0..vN-1`）与 `currentRevision`。 |
 | JSON `{ "action": "cancel", "jobId": "..." }` | 返回更新后的任务详情。 |
 | JSON `{ "action": "revise", "jobId": "...", ... }` | 提交产品名称、数量、长度、物料、工序和待确认疑点，返回更新后的任务详情。仅已完成任务可修订。 |
 | JSON `{ "action": "list-extended-rates" }` | 返回当前工序、标准及后段工序名、默认基线数量。 |
@@ -56,10 +58,12 @@
 
 | JSON 请求 | 响应 |
 | --- | --- |
-| `{"action":"list-jobs","limit":20}` | `{"jobs":[...]}` |
-| `{"action":"get-job","jobId":"..."}` | 任务详情，包含实际模型和复核渠道、状态、阶段、错误及 `result`。 |
+| `{"action":"list-jobs","limit":20,"externalProjectNo":"..."}` | `{"jobs":[...]}`（支持按 `externalProjectNo` 精确筛选） |
+| `{"action":"get-job","jobId":"..."}` | 任务详情，包含实际模型和复核渠道、状态、阶段、错误、`externalProjectNo` 及 `result`。 |
+| `{"action":"get-page","jobId":"...","pageIndex":0}` | 单图或子图渲染图页 PNG（`image/png`）。 |
+| `{"action":"list-revisions","jobId":"..."}` | 单图或子图修订前快照历史（`v0..vN-1`）与 `currentRevision`（满足纯 BOM 校验）。 |
 | `{"action":"cancel-job","jobId":"..."}` | 更新后的任务详情。 |
-| `{"action":"delete-job","jobId":"..."}` | `{"deleted":true}`，请先取消或等待活动任务结束。 |
+| `{"action":"delete-job","jobId":"..."}` | `{"deleted":true}`，同时清理 `pages/<job_id>/` 与修订快照。请先取消或等待活动任务结束。 |
 
 任务状态包括 `queued`、`running`、`completed`、`failed` 和 `cancelled`。完成时读取 `result.bomItems`、`techRequirements`、`questions`、`auditFindings`、`manualReview` 和 `audit`。物料包含规格、单位、净用量、含余量用量和来源。复核出现可降级错误时，`audit.status` 为 `failed`，仍返回初版 BOM。时间为 UTC ISO 8601。
 
@@ -71,7 +75,7 @@
 
 | JSON 请求 | 响应 |
 | --- | --- |
-| `{"action":"list-projects","limit":20}` | `{"projects":[...]}` |
+| `{"action":"list-projects","limit":20,"externalProjectNo":"..."}` | `{"projects":[...]}`（支持按 `externalProjectNo` 精确筛选） |
 | `{"action":"get-project","projectId":"..."}` | 项目详情、状态、子图和汇总。 |
 | `{"action":"remove-project-item","projectId":"...","jobId":"..."}` | 更新后的项目信息。 |
 | `{"action":"start-project","projectId":"..."}` | `202` 和项目详情。 |
@@ -149,7 +153,7 @@ location = /api/internal/bom {
 
    宿主机运维排查兼容性说明：当前生产宿主机为 **CentOS 7（systemd 219，系统默认 `python3` 为 Python 3.6.8）**，业务服务运行在独立 Python 3.12 运行时中；编写宿主机排查命令时避免使用 `systemctl show --value`（改用 `systemctl show <unit> -p <属性> | cut -d= -f2`）以及 Python 3.8+ 语法。systemd 219 **不支持 `StateDirectory=`**（systemd 235+ 才支持），在开启 `PrivateTmp=yes` 且代码目录只读的正式环境上，必须预先创建持久化目录（如 `/var/lib/wire-harness-ai-quote`，属主为服务运行用户、权限 `0700`）并显式配置 `AI_QUOTE_DATA_DIR`，否则会静默降级写入进程私有 `/tmp/wire-harness-ai-quote`，导致每次重启或发版清空历史任务、工作簿和自定义扩展工价。
 
-   数据存储边界与状态目录：服务对远程 Supabase **只读不写**，仅凭调用方 Bearer 令牌读取 `/auth/v1/user`、RPC `current_app_role`，以及 `pricing_settings`、`catalog_items`、`material_prices`、`finished_harness_cost_analyses` 四张表，不向远程库写入任务历史或上传图纸/Excel。所有任务与项目状态保存在本地状态目录（依次读取 `AI_QUOTE_DATA_DIR`、systemd 提供的 `STATE_DIRECTORY`、本地 `server/ai_quote/.data`；不可写时记录告警并降级至系统临时目录下的 `wire-harness-ai-quote`）。状态目录包含 `jobs.db`（WAL，含 `ai_quote_jobs`、`ai_quote_projects`、`ai_quote_extended_rates`、`ai_quote_kv`、`ai_bom_result_cache`、`ai_bom_revisions` 六张表）、`workbooks/`（单图与整套项目 Excel）、`pages/`（渲染后的 PNG 图页，不保留原始上传 PDF/原图，仅保留文件名列表与渲染图页以供修订嵌入原图及失败重试）、`pending/`（渲染期间临时目录，首次登录后请求接口时懒加载建库）以及 `logs/`（脱敏 JSONL 结构化运行日志与实例假名盐 `.actor-salt`，不写入任何业务图纸、BOM、备注或凭据）。进程重启恢复时会保留已完成结果：遗留活动任务标为 `failed`，活动项目按已完成子图情况标为 `partial_failed` 或 `failed`（若纯 BOM 项目全部子图均已完成则补齐汇总并转为 `completed`）。旧版 SQLite 启动时补齐新增字段并保留原记录。并发线程数由 `AI_QUOTE_MAX_CONCURRENT_JOBS` 控制，默认 4，范围 1 至 8；项目内子图并发由 `AI_QUOTE_PROJECT_MAX_CONCURRENCY` 控制，默认 2，范围 1 至 16；在途模型请求许可由 `AI_QUOTE_MAX_UPSTREAM_INFLIGHT` 控制，默认 6，范围 1 至 24。活动任务配额包括正在接收并渲染、排队和运行的任务，`AI_QUOTE_MAX_USER_ACTIVE_JOBS` 和 `AI_QUOTE_MAX_ACTIVE_JOBS` 分别默认 2 和 8。
+   数据存储边界与状态目录：服务对远程 Supabase **只读不写**，仅凭调用方 Bearer 令牌读取 `/auth/v1/user`、RPC `current_app_role`，以及 `pricing_settings`、`catalog_items`、`material_prices`、`finished_harness_cost_analyses` 四张表，不向远程库写入任务历史或上传图纸/Excel。所有任务与项目状态保存在本地状态目录（依次读取 `AI_QUOTE_DATA_DIR`、systemd 提供的 `STATE_DIRECTORY`、本地 `server/ai_quote/.data`；不可写时记录告警并降级至系统临时目录下的 `wire-harness-ai-quote`）。状态目录包含 `jobs.db`（WAL，含 `ai_quote_jobs`、`ai_quote_projects`、`ai_quote_extended_rates`、`ai_quote_kv`、`ai_bom_result_cache`、`ai_bom_revisions`、`ai_quote_revisions` 七张表）、`workbooks/`（单图与整套项目 Excel）、`pages/`（单图报价、单图 BOM 与整套项目子图统一持久化的渲染 PNG 图页，不保留原始上传 PDF/原图；登录用户单图保留最近 50 条并同步裁剪图页与修订快照，内部 `internal:*` 任务永久不自动清理，仅主动删除时清理）、`pending/`（渲染期间临时目录，首次登录后请求接口时懒加载建库）以及 `logs/`（脱敏 JSONL 结构化运行日志与实例假名盐 `.actor-salt`，不写入任何业务图纸、BOM、`externalProjectNo`、备注或凭据）。进程重启恢复时会保留已完成结果：遗留活动任务标为 `failed`，活动项目按已完成子图情况标为 `partial_failed` 或 `failed`（若纯 BOM 项目全部子图均已完成则补齐汇总并转为 `completed`）。旧版 SQLite 启动时补齐新增字段并保留原记录。并发线程数由 `AI_QUOTE_MAX_CONCURRENT_JOBS` 控制，默认 4，范围 1 至 8；项目内子图并发由 `AI_QUOTE_PROJECT_MAX_CONCURRENCY` 控制，默认 2，范围 1 至 16；在途模型请求许可由 `AI_QUOTE_MAX_UPSTREAM_INFLIGHT` 控制，默认 6，范围 1 至 24。活动任务配额包括正在接收并渲染、排队和运行的任务，`AI_QUOTE_MAX_USER_ACTIVE_JOBS` 和 `AI_QUOTE_MAX_ACTIVE_JOBS` 分别默认 2 和 8。
 
 ## 结构化观测日志与只读诊断
 

@@ -1129,3 +1129,27 @@ class UpstreamRequestIdTest(unittest.TestCase):
         self.assertFalse(obs.valid('upstream_attempt', 'upstream_request_id', 'has space'))
         self.assertFalse(obs.valid('upstream_attempt', 'upstream_request_id', 'x' * 97))
         self.assertTrue(obs.valid('upstream_attempt', 'upstream_request_id', 'req_1:a-b.c'))
+
+    def test_get_page_and_list_revisions_actions_whitelisted_without_external_no_leak(self):
+        self.assertIn('get-page', obs.ACTIONS)
+        self.assertIn('list-revisions', obs.ACTIONS)
+        self.assertIn('normalize_external_project_no', obs.FUNCTIONS)
+        self.assertIn('read_page', obs.FUNCTIONS)
+        self.assertIn('list_revisions', obs.FUNCTIONS)
+        sink = obs.acquire(self.root, True)
+        self.addCleanup(obs.release, sink)
+        canary_no = 'XM_CANARY_SECRET_NO_999'
+        with obs.bind_context(obs.Context(sink, entry='internal', job_kind='bom', request_id=obs.new_id(), action='list-revisions')):
+            obs.emit('http_request', route='internal', method='POST', action='list-revisions', http_status=200,
+                     externalProjectNo=canary_no)
+        with obs.bind_context(obs.Context(sink, entry='login', job_kind='quote', request_id=obs.new_id(), action='get-page')):
+            obs.emit('http_request', route='public', method='POST', action='get-page', http_status=200,
+                     externalProjectNo=canary_no)
+        sink.flush()
+        raw = (self.root / 'logs' / 'events.jsonl').read_text(encoding='utf-8')
+        self.assertNotIn(canary_no, raw)
+        events = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        actions = {e['data']['action'] for e in events if e['event'] == 'http_request'}
+        self.assertTrue({'get-page', 'list-revisions'} <= actions)
+        for event in events:
+            self.assertTrue(obs.validate(event), event)

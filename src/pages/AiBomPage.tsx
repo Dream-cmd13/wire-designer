@@ -1,4 +1,6 @@
 import { withRequestId } from '@/lib/aiRequestError';
+import { DrawingPagePreviewModal } from '@/components/ai/DrawingPagePreviewModal';
+import { RevisionDiffModal } from '@/components/ai/RevisionDiffModal';
 import { RunCostSummaryBar } from '@/components/ai/RunCostSummaryBar';
 import { ConfirmToast } from '@/components/shared/ConfirmToast';
 import { DeleteConfirmToast } from '@/components/shared/DeleteConfirmToast';
@@ -17,6 +19,8 @@ import {
   FileSpreadsheet,
   FileText,
   FolderOpen,
+  GitCompareArrows,
+  Image as ImageIcon,
   Layers,
   LoaderCircle,
   PanelLeftClose,
@@ -54,8 +58,10 @@ import {
   deleteAiBomProject,
   downloadBomXlsx,
   downloadBomJson,
+  fetchAiBomPageBlob,
   getAiBomJob,
   getAiBomProject,
+  listAiBomJobRevisions,
   listAiBomJobs,
   listAiBomProjects,
   reviseAiBomJob,
@@ -874,9 +880,9 @@ function rowError(row: DraftRow) {
   return '';
 }
 
-function RevisionEditor({ draft, change, save, cancel, reload, saving, error }: {
+function RevisionEditor({ draft, change, save, cancel, reload, saving, error, onViewPages }: {
   draft: RevisionDraft; change: (value: RevisionDraft) => void; save: (value: AiBomRevision) => void;
-  cancel: () => void; reload: () => void; saving: boolean; error: string;
+  cancel: () => void; reload: () => void; saving: boolean; error: string; onViewPages?: () => void;
 }) {
   const nextKey = useRef(Math.max(100, ...draft.rows.map(row => row.key + 1)));
   const input = 'mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1.5 text-sm text-slate-900';
@@ -899,6 +905,14 @@ function RevisionEditor({ draft, change, save, cancel, reload, saving, error }: 
   }
   return <fieldset disabled={saving} className="space-y-3 rounded-lg border border-blue-200 bg-blue-50/40 p-3 text-xs text-slate-700">
     <legend className="px-2 text-sm font-semibold">修订 BOM · 版本 {draft.expectedRevision}</legend>
+    {onViewPages && (
+      <div className="flex items-center justify-end">
+        <button type="button" className={compactBtn} onClick={onViewPages}>
+          <ImageIcon className="h-3.5 w-3.5" />
+          查看原图
+        </button>
+      </div>
+    )}
     <div className="grid gap-3 sm:grid-cols-2">
       {([['title', '标题'], ['length', '成品长度 (mm)']] as const).map(([key, name]) =>
         <label key={key}>{name}<input className={input} value={draft[key]} onChange={e => change({ ...draft, [key]: e.target.value })} /></label>)}
@@ -950,6 +964,36 @@ function BomWorkspace({ userId, userRole }: PageProps) {
   const [draft, setDraft] = useState<RevisionDraft | null>(null);
   const [saving, setSaving] = useState(false);
   const [revisionError, setRevisionError] = useState('');
+  const [previewTarget, setPreviewTarget] = useState<{
+    jobId: string; title: string; pageCount: number; fileNames: string[];
+  } | null>(null);
+  const [diffTarget, setDiffTarget] = useState<{
+    jobId: string; title: string; pageCount: number; fileNames: string[];
+    currentRevision: number; currentUpdatedAt: string; currentResult: AiBomResult;
+  } | null>(null);
+  const fetchPreviewPage = useCallback(
+    (pageIndex: number, signal: AbortSignal) => fetchAiBomPageBlob(userId, previewTarget?.jobId ?? '', pageIndex, signal),
+    [userId, previewTarget?.jobId],
+  );
+  const loadDiffRevisions = useCallback(
+    (signal: AbortSignal) => listAiBomJobRevisions(userId, diffTarget?.jobId ?? '', signal),
+    [userId, diffTarget?.jobId],
+  );
+  const openPagePreview = useCallback((job: Pick<AiBomJobDetail, 'id' | 'title' | 'pageCount' | 'fileNames'>) => {
+    setPreviewTarget({ jobId: job.id, title: job.title, pageCount: job.pageCount, fileNames: job.fileNames });
+  }, []);
+  const openDiffModal = useCallback((job: AiBomJobDetail | AiBomProjectItem) => {
+    if (!job.result) return;
+    setDiffTarget({
+      jobId: job.id,
+      title: job.result.title || job.title,
+      pageCount: job.pageCount,
+      fileNames: job.fileNames,
+      currentRevision: job.revisionCount ?? 0,
+      currentUpdatedAt: job.updatedAt,
+      currentResult: job.result,
+    });
+  }, []);
   const [bypassCache, setBypassCache] = useState(false);
   const bypassControl = (
     <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-1 text-xs font-medium text-slate-600 select-none transition-colors hover:bg-slate-100 hover:text-slate-900">
@@ -1232,7 +1276,8 @@ function BomWorkspace({ userId, userRole }: PageProps) {
     if (!draft || draft.jobId !== job.id) return null;
     return <RevisionEditor key={job.id + '-' + draft.expectedRevision} draft={draft} change={setDraft}
       save={saveRevision} cancel={() => { setDraft(null); setRevisionError(''); }} saving={saving} error={revisionError}
-      reload={() => void beginRevision(job, true)} />;
+      reload={() => void beginRevision(job, true)}
+      onViewPages={job.pageCount > 0 ? () => openPagePreview(job) : undefined} />;
   }
 
   function switchWorkspaceMode(mode: 'single' | 'project') {
@@ -2388,6 +2433,11 @@ function BomWorkspace({ userId, userRole }: PageProps) {
                     <div>
                       <div className="flex flex-wrap items-center gap-2">
                         <h3 className="text-base font-semibold text-slate-900">{activeJob.result?.title ?? activeJob.title}</h3>
+                        {activeJob.externalProjectNo && (
+                          <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-xs font-medium text-slate-700">
+                            项目 {activeJob.externalProjectNo}
+                          </span>
+                        )}
                         <span className={`rounded-md px-2 py-0.5 text-xs font-medium ${STATUS_BADGE[activeJob.status] ?? 'bg-slate-100 text-slate-700'}`}>
                           {AI_QUOTE_JOB_STATUS_LABELS[activeJob.status]}
                         </span>
@@ -2416,8 +2466,18 @@ function BomWorkspace({ userId, userRole }: PageProps) {
                           取消任务
                         </button>
                       )}
+                      {activeJob.pageCount > 0 && !isActiveStatus(activeJob.status) && (
+                        <button type="button" className={secondaryBtn} onClick={() => openPagePreview(activeJob)}>
+                          <ImageIcon className="h-4 w-4" />
+                          查看原图（{activeJob.pageCount} 页）
+                        </button>
+                      )}
                       {activeJob.result && (
                         <>
+                          <button type="button" className={secondaryBtn} onClick={() => openDiffModal(activeJob)}>
+                            <GitCompareArrows className="h-4 w-4" />
+                            版本对比 / 排查
+                          </button>
                           <button type="button" className={secondaryBtn} disabled={!!draft || !!pendingSelection}
                             onClick={() => void beginRevision(activeJob)}>修订 BOM</button>
                           <button disabled={!!draft}
@@ -3252,6 +3312,36 @@ function BomWorkspace({ userId, userRole }: PageProps) {
           onCancel={() => setConfirmAction(null)}
         />
       )}
+      {previewTarget && (
+        <DrawingPagePreviewModal
+          key={previewTarget.jobId}
+          title={previewTarget.title}
+          pageCount={previewTarget.pageCount}
+          fileNames={previewTarget.fileNames}
+          fetchPage={fetchPreviewPage}
+          onClose={() => setPreviewTarget(null)}
+        />
+      )}
+      {diffTarget && (
+        <RevisionDiffModal
+          key={diffTarget.jobId}
+          mode="bom"
+          title={diffTarget.title}
+          currentRevision={diffTarget.currentRevision}
+          currentUpdatedAt={diffTarget.currentUpdatedAt}
+          currentResult={diffTarget.currentResult}
+          loadRevisions={loadDiffRevisions}
+          onClose={() => setDiffTarget(null)}
+          onOpenPages={diffTarget.pageCount > 0 ? () => {
+            setPreviewTarget({
+              jobId: diffTarget.jobId,
+              title: diffTarget.title,
+              pageCount: diffTarget.pageCount,
+              fileNames: diffTarget.fileNames,
+            });
+          } : undefined}
+        />
+      )}
     </div>
   );
 
@@ -3298,6 +3388,11 @@ function BomWorkspace({ userId, userRole }: PageProps) {
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
                           <h3 className="text-lg/6 font-semibold wrap-anywhere text-slate-900">{activeProject.name}</h3>
+                          {activeProject.externalProjectNo && (
+                            <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-xs font-medium text-slate-700">
+                              项目 {activeProject.externalProjectNo}
+                            </span>
+                          )}
                           <span className={`rounded-md px-2 py-0.5 text-xs font-medium ${STATUS_BADGE[activeProject.status] ?? 'bg-slate-100 text-slate-700'}`}>
                             {PROJECT_STATUS_LABELS[activeProject.status] ?? activeProject.status}
                           </span>
@@ -3597,8 +3692,22 @@ function BomWorkspace({ userId, userRole }: PageProps) {
                                         重试
                                       </button>
                                     )}
+                                    {item.pageCount > 0 && !isActiveStatus(item.status) && (
+                                      <button
+                                        type="button"
+                                        onClick={() => openPagePreview(item)}
+                                        className={compactBtn}
+                                      >
+                                        <ImageIcon className="h-3.5 w-3.5" />
+                                        查看原图（{item.pageCount} 页）
+                                      </button>
+                                    )}
                                     {item.result && (
                                       <>
+                                        <button type="button" className={compactBtn} onClick={() => openDiffModal(item)}>
+                                          <GitCompareArrows className="h-3.5 w-3.5" />
+                                          版本对比 / 排查
+                                        </button>
                                         {expanded && ['completed', 'partial_failed'].includes(activeProject.status) &&
                                           <button type="button" className={compactBtn} disabled={!!draft || !!pendingSelection}
                                             onClick={() => void beginRevision(item)}>修订 BOM</button>}

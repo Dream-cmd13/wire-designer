@@ -2052,3 +2052,92 @@ class QuoteTest(TestCase):
         self.result['questions'] = []
         fallback = self.complete(analysisDepth='fast')
         self.assertEqual(fallback.json['result']['questions'], ['存在关键疑点，请工程师核实后再报价。'])
+
+    def test_quote_revisions_and_get_page_lifecycle(self):
+        done = self.complete(analysisDepth='fast')
+        job_id = done.json['id']
+        page_resp = self.post_json({'action': 'get-page', 'jobId': job_id, 'pageIndex': 0})
+        self.assertEqual(page_resp.status_code, 200)
+        self.assertEqual(page_resp.mimetype, 'image/png')
+        self.assertTrue(page_resp.data.startswith(b'\x89PNG'))
+        self.assertEqual(self.post_json({'action': 'get-page', 'jobId': job_id, 'pageIndex': True}).status_code, 400)
+        self.assertEqual(self.post_json({'action': 'get-page', 'jobId': job_id, 'pageIndex': 9}).status_code, 400)
+        self.assertEqual(self.post_json({'action': 'get-page', 'jobId': job_id, 'pageIndex': done.json['pageCount']}).status_code, 404)
+        self.assertEqual(
+            self.client.get('/api/ai-quote', query_string={'action': 'get-page', 'jobId': job_id}).status_code,
+            400,
+        )
+
+        # Revise twice -> revisions v0 and v1 should be saved
+        original_title = done.json['result']['title']
+        mat = done.json['result']['materials'][0]
+        labor = done.json['result']['labor'][0]
+        for rev, next_title in ((0, '修订标题一'), (1, '修订标题二')):
+            res = self.post_json({
+                'action': 'revise',
+                'jobId': job_id,
+                'expectedRevision': rev,
+                'title': next_title,
+                'quantity': 120,
+                'lengthMm': 750,
+                'materials': [{
+                    'originalIndex': 0, 'category': mat['category'], 'spec': mat['spec'],
+                    'brand': mat['brand'], 'colorOrCode': mat['colorOrCode'], 'unit': mat['unit'],
+                    'netQty': mat.get('netQty', mat['cutQty']), 'cutQty': mat['cutQty'],
+                    'unitPrice': 2.5, 'customerSupplied': False, 'note': '修订', 'priceEdited': True,
+                }],
+                'labor': [{
+                    'originalIndex': 0, 'name': labor['name'], 'points': labor['points'],
+                    'unit': labor['unit'], 'rate': labor['rate'], 'desc': labor['desc'],
+                }],
+                'questions': [],
+            })
+            self.assertEqual(res.status_code, 200, res.json)
+
+        history = self.post_json({'action': 'list-revisions', 'jobId': job_id})
+        self.assertEqual(history.status_code, 200, history.json)
+        self.assertEqual(history.json['currentRevision'], 2)
+        self.assertEqual([r['revision'] for r in history.json['revisions']], [0, 1])
+        self.assertEqual(history.json['revisions'][0]['result']['title'], original_title)
+        self.assertEqual(history.json['revisions'][1]['result']['title'], '修订标题一')
+
+        # Cross-user denied
+        self.assertEqual(self.post_json({'action': 'get-page', 'jobId': job_id, 'pageIndex': 0}, token='other').status_code, 404)
+        self.assertEqual(self.post_json({'action': 'list-revisions', 'jobId': job_id}, token='other').status_code, 404)
+
+        # Delete removes ai_quote_revisions rows and pages
+        self.assertEqual(self.post_json({'action': 'delete', 'jobId': job_id}).status_code, 200)
+        with self.store.connection() as conn:
+            left = conn.execute('SELECT COUNT(*) FROM ai_quote_revisions WHERE job_id=?', (job_id,)).fetchone()[0]
+        self.assertEqual(left, 0)
+        self.assertFalse((self.store.pages / job_id).exists())
+
+    def test_quote_project_revision_writes_snapshots_and_deletes_them(self):
+        created = self.project_action('create-project', name='快照测试项目', mode='estimate', modelKey='gemini', analysisDepth='fast')
+        self.assertEqual(created.status_code, 201, created.json)
+        project_id = created.json['id']
+        uploaded = self.project_upload(project_id, 1)
+        self.assertEqual(uploaded.status_code, 201, uploaded.json)
+        item_id = uploaded.json['id']
+        self.assertEqual(self.project_action('start-project', project_id).status_code, 202)
+        self.assertTrue(self.store.wait_for_idle(15))
+        detail = self.project_action('get-project', project_id).json
+        mat_key = detail['aggregatedBom'][0]['materialKey']
+        prev_rev = detail['items'][0]['revisionCount']
+        revised = self.project_action(
+            'revise-project-prices',
+            project_id,
+            expectedRevision=detail['revisionCount'],
+            updates=[{'materialKey': mat_key, 'unitPrice': 9.9}],
+        )
+        self.assertEqual(revised.status_code, 200, revised.json)
+        history = self.post_json({'action': 'list-revisions', 'jobId': item_id}).json
+        self.assertGreater(history['currentRevision'], prev_rev)
+        self.assertTrue(any(entry['revision'] == prev_rev for entry in history['revisions']))
+        child_page = self.post_json({'action': 'get-page', 'jobId': item_id, 'pageIndex': 0})
+        self.assertEqual(child_page.status_code, 200)
+        self.assertEqual(child_page.mimetype, 'image/png')
+        self.assertEqual(self.project_action('delete-project', project_id).status_code, 200)
+        with self.store.connection() as conn:
+            left = conn.execute('SELECT COUNT(*) FROM ai_quote_revisions WHERE job_id=?', (item_id,)).fetchone()[0]
+        self.assertEqual(left, 0)

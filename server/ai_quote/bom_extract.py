@@ -194,11 +194,12 @@ orderCutQty riskNotes jobId jobIds partNos breakdown sourceIndex originalSpec or
 issue evidence suggestion suggestedQty location appliedPatches rejectedPatches before after reason evidenceId fingerprint
 fastPath cacheHit revisionCount routing requestedDepth requestedEffort extractionEffort criticEffort criticExecuted escalationReasons pageQuality
 engineering findings availableEvidence criticCount criticFailureCount
+externalProjectNo currentRevision revisions revision revisedAt
 """.split() + bom_rules.ITEM_FIELDS)
 
 
 _STRING_LISTS = set('fileNames questions techRequirements jobIds partNos riskNotes escalationReasons pageQuality'.split())
-_ROW_LISTS = set('items aggregatedBom auditFindings bomItems breakdown appliedPatches rejectedPatches findings availableEvidence'.split())
+_ROW_LISTS = set('items aggregatedBom auditFindings bomItems breakdown appliedPatches rejectedPatches findings availableEvidence revisions'.split())
 _OBJECTS = set('result audit routing before after engineering'.split())
 
 

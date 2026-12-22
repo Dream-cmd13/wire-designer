@@ -12,11 +12,12 @@ const money = (value: string | null | undefined) => value == null ? '待核价' 
 const retryable = (item: ProjectItem) => item.status === 'failed' || item.status === 'cancelled';
 
 export function ProjectReview({ project, busy, wide, toggleWide, onRetry, onCancel, onRebuild, onStart,
-  onDownload, onRevise, onRemove, renderItem, runSummary }: {
+  onDownload, onRevise, onRemove, onViewItemPages, renderItem, runSummary }: {
   runSummary?: ReactNode;
   project: QuoteProject; busy: boolean; wide: boolean; toggleWide: () => void;
   onRetry: (jobId?: string) => void; onCancel: () => void; onRebuild: () => void; onStart: () => void;
   onDownload: () => void; onRevise: (revision: ProjectRevision) => void; onRemove: (id: string) => void;
+  onViewItemPages?: (item: ProjectItem) => void;
   renderItem: (item: ProjectItem) => ReactNode;
 }) {
   const [tab, setTab] = useState<typeof tabs[number]>(tabs[0]);
@@ -116,8 +117,13 @@ export function ProjectReview({ project, busy, wide, toggleWide, onRetry, onCanc
               <td className="p-2">{itemTotal ? money(itemTotal.laborCost) : '—'}</td>
               <td className="p-2">{itemTotal ? money(itemTotal.unitPrice) : '—'}</td>
               <td className="p-2">
-                {!active && retryable(item) && <button type="button" className={projectButton} disabled={busy} onClick={() => onRetry(item.id)}>重试此图</button>}
-                {project.status === 'draft' && <button type="button" className={projectButton} disabled={busy} onClick={() => onRemove(item.id)}>移除子图</button>}
+                <div className="flex flex-wrap gap-1">
+                  {onViewItemPages && !active && item.pageCount > 0 && (
+                    <button type="button" className={projectButton} onClick={() => onViewItemPages(item)}>查看原图</button>
+                  )}
+                  {!active && retryable(item) && <button type="button" className={projectButton} disabled={busy} onClick={() => onRetry(item.id)}>重试此图</button>}
+                  {project.status === 'draft' && <button type="button" className={projectButton} disabled={busy} onClick={() => onRemove(item.id)}>移除子图</button>}
+                </div>
               </td>
             </tr>;
           })}</tbody>
