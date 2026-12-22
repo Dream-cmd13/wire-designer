@@ -1,3 +1,4 @@
+import * as XLSX from 'xlsx';
 import { aiRequestError } from './aiRequestError';
 import { supabase } from '@/lib/supabaseClient';
 import type { AiQuoteJobStage, AiQuoteJobStatus, AiQuoteMaterialUnit, AiQuoteReasoningEffort, AiRunMetrics, ProjectStatus } from './aiQuote';
@@ -383,53 +384,72 @@ export function downloadBomJson(name: string, payload: ReturnType<typeof buildSi
   downloadText(name + '.json', JSON.stringify(payload, null, 2), 'application/json;charset=utf-8');
 }
 
-export function escapeCsvCell(value: unknown) {
-  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : '';
+const XLSX_MIME_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+
+export function sanitizeExcelCell(value: unknown): string | number {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : '';
   const cleaned = Array.from(String(value ?? ''), character => {
     if (character === '\r' || character === '\n') return character;
     return /[\p{Cc}\p{Cf}]/u.test(character) ? '' : character;
   }).join('');
   const leading = cleaned.trimStart();
-  const safe = /^[=+\-@]/.test(leading) && !/^-\d+(?:\.\d+)?$/.test(leading) ? "'" + cleaned : cleaned;
-  return /[",\r\n]/.test(safe) ? '"' + safe.replaceAll('"', '""') + '"' : safe;
+  return /^[=+\-@]/.test(leading) && !/^-\d+(?:\.\d+)?$/.test(leading) ? "'" + cleaned : cleaned;
 }
 
 export const BOM_AUDIT_STATUS_LABELS = { pass: '通过', not_reviewed: '未复核', needs_review: '需复核' } as const;
 
-function csv(rows: unknown[][]) {
-  return '\uFEFF' + rows.map(row => row.map(escapeCsvCell).join(',')).join('\r\n') + '\r\n';
+function createBomWorkbook(sheetName: string, rows: unknown[][], colWidths: number[]): XLSX.WorkBook {
+  const safeRows = rows.map(row => row.map(sanitizeExcelCell));
+  const sheet = XLSX.utils.aoa_to_sheet(safeRows);
+  sheet['!cols'] = colWidths.map(wch => ({ wch }));
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, sheet, sheetName);
+  return workbook;
 }
 
-export function buildSingleBomCsv(result: AiBomResult) {
-  return csv([
-    ['序号', '类别', '规格型号', '品牌', '颜色/料号', '单位', '单件净用量', '含余量用量',
-      '图纸标注', '来源标签', '客供', '复核状态', '备注'],
-    ...result.bomItems.map((row, index) => [index + 1, row.category, row.spec, row.brand, row.colorOrCode, row.unit,
-      row.netQty, row.cutQty, row.drawingQty, row.sourceTag, row.customerSupplied ? '是' : '否',
-      BOM_AUDIT_STATUS_LABELS[row.auditStatus], row.note]),
-  ]);
+export function buildSingleBomWorkbook(result: AiBomResult): XLSX.WorkBook {
+  return createBomWorkbook(
+    '单图BOM',
+    [
+      ['序号', '类别', '规格型号', '品牌', '颜色/料号', '单位', '单件净用量', '含余量用量',
+        '图纸标注', '来源标签', '客供', '复核状态', '备注'],
+      ...result.bomItems.map((row, index) => [index + 1, row.category, row.spec, row.brand, row.colorOrCode, row.unit,
+        row.netQty, row.cutQty, row.drawingQty, row.sourceTag, row.customerSupplied ? '是' : '否',
+        BOM_AUDIT_STATUS_LABELS[row.auditStatus], row.note]),
+    ],
+    [6, 12, 30, 14, 16, 8, 12, 12, 14, 12, 8, 10, 32],
+  );
 }
 
-export function buildProjectAggregatedBomCsv(project: AiBomProject) {
-  return csv([
-    ['物料编码', '类别', '规格型号', '品牌', '颜色/料号', '单位', '单套净用量', '单套含余量用量',
-      '订单净用量', '订单含余量用量', '客供', '来源标签', '涉及子图数', '涉及图号', '复核状态', '风险提示'],
-    ...project.aggregatedBom.map(row => {
-      const status = row.auditStatus ?? (row.style === 'warn' ? 'needs_review' : 'not_reviewed');
-      return [row.materialCode, row.category, row.spec, row.brand, row.colorOrCode,
-        row.unit, row.setNetQty, row.setCutQty, row.orderNetQty, row.orderCutQty, row.customerSupplied ? '是' : '否',
-        row.sourceTag, row.itemCount, row.partNos.join('、'), BOM_AUDIT_STATUS_LABELS[status],
-        (row.riskNotes ?? []).join('；')];
-    }),
-  ]);
+export function buildProjectAggregatedBomWorkbook(project: AiBomProject): XLSX.WorkBook {
+  return createBomWorkbook(
+    '汇总BOM',
+    [
+      ['物料编码', '类别', '规格型号', '品牌', '颜色/料号', '单位', '单套净用量', '单套含余量用量',
+        '订单净用量', '订单含余量用量', '客供', '来源标签', '涉及子图数', '涉及图号', '复核状态', '风险提示'],
+      ...project.aggregatedBom.map(row => {
+        const status = row.auditStatus ?? (row.style === 'warn' ? 'needs_review' : 'not_reviewed');
+        return [row.materialCode, row.category, row.spec, row.brand, row.colorOrCode,
+          row.unit, row.setNetQty, row.setCutQty, row.orderNetQty, row.orderCutQty, row.customerSupplied ? '是' : '否',
+          row.sourceTag, row.itemCount, row.partNos.join('、'), BOM_AUDIT_STATUS_LABELS[status],
+          (row.riskNotes ?? []).join('；')];
+      }),
+    ],
+    [14, 12, 30, 14, 16, 8, 12, 14, 12, 14, 8, 12, 12, 18, 10, 36],
+  );
 }
 
-export function downloadCsvText(filename: string, content: string) {
-  downloadText(filename, content, 'text/csv;charset=utf-8');
+export function downloadBomXlsx(filename: string, workbook: XLSX.WorkBook) {
+  const data = XLSX.write(workbook, { type: 'array', bookType: 'xlsx', compression: true }) as ArrayBuffer;
+  downloadBlob(filename, new Blob([data], { type: XLSX_MIME_TYPE }));
 }
 
 function downloadText(filename: string, content: string, type: string) {
-  const url = URL.createObjectURL(new Blob([content], { type }));
+  downloadBlob(filename, new Blob([content], { type }));
+}
+
+function downloadBlob(filename: string, blob: Blob) {
+  const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
   link.download = filename.replace(/[\\/:*?"<>|]/g, '_');
@@ -456,7 +476,7 @@ export async function copyTextToClipboard(text: string) {
   textarea.select();
   try {
     if (!document.execCommand('copy')) {
-      throw new Error('当前浏览器无法访问剪贴板，请手动复制或改用导出 CSV。');
+      throw new Error('当前浏览器无法访问剪贴板，请手动复制或改用导出 XLSX。');
     }
   } finally {
     textarea.remove();

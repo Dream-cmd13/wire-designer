@@ -1,16 +1,17 @@
 // @vitest-environment jsdom
+import * as XLSX from 'xlsx';
 import { strToU8, zipSync } from 'fflate';
 import { flushSync } from 'react-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import {
-  buildProjectAggregatedBomCsv,
+  buildProjectAggregatedBomWorkbook,
   buildProjectBomJsonPayload,
-  buildSingleBomCsv,
+  buildSingleBomWorkbook,
   buildSingleBomJsonPayload,
   copyTextToClipboard,
-  escapeCsvCell,
   listAiBomJobs,
+  sanitizeExcelCell,
   type AiBomJobDetail,
   type AiBomProject,
   type AiBomResult,
@@ -230,35 +231,57 @@ const runMetrics = {
 } as const;
 
 describe('aiBom 导出与契约工具', () => {
-  it('任务和子图账本不进入单图或整套 JSON 与 CSV', () => {
+  it('任务和子图账本不进入单图或整套 JSON 与 XLSX', () => {
     const job = { ...sampleJob, runMetrics };
     const project = { ...sampleProject, runMetrics, items: sampleProject.items.map(item => ({ ...item, runMetrics })) };
     expect(buildSingleBomJsonPayload(job)).toEqual(buildSingleBomJsonPayload(sampleJob));
     expect(buildProjectBomJsonPayload(project)).toEqual(buildProjectBomJsonPayload(sampleProject));
-    for (const csv of [buildSingleBomCsv(job.result!), buildProjectAggregatedBomCsv(project)]) {
-      expect(csv).not.toMatch(/runMetrics|estimatedCost|input_tokens|9\.8765|2468|花费/);
+    for (const workbook of [buildSingleBomWorkbook(job.result!), buildProjectAggregatedBomWorkbook(project)]) {
+      const sheet = workbook.Sheets[workbook.SheetNames[0]];
+      expect(JSON.stringify(XLSX.utils.sheet_to_json(sheet, { header: 1 }))).not.toMatch(/runMetrics|estimatedCost|input_tokens|9\.8765|2468|花费/);
     }
   });
-  it('escapeCsvCell 防止公式注入且保留纯数字与 RFC 4180 转义', () => {
-    expect(escapeCsvCell('=SUM(A1)')).toBe("'=SUM(A1)");
-    expect(escapeCsvCell('+cmd')).toBe("'+cmd");
-    expect(escapeCsvCell('@evil')).toBe("'@evil");
-    expect(escapeCsvCell('-cmd')).toBe("'-cmd");
-    expect(escapeCsvCell('-12.5')).toBe('-12.5');
-    expect(escapeCsvCell(1.23)).toBe('1.23');
-    expect(escapeCsvCell('A, "B"\nC')).toBe('"A, ""B""\nC"');
+  it('sanitizeExcelCell 防止公式注入且保留纯数字与清洗控制字符', () => {
+    expect(sanitizeExcelCell('=SUM(A1)')).toBe("'=SUM(A1)");
+    expect(sanitizeExcelCell('+cmd')).toBe("'+cmd");
+    expect(sanitizeExcelCell('@evil')).toBe("'@evil");
+    expect(sanitizeExcelCell('-cmd')).toBe("'-cmd");
+    expect(sanitizeExcelCell('-12.5')).toBe('-12.5');
+    expect(sanitizeExcelCell(-12.5)).toBe(-12.5);
+    expect(sanitizeExcelCell(1.23)).toBe(1.23);
+    expect(sanitizeExcelCell(Number.NaN)).toBe('');
+    expect(sanitizeExcelCell('A\u0000, "B"\nC')).toBe('A, "B"\nC');
   });
 
-  it('buildSingleBomCsv 与 buildProjectAggregatedBomCsv 输出 UTF-8 BOM 且无价格/工价列', () => {
-    const singleCsv = buildSingleBomCsv(sampleResult);
-    expect(singleCsv.startsWith('\uFEFF序号,类别,规格型号,品牌,颜色/料号,单位,单件净用量,含余量用量')).toBe(true);
-    expect(singleCsv).toContain('"\'=UL1007 24AWG, ""红"""');
-    expect(singleCsv).toContain('客供,是,需复核');
-    expect(singleCsv).not.toContain('单价');
+  it('buildSingleBomWorkbook 与 buildProjectAggregatedBomWorkbook 保留数值类型且无价格/工价列', () => {
+    const singleBook = buildSingleBomWorkbook(sampleResult);
+    expect(singleBook.SheetNames).toEqual(['单图BOM']);
+    const singleBytes = XLSX.write(singleBook, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+    const singleParsed = XLSX.read(singleBytes, { type: 'array' });
+    const singleRows = XLSX.utils.sheet_to_json<unknown[]>(singleParsed.Sheets['单图BOM'], { header: 1 });
+    expect(singleRows[0]).toEqual(['序号', '类别', '规格型号', '品牌', '颜色/料号', '单位', '单件净用量', '含余量用量',
+      '图纸标注', '来源标签', '客供', '复核状态', '备注']);
+    expect(singleRows[1]?.[0]).toBe(1);
+    expect(singleRows[1]?.[2]).toBe("'=UL1007 24AWG, \"红\"");
+    expect(singleRows[1]?.[9]).toBe('图纸BOM');
+    expect(singleRows[1]?.[10]).toBe('否');
+    expect(singleRows[1]?.[11]).toBe('通过');
+    expect(singleRows[2]?.[0]).toBe(2);
+    expect(typeof singleRows[2]?.[6]).toBe('number');
+    expect(singleRows[2]?.[9]).toBe('客供');
+    expect(singleRows[2]?.[10]).toBe('是');
+    expect(singleRows[2]?.[11]).toBe('需复核');
+    expect(singleRows[0]).not.toContain('单价');
 
-    const projectCsv = buildProjectAggregatedBomCsv(sampleProject);
-    expect(projectCsv.startsWith('\uFEFF物料编码,类别,规格型号,品牌,颜色/料号,单位,单套净用量,单套含余量用量,订单净用量,订单含余量用量,客供,来源标签,涉及子图数,涉及图号,复核状态,风险提示')).toBe(true);
-    expect(projectCsv).toContain('M01,线材,UL1007 24AWG 红,未指定,RD,M,2.4,2.46,24,24.6,否,图纸BOM,1,H01,需复核,H01：24AWG 需核对绝缘外径');
+    const projectBook = buildProjectAggregatedBomWorkbook(sampleProject);
+    expect(projectBook.SheetNames).toEqual(['汇总BOM']);
+    const projectBytes = XLSX.write(projectBook, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+    const projectParsed = XLSX.read(projectBytes, { type: 'array' });
+    const projectRows = XLSX.utils.sheet_to_json<unknown[]>(projectParsed.Sheets['汇总BOM'], { header: 1 });
+    expect(projectRows[0]).toEqual(['物料编码', '类别', '规格型号', '品牌', '颜色/料号', '单位', '单套净用量', '单套含余量用量',
+      '订单净用量', '订单含余量用量', '客供', '来源标签', '涉及子图数', '涉及图号', '复核状态', '风险提示']);
+    expect(projectRows[1]).toEqual(['M01', '线材', 'UL1007 24AWG 红', '未指定', 'RD', 'M', 2.4, 2.46, 24, 24.6,
+      '否', '图纸BOM', 1, 'H01', '需复核', 'H01：24AWG 需核对绝缘外径']);
   });
 
   it('JSON 导出契约仅包含纯 BOM 字段，不含报价或工价', () => {
@@ -310,12 +333,12 @@ describe('aiBom 导出与契约工具', () => {
 });
 
 describe('AiBomPage 页面交互', () => {
-  it('提交单图纯 BOM 并支持复制 JSON 与导出 CSV', async () => {
+  it('提交单图纯 BOM 并支持复制 JSON 与导出 XLSX', async () => {
     const writeText = vi.fn(async (text: string) => {
       void text;
     });
     Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
-    const createObjectURL = vi.fn(() => 'blob:mock-csv');
+    const createObjectURL = vi.fn(() => 'blob:mock-xlsx');
     const revokeObjectURL = vi.fn();
     vi.stubGlobal('URL', Object.assign(URL, { createObjectURL, revokeObjectURL }));
     const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
@@ -357,7 +380,7 @@ describe('AiBomPage 页面交互', () => {
     expect(JSON.parse(writeText.mock.calls[0][0] as string).title).toBe('主控线束-版本A');
     expect(writeText.mock.calls[0][0]).not.toMatch(/runMetrics|estimatedCost|input_tokens/);
 
-    fireEvent.click(screen.getByRole('button', { name: '导出 CSV' }));
+    fireEvent.click(screen.getByRole('button', { name: '导出 XLSX' }));
     expect(createObjectURL).toHaveBeenCalledTimes(1);
     expect(clickSpy).toHaveBeenCalledTimes(1);
   });

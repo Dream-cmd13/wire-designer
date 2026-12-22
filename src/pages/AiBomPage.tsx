@@ -43,16 +43,16 @@ import {
   AI_BOM_DEPTH_LABELS,
   type AiBomDepth,
   BOM_AUDIT_STATUS_LABELS,
-  buildProjectAggregatedBomCsv,
+  buildProjectAggregatedBomWorkbook,
   buildProjectBomJsonPayload,
-  buildSingleBomCsv,
+  buildSingleBomWorkbook,
   buildSingleBomJsonPayload,
   cancelAiBomJob,
   copyTextToClipboard,
   createAiBomProject,
   deleteAiBomJob,
   deleteAiBomProject,
-  downloadCsvText,
+  downloadBomXlsx,
   downloadBomJson,
   getAiBomJob,
   getAiBomProject,
@@ -1137,14 +1137,14 @@ function BomWorkspace({ userId, userRole }: PageProps) {
     }
   }
 
-  function handleExportSingleCsv(title: string, result: AiBomResult) {
+  function handleExportSingleXlsx(title: string, result: AiBomResult) {
     setActionError('');
-    downloadCsvText(`${title || result.title || '单图BOM'}_纯BOM.csv`, buildSingleBomCsv(result));
+    downloadBomXlsx(`${title || result.title || '单图BOM'}_纯BOM.xlsx`, buildSingleBomWorkbook(result));
   }
 
-  function handleExportProjectCsv(project: AiBomProject) {
+  function handleExportProjectXlsx(project: AiBomProject) {
     setActionError('');
-    downloadCsvText(`${project.name || '整套项目'}_汇总BOM.csv`, buildProjectAggregatedBomCsv(project));
+    downloadBomXlsx(`${project.name || '整套项目'}_汇总BOM.xlsx`, buildProjectAggregatedBomWorkbook(project));
   }
 
   function fileSignature(file: File) {
@@ -2431,11 +2431,11 @@ function BomWorkspace({ userId, userRole }: PageProps) {
                           <button disabled={!!draft} type="button" className={secondaryBtn} onClick={() => downloadBomJson(activeJob.title, buildSingleBomJsonPayload(activeJob))}>下载 JSON</button>
                           <button disabled={!!draft}
                             type="button"
-                            onClick={() => handleExportSingleCsv(activeJob.title, activeJob.result!)}
+                            onClick={() => handleExportSingleXlsx(activeJob.title, activeJob.result!)}
                             className={primaryBtn}
                           >
                             <Download className="h-4 w-4" />
-                            导出 CSV
+                            导出 XLSX
                           </button>
                         </>
                       )}
@@ -3363,9 +3363,9 @@ function BomWorkspace({ userId, userRole }: PageProps) {
                               {copiedId === `project-${activeProject.id}` ? '已复制整套 JSON' : '复制整套 JSON'}
                             </button>
                             <button disabled={!!draft} type="button" className={secondaryBtn} onClick={() => downloadBomJson(activeProject.name, buildProjectBomJsonPayload(activeProject))}>下载 JSON</button>
-                            <button disabled={!!draft} type="button" onClick={() => handleExportProjectCsv(activeProject)} className={primaryBtn}>
+                            <button disabled={!!draft} type="button" onClick={() => handleExportProjectXlsx(activeProject)} className={primaryBtn}>
                               <Download className="h-4 w-4" />
-                              导出汇总 CSV
+                              导出汇总 XLSX
                             </button>
                           </>
                         )}
@@ -3613,11 +3613,11 @@ function BomWorkspace({ userId, userRole }: PageProps) {
                                         <button disabled={!!draft} type="button" className={compactBtn} onClick={() => downloadBomJson(item.title, buildSingleBomJsonPayload(item))}>下载 JSON</button>
                                         <button disabled={!!draft}
                                           type="button"
-                                          onClick={() => handleExportSingleCsv(`${item.partNo}_${item.title}`, item.result!)}
+                                          onClick={() => handleExportSingleXlsx(`${item.partNo}_${item.title}`, item.result!)}
                                           className={compactBtn}
                                         >
                                           <Download className="h-3.5 w-3.5" />
-                                          导出 CSV
+                                          导出 XLSX
                                         </button>
                                       </>
                                     )}

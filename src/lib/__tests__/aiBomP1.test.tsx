@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import * as XLSX from 'xlsx';
 import { afterEach, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import AiBomPage from '@/pages/AiBomPage';
@@ -98,22 +99,29 @@ it('saves only editable fields, exports the latest safe version, and escapes for
   expect(save).toHaveBeenCalledTimes(1);
   fireEvent.click(screen.getByText('复制 JSON'));
   fireEvent.click(screen.getByText('下载 JSON'));
-  fireEvent.click(screen.getByText('导出 CSV'));
+  fireEvent.click(screen.getByText('导出 XLSX'));
   await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
-  const read = (blob: Blob) => new Promise<string>(resolve => {
+  const readText = (blob: Blob) => new Promise<string>(resolve => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result));
     reader.readAsText(blob);
   });
-  const json = JSON.parse(await read(blobs[0]));
+  const readBuffer = (blob: Blob) => new Promise<ArrayBuffer>(resolve => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as ArrayBuffer);
+    reader.readAsArrayBuffer(blob);
+  });
+  const json = JSON.parse(await readText(blobs[0]));
   expect(json).toEqual(JSON.parse(writeText.mock.calls[0][0]));
   expect(json.revisionCount).toBe(1);
   expect(json.routing.cacheHit).toBe(true);
   expect(json.bomItems[0].cutQty).toBe(3);
   expect(json.bomItems[0]).not.toHaveProperty('price');
-  const csv = await read(blobs[1]);
-  expect(csv).toContain("'=MX-5421");
-  expect(csv).toMatch(/,3,/);
+  expect(blobs[1].type).toBe('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  const workbook = XLSX.read(await readBuffer(blobs[1]), { type: 'array' });
+  const rows = XLSX.utils.sheet_to_json<unknown[]>(workbook.Sheets['单图BOM'], { header: 1 });
+  expect(rows[1]?.[2]).toBe("'=MX-5421");
+  expect(rows[1]?.[7]).toBe(3);
 });
 
 it('does not replace another selection when a pending save returns', async () => {
