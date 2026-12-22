@@ -100,14 +100,14 @@ const fieldCls = 'mt-1 block w-full rounded-lg border border-slate-300/90 bg-whi
 const inlineTableInputCls = 'w-full rounded-md border border-transparent bg-transparent px-2 py-1 text-xs text-slate-900 outline-none transition-colors hover:border-slate-200 hover:bg-slate-50/90 focus:border-blue-500 focus:bg-white focus:ring-2 focus:ring-blue-100 disabled:bg-transparent disabled:text-slate-600';
 
 const MODEL_LABELS: Record<AiBomModelKey, string> = {
-  auto: '自动优选（优先 Gemini）',
+  auto: '自动优选（优先 GPT）',
   gemini: 'Gemini',
   gpt: 'GPT',
 };
 const CRITIC_LABELS: Record<AiBomCriticModelKey, string> = {
-  auto: '自动跨模型互检（推荐）',
+  auto: '自动（同主模型独立复核·推荐）',
   same: '同主模型独立复核',
-  gemini: 'Gemini 复核',
+  gemini: 'Gemini 复核（自动中档）',
   gpt: 'GPT 复核',
 };
 const VERDICT_META = {
