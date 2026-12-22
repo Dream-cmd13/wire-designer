@@ -692,7 +692,7 @@ class PlanBAndRelayOptimizationTest(TestCase):
                 self.assertEqual(pipeline.inflight_limit(), 24)
 
     def test_shared_http_pool_reuse_reset_and_connect_timeout(self):
-        self.assertEqual(pipeline.MODEL_TIMEOUT.connect, 7.0)
+        self.assertEqual(pipeline.MODEL_TIMEOUT.connect, 8.0)
         pipeline.reset_http_pool()
         loop1, client1 = pipeline._get_shared_client()
         loop2, client2 = pipeline._get_shared_client()
@@ -706,6 +706,10 @@ class PlanBAndRelayOptimizationTest(TestCase):
         self.assertIsNot(client1, client3)
         self.assertIsNot(loop1, loop3)
         self.assertFalse(client3.is_closed)
+        pipeline.reset_http_pool()
+        with patch.object(pipeline, '_REAL_ASYNC_CLIENT', side_effect=RuntimeError('pool boom')):
+            with self.assertRaisesRegex(RuntimeError, 'pool boom'):
+                pipeline._get_shared_client()
 
     def test_prompt_cache_payload_markers(self):
         gpt = pipeline.load_channel('gpt')

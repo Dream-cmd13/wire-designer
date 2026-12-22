@@ -47,7 +47,7 @@ MAX_PAGES = 6
 REASONING_EFFORTS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
 DEFAULT_REASONING_EFFORT = 'high'
 DEFAULT_MAX_OUTPUT_TOKENS = 24000
-MODEL_TIMEOUT = httpx.Timeout(connect=7.0, read=180.0, write=60.0, pool=30.0)
+MODEL_TIMEOUT = httpx.Timeout(connect=8.0, read=180.0, write=60.0, pool=30.0)
 _REAL_ASYNC_CLIENT = httpx.AsyncClient
 _http_pool_lock = threading.Lock()
 _http_loop = None
@@ -65,15 +65,25 @@ def _ensure_http_client():
         holder = {}
 
         def _run_loop():
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            holder['loop'] = loop
-            holder['client'] = _REAL_ASYNC_CLIENT(
-                timeout=MODEL_TIMEOUT,
-                follow_redirects=False,
-                limits=httpx.Limits(max_connections=32, max_keepalive_connections=24, keepalive_expiry=60.0),
-            )
-            ready.set()
+            loop = None
+            try:
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                client = _REAL_ASYNC_CLIENT(
+                    timeout=MODEL_TIMEOUT,
+                    follow_redirects=False,
+                    limits=httpx.Limits(max_connections=32, max_keepalive_connections=24, keepalive_expiry=60.0),
+                )
+                holder['loop'] = loop
+                holder['client'] = client
+            except BaseException as exc:
+                holder['error'] = exc
+                if loop is not None:
+                    with suppress(Exception):
+                        loop.close()
+                return
+            finally:
+                ready.set()
             try:
                 loop.run_forever()
             finally:
@@ -92,6 +102,8 @@ def _ensure_http_client():
         thread = threading.Thread(target=_run_loop, name='ai-quote-http', daemon=True)
         thread.start()
         ready.wait()
+        if 'error' in holder:
+            raise holder['error']
         _http_loop = holder['loop']
         _http_thread = thread
         _http_client = holder['client']

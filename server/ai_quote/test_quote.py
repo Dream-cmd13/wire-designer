@@ -1334,7 +1334,7 @@ class QuoteTest(TestCase):
 
     def test_connect_retry_limits_and_independent_delays(self):
         self.assertEqual(pipeline.MODEL_TIMEOUT.as_dict(),
-                         dict(connect=7.0, read=180.0, write=60.0, pool=30.0))
+                         dict(connect=8.0, read=180.0, write=60.0, pool=30.0))
         channel = pipeline.load_channel('gpt')
         args = (channel, 'high', 'i', 't', [], {}, 'harness')
         for faults, delays, recover in (
