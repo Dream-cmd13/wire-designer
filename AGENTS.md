@@ -76,7 +76,7 @@
   - **核心表与换算口径**：
     - 主表：`gyx_shop_goods_son`
     - 料号映射：`platform_no` 对应本系统 `catalog_items.model`（连接器等散件）或 `finished_harness_materials.platform_no`（成品线束）
-    - 在售状态：`son_state = 1` 表示正常在售；最近调价时间见 `son_price_low_time`
+    - 在售与默认过滤规则：`son_state = 1`（及关联 SPU `gyx_shop_goods.goods_state = 1`）表示上架在售；**凡从正式服 / CRM 后台 / 商城 / 万连 / `wanlian_shop` 查询或导出数据、物料时，默认只保留上架记录、默认过滤下架记录**（除非用户明确要求包含下架/全部）；最近调价时间见 `son_price_low_time`
     - 价格换算：连接器含税采购成本统一按 **`son_price_low × 0.8`** 计算（库内 `cost_price` 当前多为 `0`，历史导入参考 `supabase/updates/20261202_import_m8_m12_connectors.sql`）；成品线束的 `finished_harness_materials.son_price_low` 则原样保留 `son_price_low` 作为平台最低售价。
 - **线材与模具价格源头**：
   - 优先查询本系统共享价格表 `material_prices`；原始供应商线材基准价对照 `参考资料/线材报价/M12、M8线束报价 - IT版本(1).xlsx`（`线材价格` 页，葛藤报价）及 `参考资料/线材报价/2026-11供应商线材报价-截图整理.xlsx`。
