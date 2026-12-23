@@ -68,3 +68,17 @@
 - 制作图纸画布（含背景水印、默认图框标题栏及模板画布）严禁出现「线图（东莞）科技有限公司」「线图(东莞)科技有限公司」「xxx公司」或任何第三方/占位公司名称。
 - 画布默认不显示任何公司名称与公司水印；如业务或特定需求明确要求在画布中显示公司名称，也**仅允许使用「广东万连科技有限公司」**。
 
+## 物料价格来源与正式库只读核对
+
+- **连接器与商城成品价格源头（正式库）**：
+  - 数据库配置位于本机 `D:\wanlian\wanlian\.env` 的 `#正式环境` 数据库段落（`wanlian_shop`）。**严禁将任何数据库主机地址、端口、账号、密码或连接串写入 Git 仓库文档、代码或提交历史**；核价时须在本地运行时动态读取该 `.env`。
+  - **强只读边界**：查询正式库前必须显式设置只读事务（`SET SESSION TRANSACTION READ ONLY`），严禁执行任何 `INSERT` / `UPDATE` / `DELETE` / DDL 写操作。
+  - **核心表与换算口径**：
+    - 主表：`gyx_shop_goods_son`
+    - 料号映射：`platform_no` 对应本系统 `catalog_items.model`（连接器等散件）或 `finished_harness_materials.platform_no`（成品线束）
+    - 在售状态：`son_state = 1` 表示正常在售；最近调价时间见 `son_price_low_time`
+    - 价格换算：连接器含税采购成本统一按 **`son_price_low × 0.8`** 计算（库内 `cost_price` 当前多为 `0`，历史导入参考 `supabase/updates/20261202_import_m8_m12_connectors.sql`）；成品线束的 `finished_harness_materials.son_price_low` 则原样保留 `son_price_low` 作为平台最低售价。
+- **线材与模具价格源头**：
+  - 优先查询本系统共享价格表 `material_prices`；原始供应商线材基准价对照 `参考资料/线材报价/M12、M8线束报价 - IT版本(1).xlsx`（`线材价格` 页，葛藤报价）及 `参考资料/线材报价/2026-11供应商线材报价-截图整理.xlsx`。
+
+
