@@ -12,7 +12,7 @@ from flask import Flask, request, send_file, g, has_request_context
 from werkzeug.exceptions import RequestEntityTooLarge
 
 from . import observability as obs
-from . import bom_extract, catalog_match, diag, pipeline
+from . import bom_extract, catalog_match, diag, pdf_archive, pipeline
 from .jobs import (
     BOM_FAILURE_ERROR,
     FAILURE_ERROR,
@@ -130,6 +130,13 @@ def reset_store(store=None):
         previous.close()
 
 
+def current_actor_meta():
+    if not has_request_context():
+        return None
+    meta = getattr(g, 'verified_actor_meta', None)
+    return dict(meta) if isinstance(meta, dict) else None
+
+
 def read_actor(authorization, include_settings=False):
     if not authorization.startswith('Bearer ') or not authorization[7:].strip():
         auth_failure('bearer', 401, 'auth_bearer')
@@ -151,7 +158,8 @@ def read_actor(authorization, include_settings=False):
                     auth_failure(step, 401, 'auth_user', attempt=attempt+1, upstream=upstream, start=start)
                     return None, None, (LOGIN_EXPIRED, 401)
                 actor.raise_for_status()
-                user_id = actor.json()['id']
+                actor_json = actor.json()
+                user_id = actor_json['id']
                 if not isinstance(user_id, str) or not user_id.strip() or user_id.startswith('internal:'):
                     auth_failure(step, 401, 'auth_invalid', attempt=attempt+1, upstream=upstream, start=start)
                     return None, None, (LOGIN_EXPIRED, 401)
@@ -168,6 +176,14 @@ def read_actor(authorization, include_settings=False):
                     return None, None, ({'error': '仅管理员和工程师可以拆图报价。'}, 403)
                 if has_request_context():
                     g.verified_role = role_value
+                    raw_meta = actor_json.get('user_metadata') if isinstance(actor_json.get('user_metadata'), dict) else {}
+                    actor_name = next(
+                        (str(raw_meta[key]).strip() for key in ('full_name', 'name', 'display_name')
+                         if isinstance(raw_meta.get(key), str) and raw_meta[key].strip()),
+                        '',
+                    )
+                    actor_email = actor_json.get('email') if isinstance(actor_json.get('email'), str) else ''
+                    g.verified_actor_meta = {'name': actor_name, 'email': actor_email.strip(), 'role': role_value}
                 identify(user_id)
                 settings = None
                 if include_settings:
@@ -377,7 +393,7 @@ def submit_project_item(user_id):
     if not part_no or not title or len(part_no) > 512 or len(title) > 512:
         raise pipeline.QuoteError('请填写有效的子图图号和名称。', 400)
     metadata = (client_id, order, part_no, title, notes, int(per_set), int(quantity), included in ('true', '1'))
-    return get_store().upload_project_item(user_id, project_id, files, metadata)
+    return get_store().upload_project_item(user_id, project_id, files, metadata, actor_meta=current_actor_meta())
 
 
 @app.route('/api/ai-quote', methods=['GET', 'POST', 'DELETE'])
@@ -420,12 +436,13 @@ def quote():
     elif request.method == 'DELETE':
         set_action('delete')
     elif action in PROJECT_ACTIONS | {'get', 'list', 'download', 'revise', 'cancel', 'delete',
-                                      'get-page', 'list-revisions',
+                                      'get-page', 'list-revisions', 'list-pdf-archives', 'download-original',
+                                      'retry-pdf-archives',
                                       'list-extended-rates', 'save-extended-rates', 'reset-extended-rates'}:
         set_action(action)
     if (is_project_action or project_upload) and (request.method != 'POST' or request.query_string):
         return {'error': '项目操作仅支持无查询参数的 POST。'}, 400
-    if action in ('get-page', 'list-revisions') and (request.method != 'POST' or request.query_string):
+    if action in ('get-page', 'list-revisions', 'list-pdf-archives', 'download-original', 'retry-pdf-archives') and (request.method != 'POST' or request.query_string):
         return {'error': '该操作仅支持无查询参数的 POST。'}, 400
     try:
         user_id, settings, error = read_actor(request.headers.get('Authorization', ''), creating and not project_upload)
@@ -474,6 +491,57 @@ def quote():
             raw_limit = body['limit']
         limit = max(1, min(50, raw_limit if raw_limit is not None else 20))
         return {'jobs': store.list(user_id, limit)}
+    if request.method == 'POST' and action == 'list-pdf-archives':
+        raw_limit = body.get('limit', 50)
+        if type(raw_limit) is not int:
+            return {'error': '列表数量必须为整数。'}, 400
+        filters = {}
+        for key in ('source', 'jobId', 'projectId', 'refCode', 'query', 'status'):
+            value = body.get(key)
+            if value is not None:
+                if not isinstance(value, str) or len(value) > 200:
+                    return {'error': '原件筛选参数无效。'}, 400
+                filters[key] = value
+        try:
+            archives = store.list_pdf_archives(
+                user_id,
+                is_admin=getattr(g, 'verified_role', '') == 'admin',
+                limit=raw_limit,
+                source=filters.get('source'),
+                job_id=filters.get('jobId'),
+                project_id=filters.get('projectId'),
+                ref_code=filters.get('refCode'),
+                query=filters.get('query'),
+                status=filters.get('status'),
+            )
+            return {'archives': archives}
+        except pipeline.QuoteError as error:
+            if code := obs.code_of(error, None):
+                obs.mark(code)
+            return {'error': str(error)}, error.status
+    if request.method == 'POST' and job_id is None and action == 'download-original':
+        archive_id = body.get('archiveId')
+        if not isinstance(archive_id, str) or not archive_id.strip():
+            return {'error': '请指定原件归档记录。'}, 400
+        found = store.read_pdf_original(user_id, archive_id, is_admin=getattr(g, 'verified_role', '') == 'admin')
+        if not found:
+            return {'error': '未找到该原件。'}, 404
+        contents, name, mime_type = found
+        return send_file(contents, mimetype=mime_type, as_attachment=True, download_name=name, etag=False)
+    if request.method == 'POST' and job_id is None and action == 'retry-pdf-archives':
+        if getattr(g, 'verified_role', '') != 'admin':
+            return {'error': '仅管理员可触发原件归档补传。'}, 403
+        if pdf_archive.remote_archive_config() is None:
+            return {'error': '未配置远端原件归档服务。'}, 400
+        archive_id = body.get('archiveId')
+        if archive_id is not None:
+            if not isinstance(archive_id, str) or not archive_id.strip():
+                return {'error': '原件归档记录 ID 无效。'}, 400
+            archive_id = archive_id.strip()
+        result = store.retry_pdf_archives(archive_id)
+        if result is None:
+            return {'error': '未找到该原件归档记录。'}, 404
+        return result
     if request.method == 'POST' and job_id is None and action in ('save-extended-rates', 'reset-extended-rates'):
         try:
             rate_payload = {'rates': body.get('rates')} if 'action' in body else payload
@@ -606,7 +674,7 @@ def submit_job(user_id, settings):
         return store.submit(
             user_id, files, model_keys[0], channel, reasoning_effort, notes, quantity, mode, settings,
             catalog, store.extended_rates(), analysis_depth=depth, critic_model_key=critic_key,
-            critic_channel=critic, historical_prices=historical,
+            critic_channel=critic, historical_prices=historical, actor_meta=current_actor_meta(),
         ), 202
     except pipeline.QuoteError as error:
         if code := obs.code_of(error, None):
@@ -670,6 +738,8 @@ def read_internal_caller():
     if not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', caller_id):
         auth_failure('caller_id', 400, 'auth_caller_id')
         raise pipeline.QuoteError('调用方标识无效。', 400)
+    if has_request_context():
+        g.verified_actor_meta = {'name': caller_id, 'email': '', 'role': f'internal:{caller_id}'}
     return f'internal:{caller_id}'
 
 
@@ -721,7 +791,7 @@ def internal_bom_upload(user_id, *, allow_channel_field=False):
             raise pipeline.QuoteError('请填写有效的子图图号和名称。', 400)
         metadata = (client_id, int(order) if order is not None else None, part_no, title,
                     notes, int(per_set), int(quantity), included in ('true', '1'))
-        return get_store().upload_bom_project_item(user_id, project_id, files, metadata)
+        return get_store().upload_bom_project_item(user_id, project_id, files, metadata, actor_meta=current_actor_meta())
 
     model_key = form.get('modelKey', 'auto')
     depth = form.get('analysisDepth', 'smart')
@@ -735,7 +805,7 @@ def internal_bom_upload(user_id, *, allow_channel_field=False):
     return get_store().submit_bom_job(
         user_id, files, notes, channel.key, channel, effort, depth, critic.key if critic else None, critic,
         selection=(model_key, critic_key), bypass_cache=form.get('bypassCache') == 'true',
-        external_project_no=external_project_no,
+        external_project_no=external_project_no, actor_meta=current_actor_meta(),
     ), 202
 
 

@@ -1146,3 +1146,72 @@ it('BOM 人工修订后对比弹窗优先展示 v0 排查线索，叠加原图�
     Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: prevRevoke });
   }
 });
+
+it('打开原件追溯抽屉查看提交人与时间并支持按任务下载原件', async () => {
+  const archive = {
+    id: 'c'.repeat(32),
+    source: 'ai_bom' as const,
+    jobId: sampleJob.id,
+    projectId: null,
+    refCode: 'BOM-001',
+    fileIndex: 0,
+    originalName: '主控线束.jpg',
+    mimeType: 'image/jpeg',
+    sha256: 'd'.repeat(64),
+    sizeBytes: 4096,
+    uploaderUserId: 'eng-1',
+    uploaderName: '李工',
+    uploaderEmail: 'li@example.invalid',
+    uploaderRole: 'engineer',
+    submittedAt: '2026-12-23T06:30:00.000Z',
+    archiveStatus: 'archived' as const,
+    remoteFileId: 'gdrive-1',
+    remotePath: 'wire-harness-pdf-archive/2026/12/demo.jpg',
+    archivedAt: '2026-12-23T06:30:05.000Z',
+    attempts: 1,
+    lastError: null,
+    hasLocalOriginal: true,
+  };
+  const createUrl = vi.fn(() => 'blob:bom-jpg');
+  const revokeUrl = vi.fn();
+  const downloaded: string[] = [];
+  vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: createUrl, revokeObjectURL: revokeUrl }));
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+    downloaded.push(this.download);
+  });
+
+  const archiveRequests: Record<string, unknown>[] = [];
+  const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+    switch (body.action) {
+      case 'bom-list-jobs': return Response.json({ jobs: [sampleJob] });
+      case 'bom-list-projects': return Response.json({ projects: [] });
+      case 'bom-get-job': return Response.json(sampleJob);
+      case 'list-pdf-archives':
+        archiveRequests.push(body);
+        return Response.json({ archives: [archive] });
+      case 'download-original':
+        return new Response(new Uint8Array([255, 216, 255, 224]), {
+          status: 200,
+          headers: {
+            'Content-Type': 'image/jpeg',
+            'Content-Disposition': `attachment; filename="archive.jpg"; filename*=UTF-8''${encodeURIComponent('主控线束.jpg')}`,
+          },
+        });
+      default: throw new Error(`unexpected action: ${String(body.action)}`);
+    }
+  });
+  vi.stubGlobal('fetch', fetchMock);
+
+  render(<AiBomPage userId="eng-1" userRole="engineer" />);
+  fireEvent.click(await screen.findByText('主控线束-版本A'));
+  fireEvent.click(await screen.findByRole('button', { name: '原件' }));
+  const drawer = await screen.findByRole('dialog', { name: '原件追溯记录' });
+  expect(await within(drawer).findByText('主控线束.jpg')).toBeTruthy();
+  expect(within(drawer).getByText(/提交人：李工/)).toBeTruthy();
+  expect(within(drawer).getByText('当前任务筛选')).toBeTruthy();
+  expect(archiveRequests[0]).toMatchObject({ source: 'ai_bom', jobId: sampleJob.id });
+
+  fireEvent.click(within(drawer).getByRole('button', { name: '下载原件' }));
+  await waitFor(() => expect(downloaded).toEqual(['主控线束.jpg']));
+});

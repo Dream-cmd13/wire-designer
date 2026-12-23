@@ -30,7 +30,7 @@ def utc():
 BOOT = utc()
 BOOT_ID = secrets.token_hex(8)
 ROOT = Path(__file__).resolve().parent
-MODULES = set('app jobs pipeline bom_cache bom_extract catalog_match pdf_extract web_search bom_rules material_identity observability'.split())
+MODULES = set('app jobs pipeline bom_cache bom_extract catalog_match pdf_extract pdf_archive web_search bom_rules material_identity observability'.split())
 SEQ_LOCK = threading.Lock()
 _seq = 0
 MAX_LINE = 4096
@@ -38,7 +38,7 @@ POLL = set('get get-job get-project list list-jobs list-projects'.split())
 ACTIONS = POLL | set("""create submit upload-project-item create-project remove-project-item start-project
     retry-project-item retry-project-failed rebuild-project-workbook revise-project-prices cancel-project
     delete-project download-project list-extended-rates save-extended-rates reset-extended-rates
-    get-model-pricing save-model-pricing download revise cancel delete revise-job cancel-job delete-job get-page list-revisions unknown""".split())
+    get-model-pricing save-model-pricing download revise cancel delete revise-job cancel-job delete-job get-page list-revisions list-pdf-archives download-original retry-pdf-archives unknown""".split())
 STAGES = set('draft queued running extracting analyzing researching auditing building publishing completed failed cancelled partial_failed rendering auth revision download cleanup recovery dispatch'.split())
 STATUSES = set('draft queued running completed failed partial_failed cancelled'.split())
 OUTCOMES = set('ok failed rejected degraded skipped cancelled unknown'.split())
@@ -258,6 +258,8 @@ warn wire_features wires_match workbook_path write_page_context write_rates
 usage attempt_usage begin_call record_call add_call map_queued invoke
 _execute_model _request_model validate_response render_locked observed _validate_response _render_pages
 _build_request_payload _ensure_http_client _get_shared_client reset_http_pool _extract_upstream_request_id observe_response
+current_actor_meta record_pdf_archives enqueue_pdf_archives requeue_pending_archives _sync_pdf_archive retry_pdf_archives
+list_pdf_archives read_pdf_original capture_originals persist_original_file upload_archive_to_bridge detect_original_format
 """.split())
 
 
@@ -593,7 +595,7 @@ def log_directory(root, explicit=False):
     if not explicit and (custom := os.getenv('AI_QUOTE_LOG_DIR')):
         path = Path(custom)
         if (path.is_absolute() and path != root.absolute() and not any(
-                path.is_relative_to(root.absolute() / part) for part in ('workbooks', 'pages', 'pending'))
+                path.is_relative_to(root.absolute() / part) for part in ('workbooks', 'pages', 'pending', 'originals'))
                 and '..' not in path.parts):
             return path
         warn('config_invalid')

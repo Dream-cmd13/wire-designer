@@ -8,3 +8,7 @@ verify_jwt = false
 # Visitor submission; preparation and attachment upload are validated inside the handler.
 [functions.quote-request]
 verify_jwt = false
+
+# PDF original archival bridge to Google Drive; validates secret header or user JWT inside handler.
+[functions.pdf-archive]
+verify_jwt = false

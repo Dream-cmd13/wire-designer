@@ -22,7 +22,7 @@ from uuid import uuid4
 from pydantic import Field, ValidationError
 
 from . import diag, observability as obs
-from . import bom_extract, bom_cache, pipeline, web_search, bom_rules, pdf_extract, material_identity
+from . import bom_extract, bom_cache, pipeline, web_search, bom_rules, pdf_extract, material_identity, pdf_archive
 
 logger = logging.getLogger(__name__)
 render_lock = Lock()
@@ -304,6 +304,7 @@ class JobStore:
         self.active_limit = configured_int('AI_QUOTE_MAX_ACTIVE_JOBS', 8)
         self.internal_active_limit = configured_int('AI_QUOTE_INTERNAL_MAX_ACTIVE_JOBS', 4)
         self.executor = ThreadPoolExecutor(max_workers=self.worker_count, thread_name_prefix='ai-quote')
+        self.archive_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='pdf-archive')
         self.admission_lock = Lock()
         self.futures_changed = Condition()
         self.reserved = Counter()
@@ -314,6 +315,7 @@ class JobStore:
                  worker_count=self.worker_count, project_concurrency=self.project_concurrency,
                  inflight_limit=pipeline.UPSTREAM_LIMIT, user_limit=self.user_limit, global_limit=self.active_limit,
                  internal_limit=self.internal_active_limit, **self.recovery)
+        obs.safe(self.requeue_pending_archives)
 
     @contextmanager
     def connection(self):
@@ -420,10 +422,12 @@ class JobStore:
         self.workbooks = self.directory / 'workbooks'
         self.pending = self.directory / 'pending'
         self.pages = self.directory / 'pages'
+        self.originals = self.directory / 'originals'
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.workbooks.mkdir(mode=0o700, exist_ok=True)
         self.pending.mkdir(mode=0o700, exist_ok=True)
         self.pages.mkdir(mode=0o700, exist_ok=True)
+        self.originals.mkdir(mode=0o700, exist_ok=True)
         with tempfile.TemporaryFile(dir=self.workbooks):
             pass
         with self.connection() as connection:
@@ -510,6 +514,27 @@ class JobStore:
                     updated_at TEXT NOT NULL, updated_by TEXT
                 )
             """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS ai_quote_pdf_archives (
+                    id TEXT PRIMARY KEY, source TEXT NOT NULL, job_id TEXT NOT NULL,
+                    project_id TEXT, ref_code TEXT NOT NULL DEFAULT '', file_index INTEGER NOT NULL,
+                    original_name TEXT NOT NULL, mime_type TEXT NOT NULL DEFAULT 'application/pdf',
+                    sha256 TEXT NOT NULL, size_bytes INTEGER NOT NULL,
+                    local_path TEXT NOT NULL, uploader_user_id TEXT NOT NULL,
+                    uploader_name TEXT NOT NULL DEFAULT '', uploader_email TEXT NOT NULL DEFAULT '',
+                    uploader_role TEXT NOT NULL DEFAULT '', submitted_at TEXT NOT NULL,
+                    archive_status TEXT NOT NULL DEFAULT 'pending',
+                    remote_file_id TEXT, remote_path TEXT, archived_at TEXT,
+                    attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, updated_at TEXT NOT NULL,
+                    UNIQUE (source, job_id, file_index)
+                )
+            """)
+            archive_columns = {row['name'] for row in connection.execute('PRAGMA table_info(ai_quote_pdf_archives)')}
+            if 'mime_type' not in archive_columns:
+                connection.execute("ALTER TABLE ai_quote_pdf_archives ADD COLUMN mime_type TEXT NOT NULL DEFAULT 'application/pdf'")
+            connection.execute('CREATE INDEX IF NOT EXISTS idx_ai_pdf_archives_sha256 ON ai_quote_pdf_archives(sha256)')
+            connection.execute('CREATE INDEX IF NOT EXISTS idx_ai_pdf_archives_submitted ON ai_quote_pdf_archives(submitted_at DESC)')
+            connection.execute('CREATE INDEX IF NOT EXISTS idx_ai_pdf_archives_status ON ai_quote_pdf_archives(archive_status, attempts)')
             connection.execute('CREATE TABLE IF NOT EXISTS ai_quote_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
             if connection.execute("""
                 INSERT OR IGNORE INTO ai_quote_kv (key, value) VALUES ('extended_rates_seeded', '1')
@@ -730,10 +755,12 @@ class JobStore:
         obs.selection(model, critic_key, channel, critic, depth)
         return channel, critic
 
-    def upload_project_item(self, user_id, project_id, files, metadata, *, kind='quote'):
+    def upload_project_item(self, user_id, project_id, files, metadata, *, kind='quote', actor_meta=None):
         try:
             with self.job_lock(project_id):
-                item, status = self.upload_project_item_locked(user_id, project_id, files, metadata, kind=kind)
+                item, status = self.upload_project_item_locked(
+                    user_id, project_id, files, metadata, kind=kind, actor_meta=actor_meta,
+                )
         except Exception as error:
             obs.emit('project_item', 'rejected' if isinstance(error, pipeline.QuoteError) else 'failed',
                      error=error, error_code=obs.capture_context().code or obs.code_of(error, 'project_conflict'),
@@ -743,11 +770,12 @@ class JobStore:
         obs.emit('project_item', reason='idempotent' if status == 200 else 'added', http_status=status)
         return item, status
 
-    def upload_project_item_locked(self, user_id, project_id, files, metadata, *, kind='quote'):
+    def upload_project_item_locked(self, user_id, project_id, files, metadata, *, kind='quote', actor_meta=None):
         client_id, order, part, title, notes, per_set, quantity, included = metadata
         job_id = uuid4().hex
         target = self.pages / job_id
         moved = False
+        archived_ids = []
 
         def check_upload(connection):
             order = metadata[1]
@@ -778,6 +806,7 @@ class JobStore:
                 *_, existing = check_upload(connection)
                 if existing:
                     return project_item(existing), 200
+            captured_pdfs = pdf_archive.capture_originals(files)
             with tempfile.TemporaryDirectory(prefix='ai_quote_', dir=self.pending) as folder:
                 rendered = Path(folder) / 'rendered'
                 rendered.mkdir()
@@ -805,6 +834,13 @@ class JobStore:
                           timestamp,timestamp,project_id,order,part,per_set,included,client_id,kind,project['external_project_no'])).fetchone()
                     connection.execute('UPDATE ai_quote_projects SET item_count = ?, updated_at = ? WHERE id = ? AND job_kind = ?',
                                        (len(items) + 1, timestamp, project_id, kind))
+                    source = 'ai_quote' if kind == 'quote' else ('internal_bom' if user_id.startswith('internal:') else 'ai_bom')
+                    ref_code = project['external_project_no'] or part or project['name']
+                    archived_ids = self.record_pdf_archives(
+                        connection, captured_pdfs, source=source, job_id=job_id, project_id=project_id,
+                        ref_code=ref_code, user_id=user_id, actor_meta=actor_meta, submitted_at=timestamp,
+                    )
+            self.enqueue_pdf_archives(archived_ids)
             return project_item(row), 201
         except BaseException:
             if moved:
@@ -1236,8 +1272,8 @@ class JobStore:
     def create_bom_project(self, user_id, payload):
         return self.create_project(user_id, payload, kind='bom')
 
-    def upload_bom_project_item(self, user_id, project_id, files, metadata):
-        return self.upload_project_item(user_id, project_id, files, metadata, kind='bom')
+    def upload_bom_project_item(self, user_id, project_id, files, metadata, *, actor_meta=None):
+        return self.upload_project_item(user_id, project_id, files, metadata, kind='bom', actor_meta=actor_meta)
 
     def remove_bom_project_item(self, user_id, project_id, job_id):
         return self.remove_project_item(user_id, project_id, job_id, kind='bom')
@@ -1533,14 +1569,16 @@ class JobStore:
     def submit(self, user_id, files, model_key, channel, reasoning_effort, notes, quantity, mode, settings,
                catalog_prices=(), extended_rates=None, analysis_depth=pipeline.DEFAULT_ANALYSIS_DEPTH,
                critic_model_key=pipeline.DEFAULT_CRITIC_MODEL_KEY, critic_channel=None, historical_prices=(), *, kind='quote',
-               selection=None, bypass_cache=False, external_project_no=None):
+               selection=None, bypass_cache=False, external_project_no=None, actor_meta=None):
         critic_channel = (critic_channel or channel) if analysis_depth != 'fast' else None
         bom = kind == 'bom'
         normalized_external_no = normalize_external_project_no(external_project_no)
         self.reserve(user_id, kind)
         reserved = True
         folder = future = None
+        archived_ids = []
         try:
+            captured_pdfs = pdf_archive.capture_originals(files)
             folder = Path(tempfile.mkdtemp(prefix='ai_quote_', dir=self.pending))
             pages = pipeline.render_locked(render_lock, files, folder)
             job_id = uuid4().hex
@@ -1559,8 +1597,16 @@ class JobStore:
                           quantity, mode, model_key, channel.label, reasoning_effort, analysis_depth,
                           critic_model_key, critic_channel.label if critic_channel else None, timestamp, timestamp, kind,
                           normalized_external_no)).fetchone()
+                    source = 'ai_quote' if kind == 'quote' else ('internal_bom' if user_id.startswith('internal:') else 'ai_bom')
+                    default_ref = Path((file_names[0] or '').replace('\\', '/')).stem[:80] if file_names else ''
+                    archived_ids = self.record_pdf_archives(
+                        connection, captured_pdfs, source=source, job_id=job_id, project_id=None,
+                        ref_code=normalized_external_no or default_ref or job_id[:8], user_id=user_id,
+                        actor_meta=actor_meta, submitted_at=timestamp,
+                    )
                 self.release_reservation(user_id, kind)
                 reserved = False
+            self.enqueue_pdf_archives(archived_ids)
             obs.update(job_id=job_id)
             snapshot = self.schedule(user_id, kind, row)
             try:
@@ -1595,11 +1641,11 @@ class JobStore:
 
     def submit_bom_job(self, caller_user_id, files, notes, model_key, channel, reasoning_effort,
                        analysis_depth, critic_model_key, critic_channel, *, selection=None, bypass_cache=False,
-                       external_project_no=None):
+                       external_project_no=None, actor_meta=None):
         return self.submit(caller_user_id, files, model_key, channel, reasoning_effort, notes, 1, 'bom', None,
                            analysis_depth=analysis_depth, critic_model_key=critic_model_key or 'auto',
                            critic_channel=critic_channel, kind='bom', selection=selection, bypass_cache=bypass_cache,
-                           external_project_no=external_project_no)
+                           external_project_no=external_project_no, actor_meta=actor_meta)
 
     def release_reservation(self, user_id, kind='quote'):
         obs.emit('quota_event', scope='internal' if user_id.startswith('internal:') else 'user', op='release')
@@ -2214,7 +2260,234 @@ class JobStore:
         with self.futures_changed:
             return self.futures_changed.wait_for(lambda: not self.futures, timeout)
 
+    def record_pdf_archives(self, connection, captured_pdfs, *, source, job_id, project_id, ref_code,
+                            user_id, actor_meta, submitted_at):
+        if not captured_pdfs:
+            return []
+        meta = actor_meta if isinstance(actor_meta, dict) else {}
+        uploader_name = str(meta.get('name') or '').strip()[:160]
+        uploader_email = str(meta.get('email') or '').strip()[:254]
+        uploader_role = str(meta.get('role') or (user_id if user_id.startswith('internal:') else '')).strip()[:80]
+        archive_ids = []
+        for item in captured_pdfs:
+            local_path = pdf_archive.persist_original_file(self.originals, item)
+            archive_id = uuid4().hex
+            row = connection.execute("""
+                INSERT INTO ai_quote_pdf_archives (
+                    id, source, job_id, project_id, ref_code, file_index, original_name, mime_type,
+                    sha256, size_bytes, local_path, uploader_user_id, uploader_name,
+                    uploader_email, uploader_role, submitted_at, archive_status, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+                ON CONFLICT (source, job_id, file_index) DO NOTHING
+                RETURNING id
+            """, (
+                archive_id, source, job_id, project_id, str(ref_code or '')[:120], item.file_index,
+                item.original_name, item.mime_type, item.sha256, item.size_bytes, local_path,
+                user_id, uploader_name, uploader_email, uploader_role, submitted_at, submitted_at,
+            )).fetchone()
+            if row:
+                archive_ids.append(row['id'])
+        return archive_ids
+
+    def enqueue_pdf_archives(self, archive_ids):
+        if not archive_ids or pdf_archive.remote_archive_config() is None:
+            return
+        for archive_id in archive_ids:
+            try:
+                self.archive_executor.submit(self._sync_pdf_archive, archive_id)
+            except RuntimeError as error:
+                logger.warning('PDF archive enqueue skipped (%s)', type(error).__name__)
+
+    def requeue_pending_archives(self):
+        if pdf_archive.remote_archive_config() is None:
+            return 0
+        with self.connection() as connection:
+            rows = connection.execute("""
+                SELECT id FROM ai_quote_pdf_archives
+                WHERE archive_status IN ('pending', 'failed') AND attempts < ?
+                ORDER BY submitted_at ASC LIMIT 50
+            """, (pdf_archive.MAX_ARCHIVE_ATTEMPTS,)).fetchall()
+        archive_ids = [row['id'] for row in rows]
+        self.enqueue_pdf_archives(archive_ids)
+        return len(archive_ids)
+
+    def retry_pdf_archives(self, archive_id=None):
+        timestamp = now()
+        if archive_id is not None:
+            if not isinstance(archive_id, str) or not re.fullmatch(r'[a-f0-9]{32}', archive_id):
+                return None
+            with self.connection() as connection:
+                row = connection.execute(
+                    'SELECT id, archive_status FROM ai_quote_pdf_archives WHERE id = ?',
+                    (archive_id,),
+                ).fetchone()
+                if not row:
+                    return None
+                if row['archive_status'] == 'archived':
+                    return {'queued': 0, 'alreadyArchived': True}
+                connection.execute("""
+                    UPDATE ai_quote_pdf_archives
+                    SET attempts = 0, archive_status = 'pending', last_error = NULL, updated_at = ?
+                    WHERE id = ?
+                """, (timestamp, archive_id))
+            self.enqueue_pdf_archives([archive_id])
+            return {'queued': 1}
+        with self.connection() as connection:
+            rows = connection.execute("""
+                SELECT id FROM ai_quote_pdf_archives
+                WHERE archive_status IN ('pending', 'failed')
+                ORDER BY attempts ASC, submitted_at ASC LIMIT 50
+            """).fetchall()
+            archive_ids = [row['id'] for row in rows]
+            if archive_ids:
+                placeholders = ','.join('?' for _ in archive_ids)
+                connection.execute(
+                    f"""UPDATE ai_quote_pdf_archives
+                        SET attempts = 0, archive_status = 'pending', last_error = NULL, updated_at = ?
+                        WHERE id IN ({placeholders})""",
+                    (timestamp, *archive_ids),
+                )
+        self.enqueue_pdf_archives(archive_ids)
+        return {'queued': len(archive_ids)}
+
+    def _sync_pdf_archive(self, archive_id):
+        config = pdf_archive.remote_archive_config()
+        if config is None:
+            return
+        endpoint, secret = config
+        with self.connection() as connection:
+            row = connection.execute('SELECT * FROM ai_quote_pdf_archives WHERE id = ?', (archive_id,)).fetchone()
+        if not row or row['archive_status'] == 'archived' or row['attempts'] >= pdf_archive.MAX_ARCHIVE_ATTEMPTS:
+            return
+        file_path = self.originals / row['local_path']
+        if not file_path.is_file():
+            with self.connection() as connection:
+                connection.execute(
+                    "UPDATE ai_quote_pdf_archives SET archive_status='failed', attempts=attempts+1, last_error=?, updated_at=? WHERE id=?",
+                    ('local_original_missing', now(), archive_id),
+                )
+            return
+        try:
+            result = pdf_archive.upload_archive_to_bridge(endpoint, secret, dict(row), file_path)
+            timestamp = now()
+            if result.get('archived') is True:
+                with self.connection() as connection:
+                    connection.execute("""
+                        UPDATE ai_quote_pdf_archives
+                        SET archive_status='archived', remote_file_id=?, remote_path=?, archived_at=?,
+                            attempts=attempts+1, last_error=NULL, updated_at=?
+                        WHERE id=?
+                    """, (result.get('externalFileId'), result.get('externalPath'), timestamp, timestamp, archive_id))
+            else:
+                with self.connection() as connection:
+                    connection.execute("""
+                        UPDATE ai_quote_pdf_archives
+                        SET archive_status='pending', attempts=attempts+1, last_error=?, updated_at=?
+                        WHERE id=?
+                    """, ('remote_pending_config', timestamp, archive_id))
+        except Exception as error:
+            with self.connection() as connection:
+                connection.execute("""
+                    UPDATE ai_quote_pdf_archives
+                    SET archive_status='failed', attempts=attempts+1, last_error=?, updated_at=?
+                    WHERE id=?
+                """, (pdf_archive.sanitize_error(error), now(), archive_id))
+            logger.warning('PDF archive sync failed (%s)', type(error).__name__)
+
+    def list_pdf_archives(self, user_id, *, is_admin=False, limit=50, source=None, job_id=None,
+                          project_id=None, ref_code=None, query=None, status=None):
+        capped = max(1, min(100, int(limit)))
+        clauses = []
+        params = []
+        if not is_admin:
+            clauses.append('uploader_user_id = ?')
+            params.append(user_id)
+        if source is not None and source != '':
+            if source not in ('ai_quote', 'ai_bom', 'internal_bom'):
+                raise pipeline.QuoteError('原件来源筛选参数无效。', 400)
+            clauses.append('source = ?')
+            params.append(source)
+        if status is not None and status != '':
+            if status not in ('pending', 'archived', 'failed'):
+                raise pipeline.QuoteError('归档状态筛选参数无效。', 400)
+            clauses.append('archive_status = ?')
+            params.append(status)
+        if job_id is not None and job_id.strip():
+            clauses.append('job_id = ?')
+            params.append(job_id.strip())
+        if project_id is not None and project_id.strip():
+            clauses.append('project_id = ?')
+            params.append(project_id.strip())
+        if ref_code is not None and ref_code.strip():
+            clauses.append('ref_code = ?')
+            params.append(ref_code.strip())
+        if query is not None and query.strip():
+            escaped = query.strip().replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+            pattern = f'%{escaped}%'
+            clauses.append(
+                "(LOWER(original_name) LIKE LOWER(?) ESCAPE '\\' "
+                "OR LOWER(uploader_name) LIKE LOWER(?) ESCAPE '\\' "
+                "OR LOWER(uploader_email) LIKE LOWER(?) ESCAPE '\\' "
+                "OR LOWER(ref_code) LIKE LOWER(?) ESCAPE '\\' "
+                "OR LOWER(sha256) LIKE LOWER(?) ESCAPE '\\')"
+            )
+            params.extend([pattern] * 5)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ''
+        params.append(capped)
+        with self.connection() as connection:
+            rows = connection.execute(
+                f'SELECT * FROM ai_quote_pdf_archives {where_sql} ORDER BY submitted_at DESC, id DESC LIMIT ?',
+                tuple(params),
+            ).fetchall()
+        items = []
+        for row in rows:
+            file_path = self.originals / row['local_path']
+            items.append({
+                'id': row['id'],
+                'source': row['source'],
+                'jobId': row['job_id'],
+                'projectId': row['project_id'],
+                'refCode': row['ref_code'],
+                'fileIndex': row['file_index'],
+                'originalName': row['original_name'],
+                'mimeType': row['mime_type'],
+                'sha256': row['sha256'],
+                'sizeBytes': row['size_bytes'],
+                'uploaderUserId': row['uploader_user_id'],
+                'uploaderName': row['uploader_name'],
+                'uploaderEmail': row['uploader_email'],
+                'uploaderRole': row['uploader_role'],
+                'submittedAt': row['submitted_at'],
+                'archiveStatus': row['archive_status'],
+                'remoteFileId': row['remote_file_id'],
+                'remotePath': row['remote_path'],
+                'archivedAt': row['archived_at'],
+                'attempts': row['attempts'],
+                'lastError': row['last_error'],
+                'hasLocalOriginal': file_path.is_file(),
+            })
+        return items
+
+    def read_pdf_original(self, user_id, archive_id, *, is_admin=False):
+        if not isinstance(archive_id, str) or not re.fullmatch(r'[a-f0-9]{32}', archive_id):
+            return None
+        with self.connection() as connection:
+            if is_admin:
+                row = connection.execute('SELECT * FROM ai_quote_pdf_archives WHERE id = ?', (archive_id,)).fetchone()
+            else:
+                row = connection.execute(
+                    'SELECT * FROM ai_quote_pdf_archives WHERE id = ? AND uploader_user_id = ?',
+                    (archive_id, user_id),
+                ).fetchone()
+        if not row:
+            return None
+        target = self.originals / row['local_path']
+        if target.is_symlink() or not target.is_file() or target.resolve().parent != self.originals.resolve():
+            return None
+        return io.BytesIO(target.read_bytes()), row['original_name'], row['mime_type']
+
     def close(self):
         self.executor.shutdown(wait=True)
+        self.archive_executor.shutdown(wait=True)
         obs.release(self.sink)
         self.sink = None

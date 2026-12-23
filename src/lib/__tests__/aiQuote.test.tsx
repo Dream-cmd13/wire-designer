@@ -1239,3 +1239,77 @@ it('报价复核页从版本对比弹窗叠加打开原图预览时置顶且 Esc
     Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: prevRevoke });
   }
 });
+
+it('opens the shared original archives drawer, filters records and downloads an original file', async () => {
+  const archive = {
+    id: 'a'.repeat(32),
+    source: 'ai_quote' as const,
+    jobId: 'job-1',
+    projectId: null,
+    refCode: 'PRJ-QUOTE-1',
+    fileIndex: 0,
+    originalName: '报价原图.png',
+    mimeType: 'image/png',
+    sha256: 'b'.repeat(64),
+    sizeBytes: 2048,
+    uploaderUserId: 'eng',
+    uploaderName: '张工',
+    uploaderEmail: 'eng@example.invalid',
+    uploaderRole: 'engineer',
+    submittedAt: '2026-12-23T06:00:00.000Z',
+    archiveStatus: 'pending' as const,
+    remoteFileId: null,
+    remotePath: null,
+    archivedAt: null,
+    attempts: 0,
+    lastError: null,
+    hasLocalOriginal: true,
+  };
+  const createUrl = vi.fn(() => 'blob:orig-png');
+  const revokeUrl = vi.fn();
+  const clicked: string[] = [];
+  vi.stubGlobal('URL', class extends URL {
+    static createObjectURL = createUrl;
+    static revokeObjectURL = revokeUrl;
+  });
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+    clicked.push(this.download);
+  });
+  const listPayloads: Record<string, unknown>[] = [];
+  mockApi((query, init) => {
+    const body = typeof init.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+    switch (query.get('action')) {
+      case 'list': return Response.json({ jobs: [completed()] });
+      case 'get': return Response.json(completed());
+      case 'list-pdf-archives':
+        listPayloads.push(body);
+        return Response.json({ archives: [archive] });
+      case 'download-original':
+        expect(body.archiveId).toBe(archive.id);
+        return new Response(new Uint8Array([137, 80, 78, 71]), {
+          status: 200,
+          headers: {
+            'Content-Type': 'image/png',
+            'Content-Disposition': `attachment; filename="archive.png"; filename*=UTF-8''${encodeURIComponent('报价原图.png')}`,
+          },
+        });
+      default: throw new Error(`unexpected action: ${query.get('action')}`);
+    }
+  });
+
+  render(<AiQuotePage userId="eng" userRole="engineer" />);
+  fireEvent.click(await screen.findByRole('button', { name: '原件追溯' }));
+  const drawer = await screen.findByRole('dialog', { name: '原件追溯记录' });
+  expect(await within(drawer).findByText('报价原图.png')).toBeTruthy();
+  expect(within(drawer).getByText(/提交人：张工/)).toBeTruthy();
+  expect(within(drawer).getByText('PNG')).toBeTruthy();
+
+  fireEvent.change(within(drawer).getByLabelText('归档状态'), { target: { value: 'pending' } });
+  await waitFor(() => expect(listPayloads.some(p => p.status === 'pending')).toBe(true));
+
+  fireEvent.click(within(drawer).getByRole('button', { name: '下载原件' }));
+  await waitFor(() => expect(clicked).toEqual(['报价原图.png']));
+
+  fireEvent.keyDown(window, { key: 'Escape' });
+  await waitFor(() => expect(screen.queryByRole('dialog', { name: '原件追溯记录' })).toBeNull());
+});

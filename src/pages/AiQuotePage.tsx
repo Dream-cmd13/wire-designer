@@ -1,6 +1,7 @@
 import { ProjectBatchPanel, type ProjectBatchImport } from '@/components/aiQuote/ProjectBatchPanel';
 import { ProjectReview } from '@/components/aiQuote/ProjectReview';
 import { DrawingPagePreviewModal } from '@/components/ai/DrawingPagePreviewModal';
+import { OriginalArchivesDrawer } from '@/components/ai/OriginalArchivesDrawer';
 import { RevisionDiffModal } from '@/components/ai/RevisionDiffModal';
 import { RunCostSummaryBar } from '@/components/ai/RunCostSummaryBar';
 import { ConfirmToast } from '@/components/shared/ConfirmToast';
@@ -66,6 +67,7 @@ import {
   type AiQuoteMaterialUnit,
   type AiQuoteRevisionPayload,
   type ExtendedLaborRateItem,
+  type OriginalArchiveSource,
   type ProjectItem, type ProjectRevision, type QuoteProject, type QuoteProjectHistory,
   PROJECT_STATUS_LABELS, isActiveProject, listQuoteProjects, quoteProjectAction, deleteQuoteProject, downloadQuoteProject,
 } from '@/lib/aiQuote';
@@ -322,9 +324,10 @@ function EvidenceBoard({ summary }: { summary: AiQuoteEvidenceSummary }) {
   </section>;
 }
 
-function Review({ job, result, currentTime, downloading, onDownload, userId, onRevised, sidebarCollapsed, onToggleSidebar, onSetSidebarCollapsed, allowRevision = true, quantityLocked = false, runSummary }: {
+function Review({ job, result, currentTime, downloading, onDownload, userId, onRevised, sidebarCollapsed, onToggleSidebar, onSetSidebarCollapsed, allowRevision = true, quantityLocked = false, runSummary, onOpenArchives }: {
   runSummary?: ReactNode;
   allowRevision?: boolean; quantityLocked?: boolean;
+  onOpenArchives?: () => void;
   job: AiQuoteJobSummary; result: AiQuoteResult; currentTime: number; downloading: boolean; onDownload: () => void;
   userId: string; onRevised: (next: AiQuoteJobDetail) => void;
   sidebarCollapsed: boolean; onToggleSidebar: () => void; onSetSidebarCollapsed: (collapsed: boolean) => void;
@@ -445,6 +448,11 @@ function Review({ job, result, currentTime, downloading, onDownload, userId, onR
           {job.pageCount > 0 && (
             <button type="button" className={secondary} onClick={() => setPreviewOpen(true)}>
               <ImageIcon size={15} />查看原图（{job.pageCount} 页）
+            </button>
+          )}
+          {onOpenArchives && (
+            <button type="button" className={secondary} onClick={onOpenArchives}>
+              <FileText size={15} />下载原件
             </button>
           )}
           <button type="button" className={secondary} onClick={() => setDiffOpen(true)}>
@@ -1589,6 +1597,7 @@ function QuoteWorkspace({ userId, userRole }: PageProps) {
     [userId, projectPreviewItem?.id],
   );
   const [showExtendedRates, setShowExtendedRates] = useState(false);
+  const [archiveTarget, setArchiveTarget] = useState<{ jobId?: string; projectId?: string; source?: OriginalArchiveSource } | null>(null);
   const [modelKey, setModelKey] = useState<AiQuoteModelKey>('gemini');
   const [analysisDepth, setAnalysisDepth] = useState<AiQuoteDepth>(DEFAULT_AI_QUOTE_DEPTH);
   const [criticModel, setCriticModel] = useState<AiQuoteCriticModel>(DEFAULT_AI_QUOTE_CRITIC_MODEL);
@@ -1929,7 +1938,10 @@ function QuoteWorkspace({ userId, userRole }: PageProps) {
         }}>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-base font-semibold text-slate-900">产品资料</h2>
-            <button type="button" className={secondary} onClick={() => setShowExtendedRates(true)}>非标扩展工价</button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button type="button" className={secondary} onClick={() => setArchiveTarget({})}>原件追溯</button>
+              <button type="button" className={secondary} onClick={() => setShowExtendedRates(true)}>非标扩展工价</button>
+            </div>
           </div>
           <p className="mt-1 text-xs leading-5 text-slate-500">每次分析一个产品，可合并同一产品的图纸、照片和询价截图。</p>
           <fieldset disabled={importing} className="mt-4 min-w-0 space-y-3.5">
@@ -2166,6 +2178,7 @@ function QuoteWorkspace({ userId, userRole }: PageProps) {
           onDownload={() => void mutateProject(signal => downloadQuoteProject(userId, activeProject, signal))}
           renderItem={item => item.result && <Review key={item.id} job={{ ...item, status: 'completed', stage: 'completed' }}
             runSummary={showMetrics && <RunCostSummaryBar userId={userId} metrics={item.runMetrics} />}
+            onOpenArchives={() => setArchiveTarget({ jobId: item.id, source: 'ai_quote' })}
             result={item.result} currentTime={currentTime} userId={userId} sidebarCollapsed={effectiveSidebarCollapsed}
             onToggleSidebar={() => setSidebarCollapsed(value => !value)} onSetSidebarCollapsed={setSidebarCollapsed}
             downloading={projectBusy} allowRevision={!isActiveProject(activeProject)} quantityLocked={activeProject.quantityMode === 'set'}
@@ -2187,6 +2200,7 @@ function QuoteWorkspace({ userId, userRole }: PageProps) {
         )}
         {selected?.status === 'completed' && currentDetail?.result && (
           <Review key={selected.id} job={selected} result={currentDetail.result} currentTime={currentTime} userId={userId}
+            onOpenArchives={() => setArchiveTarget({ jobId: selected.id, source: 'ai_quote' })}
             runSummary={showMetrics && <RunCostSummaryBar userId={userId} metrics={currentDetail.runMetrics}
               canEditPricing={userRole === 'admin'} onPricingSaved={() => void loadDetail(selected.id)} />}
             sidebarCollapsed={effectiveSidebarCollapsed}
@@ -2277,6 +2291,16 @@ function QuoteWorkspace({ userId, userRole }: PageProps) {
       </section>
     </div>
     {showExtendedRates && <ExtendedRatesDrawer userId={userId} onClose={() => setShowExtendedRates(false)} />}
+    {archiveTarget && (
+      <OriginalArchivesDrawer
+        userId={userId}
+        isAdmin={userRole === 'admin'}
+        initialJobId={archiveTarget.jobId}
+        initialProjectId={archiveTarget.projectId}
+        initialSource={archiveTarget.source}
+        onClose={() => setArchiveTarget(null)}
+      />
+    )}
     {confirmAction?.kind === 'cancel-project' && (
       <ConfirmToast
         title="确认取消项目"

@@ -317,7 +317,7 @@ def render_pages(uploads, folder):
                 del raw
                 upload.stream.seek(0)
                 with Image.open(upload.stream, formats=['PNG', 'JPEG']) as image:
-                    if image.width * image.height > 24000000 or image.n_frames != 1:
+                    if image.width * image.height > 24000000 or getattr(image, 'n_frames', 1) != 1:
                         raise failed('请上传不超过 2400 万像素的单帧图片。', 'render_pixels' if image.width * image.height > 24000000 else 'render_frames')
                     image.thumbnail((3200, 3200))
                     image = ImageOps.exif_transpose(image).convert('RGBA')

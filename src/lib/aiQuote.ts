@@ -526,3 +526,110 @@ export async function listAiQuoteJobRevisions(
   const response = await postJsonAction(userId, { action: 'list-revisions', jobId }, signal);
   return readQuoteJson<AiQuoteRevisionHistory>(response, 'revisions', Array.isArray);
 }
+
+export type OriginalArchiveSource = 'ai_quote' | 'ai_bom' | 'internal_bom';
+export type OriginalArchiveStatus = 'pending' | 'archived' | 'failed';
+
+export interface OriginalArchiveItem {
+  id: string;
+  source: OriginalArchiveSource;
+  jobId: string;
+  projectId: string | null;
+  refCode: string;
+  fileIndex: number;
+  originalName: string;
+  mimeType: string;
+  sha256: string;
+  sizeBytes: number;
+  uploaderUserId: string;
+  uploaderName: string;
+  uploaderEmail: string;
+  uploaderRole: string;
+  submittedAt: string;
+  archiveStatus: OriginalArchiveStatus;
+  remoteFileId: string | null;
+  remotePath: string | null;
+  archivedAt: string | null;
+  attempts: number;
+  lastError: string | null;
+  hasLocalOriginal: boolean;
+}
+
+export interface OriginalArchiveFilters {
+  limit?: number;
+  source?: OriginalArchiveSource | '';
+  jobId?: string;
+  projectId?: string;
+  refCode?: string;
+  query?: string;
+  status?: OriginalArchiveStatus | '';
+}
+
+function parseDownloadFilename(header: string | null, fallbackName: string) {
+  if (header) {
+    const utf8Match = header.match(/filename\*=UTF-8''([^;]+)/i);
+    if (utf8Match?.[1]) {
+      try {
+        return decodeURIComponent(utf8Match[1].trim());
+      } catch {
+        // Fallback to plain filename when URI decoding fails.
+      }
+    }
+    const plainMatch = header.match(/filename="([^"]+)"/i) ?? header.match(/filename=([^;]+)/i);
+    if (plainMatch?.[1]?.trim()) return plainMatch[1].trim();
+  }
+  return fallbackName;
+}
+
+export async function listOriginalArchives(
+  userId: string,
+  filters: OriginalArchiveFilters = {},
+  signal?: AbortSignal,
+): Promise<OriginalArchiveItem[]> {
+  const payload: Record<string, unknown> = { action: 'list-pdf-archives' };
+  if (typeof filters.limit === 'number') payload.limit = filters.limit;
+  if (filters.source) payload.source = filters.source;
+  if (filters.status) payload.status = filters.status;
+  if (filters.jobId?.trim()) payload.jobId = filters.jobId.trim();
+  if (filters.projectId?.trim()) payload.projectId = filters.projectId.trim();
+  if (filters.refCode?.trim()) payload.refCode = filters.refCode.trim();
+  if (filters.query?.trim()) payload.query = filters.query.trim();
+  const response = await postJsonAction(userId, payload, signal);
+  const { archives } = await readQuoteJson<{ archives: OriginalArchiveItem[] }>(response, 'archives', Array.isArray);
+  return archives;
+}
+
+export async function downloadOriginalArchive(
+  userId: string,
+  archiveId: string,
+  fallbackName = 'original',
+  signal?: AbortSignal,
+): Promise<void> {
+  const response = await postJsonAction(userId, { action: 'download-original', archiveId }, signal);
+  const blob = await response.blob();
+  signal?.throwIfAborted();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = parseDownloadFilename(response.headers.get('Content-Disposition'), fallbackName);
+  try {
+    link.click();
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+}
+
+export async function retryOriginalArchives(
+  userId: string,
+  archiveId?: string,
+  signal?: AbortSignal,
+): Promise<{ queued: number; alreadyArchived?: boolean }> {
+  const payload: Record<string, unknown> = { action: 'retry-pdf-archives' };
+  if (archiveId?.trim()) payload.archiveId = archiveId.trim();
+  const response = await postJsonAction(userId, payload, signal);
+  return readQuoteJson<{ queued: number; alreadyArchived?: boolean }>(
+    response,
+    'queued',
+    value => typeof value === 'number',
+  );
+}

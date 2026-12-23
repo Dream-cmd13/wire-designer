@@ -5,6 +5,10 @@ import {
   QUOTE_FILE_MAX_BYTES, QUOTE_REQUEST_BUCKET, QUOTE_UPLOAD_HOURS, validateQuoteRequest,
 } from '../_shared/quoteRequest.ts';
 import type { QuoteRequestInput } from '../_shared/quoteRequest.ts';
+import {
+  detectArchiveFormat, prepareGDriveUploadTarget, readGDriveConfig, sanitizeArchiveError, uploadOriginalToGDrive,
+} from '../_shared/pdfArchive.ts';
+import type { GDriveUploadTarget } from '../_shared/pdfArchive.ts';
 
 const cors = {
   'Access-Control-Allow-Origin': '*',
@@ -151,12 +155,145 @@ async function notify(receipt: string) {
   }
 }
 
+async function archiveQuoteRequestPdfs(requestId: string) {
+  const gdrive = readGDriveConfig((name) => Deno.env.get(name));
+  if (!gdrive) return;
+  try {
+    const { data: row, error } = await client
+      .from('quote_requests')
+      .select('id, receipt, payload, submitted_at')
+      .eq('id', requestId)
+      .not('submitted_at', 'is', null)
+      .maybeSingle();
+    if (error || !row) return;
+    const payload = row.payload as QuoteRequestInput;
+    let precomputedTarget: GDriveUploadTarget | undefined;
+    for (let index = 0; index < payload.files.length; index += 1) {
+      const file = payload.files[index];
+      const fmt = detectArchiveFormat(file.name);
+      if (!fmt) continue;
+      const storagePath = quoteFilePath(row.id, index);
+      const { data: archiveRow } = await client
+        .from('pdf_archives')
+        .upsert({
+          source: 'quote_request',
+          ref_id: row.id,
+          ref_code: row.receipt,
+          file_index: index,
+          original_name: file.name,
+          sha256: file.sha256,
+          size_bytes: file.size,
+          mime_type: fmt.mimeType,
+          uploader_name: payload.name,
+          uploader_email: payload.email,
+          uploader_phone: payload.phone,
+          uploader_company: payload.company,
+          uploader_role: 'visitor',
+          submitted_at: row.submitted_at,
+          storage_provider: 'supabase',
+          supabase_bucket: QUOTE_REQUEST_BUCKET,
+          supabase_path: storagePath,
+          updated_at: new Date().toISOString(),
+        }, { onConflict: 'source,ref_id,file_index' })
+        .select('id, archive_status, external_file_id, attempts')
+        .single();
+      if (!archiveRow || (archiveRow.archive_status === 'archived' && archiveRow.external_file_id)) continue;
+      const nextAttempts = Number(archiveRow.attempts ?? 0) + 1;
+
+      const { data: duplicate } = await client
+        .from('pdf_archives')
+        .select('external_file_id, external_path')
+        .eq('sha256', file.sha256)
+        .eq('archive_status', 'archived')
+        .not('external_file_id', 'is', null)
+        .limit(1)
+        .maybeSingle();
+      if (duplicate?.external_file_id) {
+        const archivedAt = new Date().toISOString();
+        await client.from('pdf_archives').update({
+          storage_provider: 'gdrive',
+          external_file_id: duplicate.external_file_id,
+          external_path: duplicate.external_path,
+          archive_status: 'archived',
+          archived_at: archivedAt,
+          attempts: nextAttempts,
+          last_error: null,
+          updated_at: archivedAt,
+        }).eq('id', archiveRow.id);
+        continue;
+      }
+
+      const { data: blob, error: downloadError } = await storage.download(storagePath);
+      if (downloadError || !blob) {
+        await client.from('pdf_archives').update({
+          archive_status: 'failed',
+          attempts: nextAttempts,
+          last_error: 'quote_storage_download_failed',
+          updated_at: new Date().toISOString(),
+        }).eq('id', archiveRow.id);
+        continue;
+      }
+      try {
+        if (!precomputedTarget) {
+          precomputedTarget = await prepareGDriveUploadTarget(fetch, gdrive, row.submitted_at);
+        }
+        const uploaded = await uploadOriginalToGDrive(fetch, gdrive, {
+          source: 'quote_request',
+          refId: row.id,
+          refCode: row.receipt,
+          fileIndex: index,
+          originalName: file.name,
+          mimeType: fmt.mimeType,
+          sha256: file.sha256,
+          sizeBytes: file.size,
+          uploaderName: payload.name,
+          uploaderEmail: payload.email,
+          uploaderPhone: payload.phone,
+          uploaderCompany: payload.company,
+          uploaderRole: 'visitor',
+          submittedAt: row.submitted_at,
+        }, new Uint8Array(await blob.arrayBuffer()), precomputedTarget);
+        const archivedAt = new Date().toISOString();
+        await client.from('pdf_archives').update({
+          storage_provider: 'gdrive',
+          external_file_id: uploaded.fileId,
+          external_path: uploaded.externalPath,
+          archive_status: 'archived',
+          archived_at: archivedAt,
+          attempts: nextAttempts,
+          last_error: null,
+          updated_at: archivedAt,
+        }).eq('id', archiveRow.id);
+      } catch (uploadError) {
+        await client.from('pdf_archives').update({
+          archive_status: 'failed',
+          attempts: nextAttempts,
+          last_error: sanitizeArchiveError(uploadError),
+          updated_at: new Date().toISOString(),
+        }).eq('id', archiveRow.id);
+        console.warn('Quote request original archive failed:', sanitizeArchiveError(uploadError));
+      }
+    }
+  } catch (error) {
+    console.warn('Quote request original archive skipped:', sanitizeArchiveError(error));
+  }
+}
+
 async function finalize(request: Request) {
   const { id } = await readJson(request);
-  const { data, error } = await client.rpc('finalize_quote_request', { request_id: checkId(id) });
+  const requestId = checkId(id);
+  const { data, error } = await client.rpc('finalize_quote_request', { request_id: requestId });
   if (error || !data) throw new Error('quote finalize RPC failed');
   const response = rpcResponse(data);
-  if (data.created) await notify(data.receipt);
+  if (data.created) {
+    await notify(data.receipt);
+    const runtime = (globalThis as { EdgeRuntime?: { waitUntil?: (task: Promise<unknown>) => void } }).EdgeRuntime;
+    if (typeof runtime?.waitUntil === 'function') {
+      runtime.waitUntil(archiveQuoteRequestPdfs(requestId));
+    } else {
+      await archiveQuoteRequestPdfs(requestId);
+    }
+  }
   return response;
 }
 

@@ -1,5 +1,6 @@
 import { withRequestId } from '@/lib/aiRequestError';
 import { DrawingPagePreviewModal } from '@/components/ai/DrawingPagePreviewModal';
+import { OriginalArchivesDrawer } from '@/components/ai/OriginalArchivesDrawer';
 import { RevisionDiffModal } from '@/components/ai/RevisionDiffModal';
 import { RunCostSummaryBar } from '@/components/ai/RunCostSummaryBar';
 import { ConfirmToast } from '@/components/shared/ConfirmToast';
@@ -42,6 +43,7 @@ import {
   PROJECT_STATUS_LABELS,
   type AiQuoteJobStage,
   type AiQuoteReasoningEffort,
+  type OriginalArchiveSource,
 } from '@/lib/aiQuote';
 import {
   AI_BOM_DEPTH_LABELS,
@@ -966,6 +968,9 @@ function BomWorkspace({ userId, userRole }: PageProps) {
   const [revisionError, setRevisionError] = useState('');
   const [previewTarget, setPreviewTarget] = useState<{
     jobId: string; title: string; pageCount: number; fileNames: string[];
+  } | null>(null);
+  const [archiveTarget, setArchiveTarget] = useState<{
+    jobId?: string; projectId?: string; source?: OriginalArchiveSource;
   } | null>(null);
   const [diffTarget, setDiffTarget] = useState<{
     jobId: string; title: string; pageCount: number; fileNames: string[];
@@ -2087,6 +2092,13 @@ function BomWorkspace({ userId, userRole }: PageProps) {
                 )}
               </button>
             </div>
+            <button
+              type="button"
+              onClick={() => setArchiveTarget({ source: 'ai_bom' })}
+              className={aggregateControl}
+            >
+              <FileText className="size-3.5" />原件追溯
+            </button>
             {workspaceMode === 'project' && !showProjectForm && (
               <div
                 role="group"
@@ -2472,6 +2484,14 @@ function BomWorkspace({ userId, userRole }: PageProps) {
                           查看原图（{activeJob.pageCount} 页）
                         </button>
                       )}
+                      <button
+                        type="button"
+                        className={secondaryBtn}
+                        onClick={() => setArchiveTarget({ jobId: activeJob.id, source: 'ai_bom' })}
+                      >
+                        <FileText className="h-4 w-4" />
+                        原件
+                      </button>
                       {activeJob.result && (
                         <>
                           <button type="button" className={secondaryBtn} onClick={() => openDiffModal(activeJob)}>
@@ -3343,6 +3363,16 @@ function BomWorkspace({ userId, userRole }: PageProps) {
           onClose={() => setPreviewTarget(null)}
         />
       )}
+      {archiveTarget && (
+        <OriginalArchivesDrawer
+          userId={userId}
+          isAdmin={userRole === 'admin'}
+          initialJobId={archiveTarget.jobId}
+          initialProjectId={archiveTarget.projectId}
+          initialSource={archiveTarget.source}
+          onClose={() => setArchiveTarget(null)}
+        />
+      )}
     </div>
   );
 
@@ -3703,6 +3733,14 @@ function BomWorkspace({ userId, userRole }: PageProps) {
                                         查看原图（{item.pageCount} 页）
                                       </button>
                                     )}
+                                    <button
+                                      type="button"
+                                      onClick={() => setArchiveTarget({ jobId: item.id, source: 'ai_bom' })}
+                                      className={compactBtn}
+                                    >
+                                      <FileText className="h-3.5 w-3.5" />
+                                      原件
+                                    </button>
                                     {item.result && (
                                       <>
                                         <button type="button" className={compactBtn} onClick={() => openDiffModal(item)}>

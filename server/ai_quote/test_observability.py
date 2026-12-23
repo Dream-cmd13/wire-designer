@@ -1153,3 +1153,16 @@ class UpstreamRequestIdTest(unittest.TestCase):
         self.assertTrue({'get-page', 'list-revisions'} <= actions)
         for event in events:
             self.assertTrue(obs.validate(event), event)
+
+    def test_pdf_archive_whitelist_and_originals_log_dir_guard(self):
+        self.assertIn('pdf_archive', obs.MODULES)
+        self.assertIn('retry-pdf-archives', obs.ACTIONS)
+        for name in (
+            'current_actor_meta', 'record_pdf_archives', 'enqueue_pdf_archives',
+            'requeue_pending_archives', '_sync_pdf_archive', 'retry_pdf_archives',
+            'list_pdf_archives', 'read_pdf_original', 'capture_originals',
+            'persist_original_file', 'upload_archive_to_bridge', 'detect_original_format',
+        ):
+            self.assertIn(name, obs.FUNCTIONS)
+        with patch.dict(os.environ, {'AI_QUOTE_LOG_DIR': str(self.root / 'originals')}):
+            self.assertEqual(obs.log_directory(self.root, explicit=False), self.root / 'logs')

@@ -59,13 +59,15 @@ function RequestDetails({ row, user, note, saving, saveError, onNoteChange, onSa
         <div className="min-w-0"><dt className="text-xs text-slate-500">企业名称</dt><dd className="mt-1 break-all">{payload.company || '—'}</dd></div>
         <div className="min-w-0"><dt className="text-xs text-slate-500">手机号</dt><dd className="mt-1 break-all">{payload.phone ? <a href={`tel:${payload.phone}`} className="text-inherit no-underline">{payload.phone}</a> : '—'}</dd></div>
         <div className="min-w-0"><dt className="text-xs text-slate-500">邮箱</dt><dd className="mt-1 break-all">{payload.email ? <a href={`mailto:${encodeURIComponent(payload.email).replace('%40', '@')}`} className="text-inherit no-underline">{payload.email}</a> : '—'}</dd></div>
+        <div className="min-w-0 col-span-2"><dt className="text-xs text-slate-500">提交时间</dt><dd className="mt-1 text-slate-700">{dateFormat.format(new Date(row.submitted_at))}</dd></div>
       </dl>
       <div className="mt-5 border-t border-slate-200 pt-4">
         <h3 className="text-sm font-semibold text-slate-900">需求说明{payload.kind ? ` · ${payload.kind}` : ''}</h3>
         <p className="mt-2 whitespace-pre-wrap break-words text-sm leading-6 text-slate-700">{payload.demand || '客户已提供图纸。'}</p>
         {payload.files.length > 0 && <ul className="mt-3 space-y-2" aria-label="询价图纸">
-          {payload.files.map((file, index) => <li key={index}>
+          {payload.files.map((file, index) => <li key={index} className="space-y-1">
             <button type="button" disabled={downloading !== null} onClick={() => void download(index)} aria-label={`下载 ${file.name}`} className={`${actionClass} w-full justify-start text-left`}><Download aria-hidden="true" className="h-4 w-4 shrink-0" /><span className="min-w-0 break-all">{downloading === index ? '正在生成下载链接…' : file.name}</span></button>
+            <p className="px-1 text-[11px] text-slate-500">{file.size < 1024 * 1024 ? `${Math.max(1, Math.round(file.size / 1024))} KB` : `${(file.size / (1024 * 1024)).toFixed(2)} MB`} · SHA-256: <code className="font-mono">{file.sha256.slice(0, 12)}</code></p>
           </li>)}
         </ul>}
         {downloadError && <p role="alert" className="mt-2 text-sm text-red-700">{downloadError}</p>}

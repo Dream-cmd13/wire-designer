@@ -24,6 +24,9 @@
 | JSON `{ "action": "download", "jobId": "..." }` | 下载已完成任务的二进制 XLSX 附件。 |
 | JSON `{ "action": "get-page", "jobId": "...", "pageIndex": 0 }` | 获取任务或子图的渲染图页 PNG（`image/png`，`pageIndex` 从 0 开始）。 |
 | JSON `{ "action": "list-revisions", "jobId": "..." }` | 获取任务或子图的修订前快照历史（`v0..vN-1`）与 `currentRevision`。 |
+| JSON `{ "action": "list-pdf-archives", ... }` | 检索原件追溯记录（支持 `limit`、`source`、`jobId`、`projectId`、`refCode`、`query`、`status`；管理员可查全员，普通工程师仅查本人）。 |
+| JSON `{ "action": "download-original", "archiveId": "..." }` | 按真实 `mime_type` 下载保留的原始图纸文件（PDF / JPG / PNG 等）。 |
+| JSON `{ "action": "retry-pdf-archives", "archiveId"?: "..." }` | 仅管理员可调用，手动重置并补传 `pending`/`failed` 原件至远端归档桥接服务。 |
 | JSON `{ "action": "cancel", "jobId": "..." }` | 返回更新后的任务详情。 |
 | JSON `{ "action": "revise", "jobId": "...", ... }` | 提交产品名称、数量、长度、物料、工序和待确认疑点，返回更新后的任务详情。仅已完成任务可修订。 |
 | JSON `{ "action": "list-extended-rates" }` | 返回当前工序、标准及后段工序名、默认基线数量。 |
@@ -147,19 +150,22 @@ location = /api/internal/bom {
    AI_QUOTE_SEARCH_PROVIDER=serper
    AI_QUOTE_SEARCH_API_KEY=搜索服务业务密钥
    # AI_QUOTE_SEARCH_ENDPOINT=https://google.serper.dev/search
+   # 可选：全格式原件远端归档桥接（同步至海外 Supabase pdf-archive Edge Function / Google Drive）
+   # PDF_ARCHIVE_SECRET=与 Edge Function 一致的归档密钥
+   # PDF_ARCHIVE_ENDPOINT=https://项目.supabase.co/functions/v1/pdf-archive/upload
    ```
 
-   示例地址不可用，请替换为已确认的服务地址。旧版 `OPENAI_API_KEY` 和 `AI_QUOTE_MODEL` 不再用于报价。严禁将凭据写入仓库、Vite 环境变量、systemd unit 文本、客户端代码或日志。运行身份**不能**读取 Supabase `service_role` / secret key，也不能更改 RLS。若线上通过独立启动器白名单加载环境文件，新增环境变量（如 `AI_QUOTE_DATA_DIR`、`AI_QUOTE_SEARCH_*`）时须同步更新启动器的变量白名单并重启服务，否则会被静默过滤；若部署门禁校验主 unit 哈希并禁止 systemd `DropInPaths`，则必须通过环境文件加启动器白名单注入，不要新增 `.service.d/` drop-in。
+   示例地址不可用，请替换为已确认的服务地址。旧版 `OPENAI_API_KEY` 和 `AI_QUOTE_MODEL` 不再用于报价。严禁将凭据写入仓库、Vite 环境变量、systemd unit 文本、客户端代码或日志。运行身份**不能**读取 Supabase `service_role` / secret key，也不能更改 RLS。若线上通过独立启动器白名单加载环境文件，新增环境变量（如 `AI_QUOTE_DATA_DIR`、`AI_QUOTE_SEARCH_*`、`PDF_ARCHIVE_SECRET`、`PDF_ARCHIVE_ENDPOINT`）时须同步更新启动器的变量白名单并重启服务，否则会被静默过滤；若部署门禁校验主 unit 哈希并禁止 systemd `DropInPaths`，则必须通过环境文件加启动器白名单注入，不要新增 `.service.d/` drop-in。
 
    宿主机运维排查兼容性说明：当前生产宿主机为 **CentOS 7（systemd 219，系统默认 `python3` 为 Python 3.6.8）**，业务服务运行在独立 Python 3.12 运行时中；编写宿主机排查命令时避免使用 `systemctl show --value`（改用 `systemctl show <unit> -p <属性> | cut -d= -f2`）以及 Python 3.8+ 语法。systemd 219 **不支持 `StateDirectory=`**（systemd 235+ 才支持），在开启 `PrivateTmp=yes` 且代码目录只读的正式环境上，必须预先创建持久化目录（如 `/var/lib/wire-harness-ai-quote`，属主为服务运行用户、权限 `0700`）并显式配置 `AI_QUOTE_DATA_DIR`，否则会静默降级写入进程私有 `/tmp/wire-harness-ai-quote`，导致每次重启或发版清空历史任务、工作簿和自定义扩展工价。
 
-   数据存储边界与状态目录：服务对远程 Supabase **只读不写**，仅凭调用方 Bearer 令牌读取 `/auth/v1/user`、RPC `current_app_role`，以及 `pricing_settings`、`catalog_items`、`material_prices`、`finished_harness_cost_analyses` 四张表，不向远程库写入任务历史或上传图纸/Excel。所有任务与项目状态保存在本地状态目录（依次读取 `AI_QUOTE_DATA_DIR`、systemd 提供的 `STATE_DIRECTORY`、本地 `server/ai_quote/.data`；不可写时记录告警并降级至系统临时目录下的 `wire-harness-ai-quote`）。状态目录包含 `jobs.db`（WAL，含 `ai_quote_jobs`、`ai_quote_projects`、`ai_quote_extended_rates`、`ai_quote_kv`、`ai_bom_result_cache`、`ai_bom_revisions`、`ai_quote_revisions` 七张表）、`workbooks/`（单图与整套项目 Excel）、`pages/`（单图报价、单图 BOM 与整套项目子图统一持久化的渲染 PNG 图页，不保留原始上传 PDF/原图；登录用户单图保留最近 50 条并同步裁剪图页与修订快照，内部 `internal:*` 任务永久不自动清理，仅主动删除时清理）、`pending/`（渲染期间临时目录，首次登录后请求接口时懒加载建库）以及 `logs/`（脱敏 JSONL 结构化运行日志与实例假名盐 `.actor-salt`，不写入任何业务图纸、BOM、`externalProjectNo`、备注或凭据）。进程重启恢复时会保留已完成结果：遗留活动任务标为 `failed`，活动项目按已完成子图情况标为 `partial_failed` 或 `failed`（若纯 BOM 项目全部子图均已完成则补齐汇总并转为 `completed`）。旧版 SQLite 启动时补齐新增字段并保留原记录。并发线程数由 `AI_QUOTE_MAX_CONCURRENT_JOBS` 控制，默认 4，范围 1 至 8；项目内子图并发由 `AI_QUOTE_PROJECT_MAX_CONCURRENCY` 控制，默认 2，范围 1 至 16；在途模型请求许可由 `AI_QUOTE_MAX_UPSTREAM_INFLIGHT` 控制，默认 6，范围 1 至 24。活动任务配额包括正在接收并渲染、排队和运行的任务，`AI_QUOTE_MAX_USER_ACTIVE_JOBS` 和 `AI_QUOTE_MAX_ACTIVE_JOBS` 分别默认 2 和 8。
+   数据存储边界与状态目录：服务对远程 Supabase **只读不写**，仅凭调用方 Bearer 令牌读取 `/auth/v1/user`、RPC `current_app_role`，以及 `pricing_settings`、`catalog_items`、`material_prices`、`finished_harness_cost_analyses` 四张表，不向远程库写入任务历史或上传图纸/Excel。所有任务与项目状态保存在本地状态目录（依次读取 `AI_QUOTE_DATA_DIR`、systemd 提供的 `STATE_DIRECTORY`、本地 `server/ai_quote/.data`；不可写时记录告警并降级至系统临时目录下的 `wire-harness-ai-quote`）。状态目录包含 `jobs.db`（WAL，含 `ai_quote_jobs`、`ai_quote_projects`、`ai_quote_extended_rates`、`ai_quote_kv`、`ai_bom_result_cache`、`ai_bom_revisions`、`ai_quote_revisions`、`ai_quote_pdf_archives` 八张表）、`workbooks/`（单图与整套项目 Excel）、`pages/`（单图报价、单图 BOM 与整套项目子图统一持久化的渲染 PNG 图页；登录用户单图保留最近 50 条并同步裁剪图页与修订快照，内部 `internal:*` 任务永久不自动清理，仅主动删除时清理）、`originals/`（全格式原件留存目录，保存 PDF / JPG / PNG 等上传原件并按 SHA-256 + 规范扩展名去重，不随任务删除或 50 条历史裁剪清除，配置 `PDF_ARCHIVE_SECRET` 后后台异步同步至远端归档桥接且服务启动时自动补传未超上限的 `pending`/`failed` 记录）、`pending/`（渲染期间临时目录，首次登录后请求接口时懒加载建库）以及 `logs/`（脱敏 JSONL 结构化运行日志与实例假名盐 `.actor-salt`，不写入任何业务图纸、BOM、`externalProjectNo`、备注或凭据）。进程重启恢复时会保留已完成结果：遗留活动任务标为 `failed`，活动项目按已完成子图情况标为 `partial_failed` 或 `failed`（若纯 BOM 项目全部子图均已完成则补齐汇总并转为 `completed`）。旧版 SQLite 启动时补齐新增字段并保留原记录。并发线程数由 `AI_QUOTE_MAX_CONCURRENT_JOBS` 控制，默认 4，范围 1 至 8；项目内子图并发由 `AI_QUOTE_PROJECT_MAX_CONCURRENCY` 控制，默认 2，范围 1 至 16；在途模型请求许可由 `AI_QUOTE_MAX_UPSTREAM_INFLIGHT` 控制，默认 6，范围 1 至 24。活动任务配额包括正在接收并渲染、排队和运行的任务，`AI_QUOTE_MAX_USER_ACTIVE_JOBS` 和 `AI_QUOTE_MAX_ACTIVE_JOBS` 分别默认 2 和 8。
 
 ## 结构化观测日志与只读诊断
 
 服务端每次 HTTP 响应均附带 16 位十六进制 `X-Request-Id` 响应头（仅用于链路追踪，不修改业务 JSON 结构），并在后台单写线程向 `<状态目录>/logs/events.jsonl` 写入脱敏 JSON Lines 事件，同时将净化后的 WARNING/ERROR 镜像至 stderr（供 systemd journal 采集）。日志模块零新增必填环境变量，开箱复用已有状态目录；如需微调，可按需配置以下可选变量：
 
-- `AI_QUOTE_LOG_DIR`：自定义绝对日志目录（需独立于 `workbooks/`、`pages/`、`pending/`；主体假名盐仍保存在 `<状态目录>/logs/.actor-salt`）。
+- `AI_QUOTE_LOG_DIR`：自定义绝对日志目录（需独立于 `workbooks/`、`pages/`、`pending/`、`originals/`；主体假名盐仍保存在 `<状态目录>/logs/.actor-salt`）。
 - `AI_QUOTE_LOG_MAX_BYTES`：单卷最大字节数，默认 `10485760`（10 MiB），范围 `4096`–`16777216`。
 - `AI_QUOTE_LOG_BACKUPS`：轮转保留份数，默认 `5`，范围 `1`–`10`（默认总容量 ≤60 MiB）。
 - `AI_QUOTE_LOG_STDERR`：是否向 stderr 镜像净化后的 WARNING/ERROR（`1` 开启，默认；`0` 关闭）。

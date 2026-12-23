@@ -35,7 +35,9 @@ if (build.status !== 0) {
 
 const targets = [
   'supabase/functions/_shared/passwordService.ts',
+  'supabase/functions/_shared/pdfArchive.ts',
   'supabase/functions/account-password/index.ts',
+  'supabase/functions/pdf-archive/index.ts',
   'supabase/functions/quote/index.ts',
   'supabase/functions/quote-request/index.ts',
 ];
