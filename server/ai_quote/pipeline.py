@@ -1353,9 +1353,9 @@ def labor_reference(name, length_mm, settings, extended_rates):
     rate = settings['laborRates'].get(name)
     if name in standard and rate is not None:
         return standard[name]['unit'], float(rate), '系统工价', '系统工价', 'A'
-    if name in finishing['500']:
-        tier = next((key for key in finishing if length_mm and length_mm <= int(key)), None)
-        if tier and (rate := settings['finishingLaborRates'][tier].get(name)) is not None:
+    if name in finishing['1000']:
+        tier = next((key for key in sorted(finishing, key=int) if length_mm and length_mm <= int(key)), None)
+        if tier and (rate := settings['finishingLaborRates'].get(tier, {}).get(name)) is not None:
             return '条', float(rate), f'系统工价（{tier} mm 档）', '系统工价', 'A'
         return '条', 0, '待人工核价', '待确认', 'C'
     if entry := extended_rates.get(name):
@@ -1482,8 +1482,8 @@ def prepare_quote(drawing, pricing, settings, catalog_prices, extended_rates, hi
     questions = list(drawing.questions)
     if drawing.manualReview and not drawing.questions:
         questions.append('存在关键疑点，请工程师核实后再报价。')
-    if drawing.lengthMm is None or drawing.lengthMm > 5000:
-        questions.append('成品长度不明或超过 5 米，需要人工核价。')
+    if drawing.lengthMm is None or drawing.lengthMm > 20000:
+        questions.append('成品长度不明或超过 20 米，需要人工核价。')
     if not drawing.laborItems:
         questions.append('尚未识别加工工序，请人工核价。')
     materials = []
@@ -1877,7 +1877,7 @@ def rebuild_quote(payload, original, pages, settings, extended_rates, *, order_q
     report = bom_rules.run_bom_rules({'title': revision.title, 'lengthMm': revision.lengthMm,
                                      'techRequirements': original.get('techRequirements', [])},
                                      materials, page_context=pdf_extract.load_page_context(pages), notes='')
-    if revision.lengthMm == original.get('lengthMm') and not any('超过 5 米' in q for q in revision.questions):
+    if revision.lengthMm == original.get('lengthMm') and not any('超过 20 米' in q for q in revision.questions):
         report.findings = [f for f in report.findings if f['ruleId'] != 'length']
     if revision.lengthMm != original.get('lengthMm') and any(
             op.name == '裁线' and op.originalIndex is not None

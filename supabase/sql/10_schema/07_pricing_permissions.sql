@@ -29,11 +29,11 @@ insert into public.pricing_settings (settings) values ('{
   "materialLossRate":"0.03","processingLossRate":"0.05","marginRate":"0.20","freightRate":"0.03",
   "laborRates":{"裁线":"0.05","去皮":"0.05","去外皮":"0.05","处理编织":"0.10","热缩编织":"0.10","焊接":"0.20","成型":"0.20","沾锡":"0.05"},
   "finishingLaborRates":{
-    "500":{"电测":"0.05","外观":"0.05","包装人工":"0.05"},
-    "1000":{"电测":"0.10","外观":"0.20","包装人工":"0.10"},
-    "2000":{"电测":"0.10","外观":"0.20","包装人工":"0.20"},
-    "3000":{"电测":"0.10","外观":"0.20","包装人工":"0.20"},
-    "5000":{"电测":"0.10","外观":"0.20","包装人工":"0.30"}
+    "1000":{"电测":"0.20","外观":"0.20","包装人工":"0.10"},
+    "5000":{"电测":"0.20","外观":"0.20","包装人工":"0.20"},
+    "10000":{"电测":"0.20","外观":"0.20","包装人工":"0.40"},
+    "15000":{"电测":"0.30","外观":"0.30","包装人工":"0.50"},
+    "20000":{"电测":"0.40","外观":"0.30","包装人工":"0.60"}
   }
 }');
 alter table public.pricing_settings enable row level security;
@@ -88,7 +88,7 @@ begin
     v := new_settings->'laborRates'->>k;
     if jsonb_typeof(new_settings->'laborRates'->k) is distinct from 'string' or v !~ '^[0-9]{1,9}(\.[0-9]{1,6})?$' then raise exception 'Invalid labor rate'; end if;
   end loop;
-  foreach tier in array array['500','1000','2000','3000','5000'] loop
+  foreach tier in array array['1000','5000','10000','15000','20000'] loop
     tier_rates := new_settings->'finishingLaborRates'->tier;
     if jsonb_typeof(tier_rates) is distinct from 'object' then raise exception 'Invalid finishing tier'; end if;
     if (select count(*) from jsonb_object_keys(tier_rates)) <> 3 then raise exception 'Invalid finishing fields'; end if;

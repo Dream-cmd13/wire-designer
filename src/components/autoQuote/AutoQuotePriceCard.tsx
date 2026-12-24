@@ -160,7 +160,7 @@ export function AutoQuotePriceCard({
             <Info className="h-4 w-4 shrink-0 text-blue-600" />
             <span className="font-semibold">需转人工核价</span>
             <span className="text-blue-700">
-              {issues.length > 0 ? issues.join('；') : '线长超过 5000mm 需由工程核价专员确认。'}
+              {issues.length > 0 ? issues.join('；') : '线长超过 20000mm 需由工程核价专员确认。'}
             </span>
           </div>
         )}
@@ -309,7 +309,7 @@ export function AutoQuotePriceCard({
             ))}
           </ul>
           <p className="pt-1 text-[11px] text-blue-700">
-            线长超过 5 米的线束规格或特殊工艺需由工程核价专员进行成本确认。
+            线长超过 20 米的线束规格或特殊工艺需由工程核价专员进行成本确认。
           </p>
         </div>
       )}

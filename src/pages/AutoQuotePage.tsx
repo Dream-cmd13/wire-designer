@@ -417,9 +417,9 @@ function AutoQuoteConfigForm({
               onBlur={() => setLengthDraft(null)}
               className="w-full rounded-lg border border-slate-300 p-2 text-xs font-semibold focus:border-blue-500 outline-none"
             />
-            {form.lengthMm > 5000 && (
+            {form.lengthMm > 20000 && (
               <span className="text-[10px] text-blue-600 mt-1 block">
-                超过 5000mm 需转人工核价
+                超过 20000mm 需转人工核价
               </span>
             )}
           </label>
@@ -428,7 +428,7 @@ function AutoQuoteConfigForm({
         {/* 快捷线长选择 */}
         <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
           <span>快捷线长:</span>
-          {[500, 1000, 2000, 3000, 5000].map((lengthMm) => (
+          {[1000, 2000, 5000, 10000, 15000, 20000].map((lengthMm) => (
             <button
               key={lengthMm}
               type="button"

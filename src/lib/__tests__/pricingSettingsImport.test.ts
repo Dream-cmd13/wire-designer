@@ -5,11 +5,11 @@ import { DEFAULT_PRICING_SETTINGS } from '../../../server/pricing';
 describe('pricing parameter import', () => {
   it('round-trips editable length tier prices', () => {
     const imported = { ...DEFAULT_PRICING_SETTINGS, finishingLaborRates: {
-      '500': { 电测: '0.05', 外观: '0.05', 包装人工: '0.05' },
-      '1000': { 电测: '0.10', 外观: '0.20', 包装人工: '0.10' },
-      '2000': { 电测: '0.10', 外观: '0.20', 包装人工: '0.20' },
-      '3000': { 电测: '0.10', 外观: '0.20', 包装人工: '0.20' },
-      '5000': { 电测: '0.18', 外观: '0.25', 包装人工: '0.40' },
+      '1000': { 电测: '0.20', 外观: '0.20', 包装人工: '0.10' },
+      '5000': { 电测: '0.20', 外观: '0.20', 包装人工: '0.20' },
+      '10000': { 电测: '0.20', 外观: '0.20', 包装人工: '0.40' },
+      '15000': { 电测: '0.30', 外观: '0.30', 包装人工: '0.50' },
+      '20000': { 电测: '0.48', 外观: '0.35', 包装人工: '0.70' },
     } };
     expect(parsePricingSettingsImport(JSON.stringify(imported), DEFAULT_PRICING_SETTINGS)).toEqual(imported);
   });
@@ -22,11 +22,11 @@ describe('pricing parameter import', () => {
       expect(() => parsePricingSettingsImport(JSON.stringify({ ...DEFAULT_PRICING_SETTINGS, ...change }), DEFAULT_PRICING_SETTINGS)).toThrow();
     }
   });
-  it.each([null, {}, [], { ...DEFAULT_PRICING_SETTINGS.finishingLaborRates, '6000': {} },
-    { ...DEFAULT_PRICING_SETTINGS.finishingLaborRates, '500': null },
+  it.each([null, {}, [], { ...DEFAULT_PRICING_SETTINGS.finishingLaborRates, '25000': {} },
+    { ...DEFAULT_PRICING_SETTINGS.finishingLaborRates, '1000': null },
     ...['-1', '0.1234567', '', 'NaN', 0.1, null].map(rate => ({
       ...DEFAULT_PRICING_SETTINGS.finishingLaborRates,
-      '500': { ...DEFAULT_PRICING_SETTINGS.finishingLaborRates['500'], 电测: rate },
+      '1000': { ...DEFAULT_PRICING_SETTINGS.finishingLaborRates['1000'], 电测: rate },
     })),
   ])('rejects incomplete or invalid tier configuration %j', (finishingLaborRates) => {
     expect(() => parsePricingSettingsImport(JSON.stringify({ ...DEFAULT_PRICING_SETTINGS, finishingLaborRates }), DEFAULT_PRICING_SETTINGS)).toThrow();

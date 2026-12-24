@@ -1,3 +1,9 @@
+## 后道人工新五档升级至 20 米（2026-12-24）
+
+现有库执行 [`supabase/updates/20261224_finishing_labor_rates_20m.sql`](../updates/20261224_finishing_labor_rates_20m.sql)，并同步构建部署 `quote` Edge Function（`npm run quote:build` + `supabase functions deploy quote`）、前端与 AI 拆图 Python 后端；全新库直接使用已更新的 `10_schema/07_pricing_permissions.sql`。迁移在事务内更新 `public.save_pricing_settings` 的档位校验为 `['1000','5000','10000','15000','20000']`（保留现有 8 项 `laborRates` 校验、权限、版本冲突与审计），并幂等地将 `public.pricing_settings.settings.finishingLaborRates`（`id = 1`）替换为新五档（`1000/5000/10000/15000/20000 mm`），完整保留 `laborRates`、四项费率及全部业务表数据；重复执行不会重复递增 `version`，也不会覆盖工程师后续编辑的新五档价格。
+
+执行前备份：`select id, version, settings, updated_at, updated_by from public.pricing_settings where id = 1;` 与 `select pg_get_functiondef('public.save_pricing_settings(integer,jsonb)'::regprocedure);`；执行后核对 `version` 仅递增 1、`finishingLaborRates` 键恰好为 `1000/5000/10000/15000/20000`、其他参数与业务表行数不变，并重复执行一次确认幂等。回退方案：先回退前端、`quote` Edge Function 与 AI 拆图后端，再用备份的函数定义与 `settings` 恢复 `save_pricing_settings` 及 `pricing_settings` 记录（保留版本递增）。
+
 ## DP/DS/DF/LP 清洗、屏蔽补全与全量补导（2026-12-08）
 
 在 [`20261208_import_dp_ds_df_lp_connectors.sql`](../updates/20261208_import_dp_ds_df_lp_connectors.sql) 基础上执行 [`supabase/updates/202612081400_clean_and_complete_dp_ds_df_lp_connectors.sql`](../updates/202612081400_clean_and_complete_dp_ds_df_lp_connectors.sql)。迁移在事务内校验无项目/图纸引用后删除首轮混入的 1 条无外壳半成品（`dp2110-s7-zt`），将首轮 169 条 `DS`/`DF` 补齐 `shielded: true`，并增量补导剩余 694 款合规 `DP/DS/DF/LP` 连接器及采购价（`最低售价 × 0.8`），统一剔除未上架、缺价、非连接器（防尘盖/螺母/成品线束）、半成品及误挂非本系列 `SF2010S12`；最终总连接器达到 `1,461` 条（`M8/M12` 330 + `DP` 806 + `DS` 160 + `DF` 159 + `LP` 6），全部 `DP/DS/DF/LP` 均具备明确布尔型 `shielded` 属性。
@@ -141,6 +147,7 @@ values ('替换为准确的管理员账号UUID'::uuid, 'admin');
 10. `supabase/updates/20261202_import_m8_m12_connectors.sql`、`20261202_dedupe_connector_prices.sql`（增量导入 318 款 M8/M12 连接器及采购价并去重，保留既有 12 款及原价）
 11. `supabase/updates/20261208_import_dp_ds_df_lp_connectors.sql`（增量导入 438 款 DP/DS/DF/LP 焊线电缆端连接器及采购价，保留既有 330 款及原价）
 12. `supabase/updates/202612081400_clean_and_complete_dp_ds_df_lp_connectors.sql`（清理半成品 `dp2110-s7-zt`，补全 DS/DF 屏蔽属性，并补导剩余 694 款合规 DP/DS/DF/LP 连接器）
+13. `supabase/updates/20261224_finishing_labor_rates_20m.sql`（后道人工升级为新五档 `1000/5000/10000/15000/20000 mm`，配套重建部署 `quote` 函数、前端与 AI 拆图后端）
 
 执行前备份相关表并记录行数/哈希；执行后核对既有数据未变；回退与验证细节见 [数据保留升级说明](../../docs/data-preserving-upgrades.md)。
 

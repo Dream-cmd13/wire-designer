@@ -321,7 +321,7 @@ export function PricingManagement() {
                     <span className="text-[11px] text-slate-400">单位：元 / 条</span>
                   </div>
                   <p className="mb-3 text-[11px] leading-relaxed text-slate-500">
-                    电测、外观、包装人工按以下线长档位计费（元/条），修改后保存生效。非整档长度向上匹配，超过 5 米需人工核价。
+                    电测、外观、包装人工按以下线长档位计费（元/条），修改后保存生效。非整档长度向上匹配，超过 20 米需人工核价。
                   </p>
                   <div className="overflow-x-auto rounded-lg border border-slate-200">
                     <table className="w-full border-collapse text-left text-xs">

@@ -143,8 +143,8 @@ def run_bom_rules(drawing, items, *, page_context, notes, version='single'):
             report.riskReasons.append(rule)
 
     length = d.get('lengthMm')
-    if not length or length > 5000:
-        flag('length', '成品长度未知或超过 5 米，请核实成品尺寸。', proof=f'{length} mm' if length else '未注明')
+    if not length or length > 20000:
+        flag('length', '成品长度未知或超过 20 米，请核实成品尺寸。', proof=f'{length} mm' if length else '未注明')
     if evidence and len(evidence) != len(rows):
         flag('coverage', '图纸表格与提取行数不同，请逐行核对缺项和重复项。', severity='blocker',
              proof=f'第 1 页 表 1 共 {len(evidence)} 行，清单 {len(rows)} 行')

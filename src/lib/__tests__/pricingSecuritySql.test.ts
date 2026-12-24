@@ -165,6 +165,13 @@ describe('real PostgreSQL pricing permissions', () => {
     expect(after?.settings).toEqual({
       ...DEFAULT_PRICING_SETTINGS, version: undefined,
       laborRates: { ...DEFAULT_PRICING_SETTINGS.laborRates, 裁线: '0.08' },
+      finishingLaborRates: {
+        '500': { 电测: '0.05', 外观: '0.05', 包装人工: '0.05' },
+        '1000': { 电测: '0.10', 外观: '0.20', 包装人工: '0.10' },
+        '2000': { 电测: '0.10', 外观: '0.20', 包装人工: '0.20' },
+        '3000': { 电测: '0.10', 外观: '0.20', 包装人工: '0.20' },
+        '5000': { 电测: '0.10', 外观: '0.20', 包装人工: '0.30' },
+      },
     });
     await db.exec(update);
     expect(await scalar('select version, settings from public.pricing_settings')).toEqual(after);
@@ -208,21 +215,56 @@ describe('real PostgreSQL pricing permissions', () => {
     await db.exec(migration);
     expect(await scalar('select version, settings from public.pricing_settings')).toEqual(after);
   });
+  it('upgrades finishing tiers to 20m idempotently without losing laborRates or material_prices', async () => {
+    await db.exec('reset role');
+    const before = await scalar('select version, settings from public.pricing_settings');
+    const materialBefore = await db.query('select * from public.material_prices order by id');
+    const migration = readFileSync('supabase/updates/20261224_finishing_labor_rates_20m.sql', 'utf8');
+    await db.exec(migration);
+    const after = await scalar('select version, settings from public.pricing_settings');
+    const original = before!.settings as typeof DEFAULT_PRICING_SETTINGS;
+    expect(after).toEqual({
+      version: Number(before!.version) + 1,
+      settings: {
+        ...original,
+        laborRates: { ...original.laborRates, 裁线: '0.08' },
+        finishingLaborRates: DEFAULT_PRICING_SETTINGS.finishingLaborRates,
+      },
+    });
+    expect(await db.query('select * from public.material_prices order by id')).toEqual(materialBefore);
+    // Re-running migration is idempotent and does not bump version again.
+    await db.exec(migration);
+    expect(await scalar('select version, settings from public.pricing_settings')).toEqual(after);
+    // Engineer edits to new tiers are preserved when migration runs again.
+    await asUser(engineer);
+    const edited = {
+      ...(after!.settings as typeof DEFAULT_PRICING_SETTINGS),
+      finishingLaborRates: {
+        ...DEFAULT_PRICING_SETTINGS.finishingLaborRates,
+        '1000': { 电测: '0.25', 外观: '0.22', 包装人工: '0.15' },
+      },
+    };
+    await db.query('select public.save_pricing_settings($1, $2::jsonb)', [after!.version as number, JSON.stringify(edited)]);
+    const savedByEngineer = await scalar('select version, settings from public.pricing_settings');
+    await db.exec('reset role');
+    await db.exec(migration);
+    expect(await scalar('select version, settings from public.pricing_settings')).toEqual(savedByEngineer);
+  });
   it('persists editable finishing tiers and rejects malformed data atomically', async () => {
     await asUser(engineer);
     const before = await scalar('select version, settings from public.pricing_settings');
     const settings = before!.settings as typeof DEFAULT_PRICING_SETTINGS;
     const changed = { ...settings, finishingLaborRates: { ...settings.finishingLaborRates,
-      '500': { 电测: '0.123456', 外观: '0', 包装人工: '0.45' },
+      '1000': { 电测: '0.123456', 外观: '0', 包装人工: '0.45' },
     } };
     await db.query('select public.save_pricing_settings($1, $2::jsonb)', [before!.version as number, JSON.stringify(changed)]);
     const saved = await scalar('select version, settings from public.pricing_settings');
     expect(saved?.settings).toEqual(changed);
-    for (const invalid of [null, {}, [], { ...changed.finishingLaborRates, '6000': {} },
+    for (const invalid of [null, {}, [], { ...changed.finishingLaborRates, '25000': {} },
       ...[null, {}, { 电测: 0.1, 外观: '0.2', 包装人工: '0.3' },
         { 电测: '-1', 外观: '0.2', 包装人工: '0.3' },
         { 电测: '0.1234567', 外观: '0.2', 包装人工: '0.3' },
-      ].map(tier => ({ ...changed.finishingLaborRates, '500': tier })),
+      ].map(tier => ({ ...changed.finishingLaborRates, '1000': tier })),
     ]) {
       await expect(db.query('select public.save_pricing_settings($1, $2::jsonb)',
         [saved!.version as number, JSON.stringify({ ...changed, finishingLaborRates: invalid })])).rejects.toThrow('Invalid');

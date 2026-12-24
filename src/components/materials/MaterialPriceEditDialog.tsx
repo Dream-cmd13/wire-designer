@@ -45,7 +45,7 @@ export function MaterialPriceEditDialog({ candidates, prices, onClose }: {
       <p className="mt-1 text-sm font-medium">{candidates[0].name}</p>
       <p className="mt-1 text-xs text-slate-500">{formatMaterialSpecification(candidates[0], false)}</p>
       <p className="my-3 text-xs text-slate-500">最多 6 位小数，允许 0 元；未定价可留空，已有价格不可清空。保存后用于后续核价。</p>
-      {isWire && <p className="mb-3 text-xs text-blue-700">按米计价（元/米），自动报价按实际线长（米）× 含税单价计算；超过 5 米仍需人工核价。</p>}
+      {isWire && <p className="mb-3 text-xs text-blue-700">按米计价（元/米），自动报价按实际线长（米）× 含税单价计算；超过 20 米仍需人工核价。</p>}
       <form className="flex min-h-0 flex-col" onSubmit={event => { event.preventDefault(); void save(); }}>
         <div className="space-y-3 overflow-auto">
           {rows.map((row, index) => <div key={index} className="flex flex-wrap items-end gap-3 rounded-lg border border-slate-200 p-3">

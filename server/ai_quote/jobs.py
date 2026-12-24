@@ -121,7 +121,7 @@ def serialize(row, detail=False):
     return bom_extract.pure(result) if row['job_kind'] == 'bom' else result
 
 
-FINISHING_NAMES = tuple(pipeline.BASELINE['finishingByLengthMm']['500'])
+FINISHING_NAMES = tuple(pipeline.BASELINE['finishingByLengthMm']['1000'])
 STANDARD_NAMES = (*pipeline.BASELINE['standardProcesses'], *FINISHING_NAMES)
 
 

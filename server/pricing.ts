@@ -4,7 +4,7 @@ import type { CatalogSnapshot } from '@/types/catalog';
 import type { MaterialPrice } from '@/repositories/priceRepository';
 import { getQuoteMaterials, materialPriceKey } from '@/lib/quoteMaterials';
 import { getAvailableInnerMold } from '@/lib/overmoldSpec';
-import { FINISHING_LABOR_NAMES, FINISHING_LENGTHS_MM } from '@/lib/finishingLaborRates';
+import { FINISHING_LABOR_NAMES, FINISHING_LENGTHS_MM, MAX_AUTO_QUOTE_LENGTH_MM } from '@/lib/finishingLaborRates';
 import { validatePricingSettings } from '@/lib/pricingSettingsImport';
 import { getQuoteProcessing, isQuotePointCount } from '@/lib/quoteProcessing';
 
@@ -13,11 +13,11 @@ export const DEFAULT_PRICING_SETTINGS: PricingSettings = {
   version: 1, materialLossRate: '0.03', processingLossRate: '0.05', marginRate: '0.20', freightRate: '0.03',
   laborRates: { '裁线': '0.05', '去皮': '0.05', '去外皮': '0.05', '处理编织': '0.10', '热缩编织': '0.10', '焊接': '0.20', '成型': '0.20', '沾锡': '0.05' },
   finishingLaborRates: {
-    '500': { 电测: '0.05', 外观: '0.05', 包装人工: '0.05' },
-    '1000': { 电测: '0.10', 外观: '0.20', 包装人工: '0.10' },
-    '2000': { 电测: '0.10', 外观: '0.20', 包装人工: '0.20' },
-    '3000': { 电测: '0.10', 外观: '0.20', 包装人工: '0.20' },
-    '5000': { 电测: '0.10', 外观: '0.20', 包装人工: '0.30' },
+    '1000': { 电测: '0.20', 外观: '0.20', 包装人工: '0.10' },
+    '5000': { 电测: '0.20', 外观: '0.20', 包装人工: '0.20' },
+    '10000': { 电测: '0.20', 外观: '0.20', 包装人工: '0.40' },
+    '15000': { 电测: '0.30', 外观: '0.30', 包装人工: '0.50' },
+    '20000': { 电测: '0.40', 外观: '0.30', 包装人工: '0.60' },
   },
 };
 const Money = Decimal.clone({ precision: 40, rounding: Decimal.ROUND_HALF_UP });
@@ -73,7 +73,7 @@ export function calculatePrice(config: HarnessConfig, prices: MaterialPrice[], c
   const cores = wire?.spec.kind === 'jacketed' ? wire.spec.coreCount : 1;
   if (!Number.isInteger(cores) || cores < 1 || cores > 100) issues.push('线材芯数必须为 1 至 100');
   if (issues.length) return { status: 'blocked', issues: [...new Set(issues)] };
-  if (wire.spec.lengthMm > 5000) return { status: 'manual', issues: ['超过 5 米，需人工核价'] };
+  if (wire.spec.lengthMm > MAX_AUTO_QUOTE_LENGTH_MM) return { status: 'manual', issues: ['超过 20 米，需人工核价'] };
   const materialLines: QuoteLine[] = [];
   for (const row of getQuoteMaterials(config, catalog)) {
     const lookupKey = materialPriceKey({ ...row, lengthMm: 0 });
@@ -97,7 +97,7 @@ export function calculatePrice(config: HarnessConfig, prices: MaterialPrice[], c
     ['沾锡', processing.tinningPoints],
   ];
   const labor = laborInput.map(([name, points]) => ({ name, points, unitPrice: parameters.laborRates[name], amount: new Money(parameters.laborRates[name]).mul(points).toString() }));
-  // 入口已限制为 1–5000mm；实际价格来自当前数据库配置快照。
+  // 入口已限制为 1–20000mm；实际价格来自当前数据库配置快照。
   const finishingLength = FINISHING_LENGTHS_MM.find((length) => wire.spec.lengthMm <= length)!;
   const finishingRates = parameters.finishingLaborRates[finishingLength];
   labor.push(...FINISHING_LABOR_NAMES.map((name) => ({

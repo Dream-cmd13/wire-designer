@@ -1084,7 +1084,7 @@ class QuoteTest(TestCase):
         self.assertTrue(all('HTTPStatusError' in entry for entry in log.output))
 
     def test_revision_unlocks_bom_after_prices_and_questions_and_keeps_original_drawing(self):
-        self.result['lengthMm'] = 5100
+        self.result['lengthMm'] = 20100
         self.result['laborItems'] = self.result['laborItems'][:1]
         job = self.complete(mode='bom').json
         job_id = job['id']
@@ -1136,7 +1136,7 @@ class QuoteTest(TestCase):
         known = self.draft(third)
         known['labor'][0]['name'] = '电测'
         fourth = self.post_json(known, jobId=job['id'], action='revise').json
-        self.assertEqual(fourth['result']['labor'][0]['rate'], 0.10)
+        self.assertEqual(fourth['result']['labor'][0]['rate'], 0.20)
         self.assertEqual(fourth['result']['labor'][0]['unit'], '条')
         self.assertIsNotNone(fourth['result']['totals'])
 
@@ -1209,7 +1209,7 @@ class QuoteTest(TestCase):
     def test_image_only_uses_system_rates_and_rounds_unit_first(self):
         result = self.complete()
         self.assertEqual(result.status_code, 200, result.json.get('error'))
-        self.assertEqual(result.json['result']['totals'], {'unitPrice': '2.58', 'totalPrice': '258.00'})
+        self.assertEqual(result.json['result']['totals'], {'unitPrice': '2.72', 'totalPrice': '272.00'})
         self.assertEqual(result.json['result']['labor'][0]['rate'], 0.12)
         self.assertEqual(result.json['result']['materials'][0]['confidence'], 'C')
         book = openpyxl.load_workbook(io.BytesIO(self.download(result.json['id']).data))
@@ -1256,7 +1256,7 @@ class QuoteTest(TestCase):
                     self.assertIn('high', sheet_values)
                     self.assertEqual(len(book['原始图纸']._images), 2)
                     self.assertEqual(result.json['result']['labor'][0]['rate'], 0.12)
-                    self.assertEqual(result.json['result']['totals'], {'unitPrice': '2.58', 'totalPrice': '258.00'}
+                    self.assertEqual(result.json['result']['totals'], {'unitPrice': '2.72', 'totalPrice': '272.00'}
                                      if mode == 'estimate' else None)
                     self.assertEqual(result.json['result']['materials'][0]['unitPrice'], 2 if mode == 'estimate' else None)
                     request = self.model.call_args.kwargs
@@ -1707,10 +1707,13 @@ class QuoteTest(TestCase):
         self.assertIsNone(result.json['result']['totals'])
 
     def test_long_wire(self):
-        self.result['lengthMm'] = 5100
+        self.result['lengthMm'] = 20000
+        within_limit = self.complete()
+        self.assertFalse(any('20 米' in q for q in within_limit.json['result']['questions']))
+        self.result['lengthMm'] = 20100
         result = self.complete()
         self.assertIsNone(result.json['result']['totals'])
-        self.assertIn('5 米', result.json['result']['questions'][0])
+        self.assertIn('20 米', result.json['result']['questions'][0])
 
     def test_model_cannot_set_local_file_paths(self):
         self.result['sources'] = [{'path': 'not-allowed'}]

@@ -37,7 +37,7 @@ Always check and log findings into `questions` / `待工程确认疑点清单`:
 5. **Unassembled / Loose-Packed Ends**: If one end says "不焊 / 压接好不用插接 / 随线同袋供货", keep full connector/terminal material counts but charge labor only for actually processed ends.
 6. **Implicit Auxiliary Materials**: Add unstated drawing requirements such as `UV胶绝缘固化` or RF solder paste as explicit `style: "uv"` rows.
 7. **Micro-Terminal Applicators & Setup Loss**: Flag `1.0mm` pitch micro-terminals for applicator availability, 10%–15% setup allowance, and anti-bend packaging when shipped without housings.
-8. **Over-5m / Missing Pinout / VNA Testing**: Flag wires `> 5000mm` as requiring manual pricing, note missing pinouts, and separate optional RF VNA testing costs.
+8. **Over-20m / Missing Pinout / VNA Testing**: Flag wires `> 20000mm` as requiring manual pricing, note missing pinouts, and separate optional RF VNA testing costs.
 9. **UL/GB Wire Standard & Structure Compliance**: Preserve the customer's exact wording in BOM specs—never invent contradictory composite phrases (e.g., never rewrite `带线被` into `UL1007 护套线`) or unilaterally overwrite the part number without engineering sign-off. Always validate and flag ambiguities with `style: "warn"`:
    - **Single-core vs. Multi-core Jacketed Ambiguity**: `UL1007 / UL1015 / UL1061 / UL1571 / UL1330` are strictly **single-core hook-up wires** (no outer jacket). When a drawing writes e.g. `UL1007 24AWG 8芯线，带线被不带屏蔽`, keep the verbatim drawing text in the BOM row, state the provisional pricing basis transparently, and present **both** engineering branches in `questions` for sign-off—Branch A: discrete single-core wires (`8× UL1007 24AWG`, noting whether the drawn trunk jacket needs a separate sleeve) vs. Branch B: a multi-core unshielded jacketed cable (`UL2464 24AWG 8C` matching the drawn outer jacket & Qty `1`).
    - **AWG Range & Form Factor**: Flag impossible combinations (`UL1007 12AWG` exceeds 16AWG ceiling → `UL1015`; `UL20251` is flat ribbon, not round Ethernet; verify non-standard codes like `2687` and `BS` bare copper vs. `TS` tinned).
@@ -58,7 +58,7 @@ Always check and log findings into `questions` / `待工程确认疑点清单`:
 ### 4. Standardized Process Matching
 - Match every process strictly from [labor-rates-baseline.json](./references/labor-rates-baseline.json):
   - `裁线`: `0.05` per `500mm` segment per individual wire (rounded up).
-  - `电测 / 外观 / 包装人工`: pick tier from `finishingByLengthMm` (`500 / 1000 / 2000 / 3000 / 5000`).
+  - `电测 / 外观 / 包装人工`: pick tier from `finishingByLengthMm` (`1000 / 5000 / 10000 / 15000 / 20000`).
   - Non-standard processes (`压接端子`, `穿胶壳`, `常规点胶/灌胶`, `打UV胶`, `组装连接器`, `铆压RJ45水晶头`, `主干螺旋缠胶带`, `同轴阶梯剥线`, etc.): distinguish routine potting (`常规点胶/灌胶`, `0.20~0.40/处`) from precision UV curing (`打UV胶`, `1.00/处`), pull `defaultRate` from `extendedProcesses`, and mark unconfirmed custom rates with `status: "待确认"`.
   - **Clean Process Naming**: Always keep `laborItems[].name` as pure canonical process names (e.g., `裁线`, `焊线热缩`, `压接端子`). For multi-cable assemblies (`C01/C02/...`), put sub-cable prefixes only inside `desc` and never merge multiple steps into an opaque "全工序" lump row—this keeps the deduplicated labor audit table on `价格数据来源说明` concise and verifiable.
 

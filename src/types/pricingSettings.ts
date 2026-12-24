@@ -1,4 +1,4 @@
-export type FinishingLaborRates = Record<'500' | '1000' | '2000' | '3000' | '5000',
+export type FinishingLaborRates = Record<'1000' | '5000' | '10000' | '15000' | '20000',
   Record<'电测' | '外观' | '包装人工', string>>;
 
 export interface PricingSettings {

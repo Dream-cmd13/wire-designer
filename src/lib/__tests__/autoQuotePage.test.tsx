@@ -371,7 +371,7 @@ describe('AutoQuotePage', () => {
     expect(html).not.toContain('快捷数量');
     expect(html).toContain('快捷线长:');
     expect(html).not.toContain('>100 mm</button>');
-    for (const length of [500, 1000, 2000, 3000, 5000]) {
+    for (const length of [1000, 2000, 5000, 10000, 15000, 20000]) {
       expect(html).toContain(`${length} mm`);
     }
 

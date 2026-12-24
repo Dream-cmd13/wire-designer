@@ -76,11 +76,11 @@ describe('M8/M12 quotation', () => {
     expect(p.labor.find(row => row.name === '成型')?.amount).toBe(includeInnerMold ? '0.4' : '0.2');
   });
   it.each([
-    [1, '0.05', '0.05', '0.05'], [500, '0.05', '0.05', '0.05'],
-    [501, '0.10', '0.20', '0.10'], [1000, '0.10', '0.20', '0.10'],
-    [1001, '0.10', '0.20', '0.20'], [2000, '0.10', '0.20', '0.20'],
-    [2001, '0.10', '0.20', '0.20'], [3000, '0.10', '0.20', '0.20'],
-    [3001, '0.10', '0.20', '0.30'], [5000, '0.10', '0.20', '0.30'],
+    [1, '0.20', '0.20', '0.10'], [1000, '0.20', '0.20', '0.10'],
+    [1001, '0.20', '0.20', '0.20'], [5000, '0.20', '0.20', '0.20'],
+    [5001, '0.20', '0.20', '0.40'], [10000, '0.20', '0.20', '0.40'],
+    [10001, '0.30', '0.30', '0.50'], [15000, '0.30', '0.30', '0.50'],
+    [15001, '0.40', '0.30', '0.60'], [20000, '0.40', '0.30', '0.60'],
   ])('charges finishing fees for %i mm using the next length tier', (length, electrical, appearance, packaging) => {
     const { config } = fixture();
     config.materials[0].spec.lengthMm = Number(length);
@@ -93,7 +93,7 @@ describe('M8/M12 quotation', () => {
     const { config, prices } = fixture();
     const p = ready(config, prices);
     expect(p.labor.map((line) => line.points)).toEqual([2, 8, 2, 2, 2, 10, 4, 0, 1, 1, 1]);
-    expect(p).toMatchObject({ materialSubtotal: '9', materialLoss: '0.27', laborSubtotal: '4.2', processingLoss: '0.21', cost: '13.68', sellingPrice: '17.1', unitPrice: '17.61', totalPrice: '1761.00' });
+    expect(p).toMatchObject({ materialSubtotal: '9', materialLoss: '0.27', laborSubtotal: '4.3', processingLoss: '0.215', cost: '13.785', sellingPrice: '17.23125', unitPrice: '17.75', totalPrice: '1775.00' });
   });
   it('uses database finishing prices at actual wire length with per-meter wire pricing', () => {
     const { config, prices } = fixture();
@@ -101,7 +101,7 @@ describe('M8/M12 quotation', () => {
     const parameters = { ...DEFAULT_PRICING_SETTINGS, laborRates: {
       ...DEFAULT_PRICING_SETTINGS.laborRates, 裁线: '0.07',
     }, finishingLaborRates: { ...DEFAULT_PRICING_SETTINGS.finishingLaborRates,
-      '500': { 电测: '0.12', 外观: '0.23', 包装人工: '0.34' },
+      '1000': { 电测: '0.12', 外观: '0.23', 包装人工: '0.34' },
     } };
     const result = calculatePrice(config, prices, catalog, parameters);
     expect(result.status).toBe('ready');
@@ -109,8 +109,8 @@ describe('M8/M12 quotation', () => {
     expect(result.price.labor.slice(-3).map(row => row.amount)).toEqual(['0.12', '0.23', '0.34']);
     expect(result.price.labor[0].amount).toBe('0.07');
     const original = ready(config, prices);
-    expect(Number(result.price.laborSubtotal) - Number(original.laborSubtotal)).toBeCloseTo(0.56);
-    expect(Number(result.price.processingLoss) - Number(original.processingLoss)).toBeCloseTo(0.028);
+    expect(Number(result.price.laborSubtotal) - Number(original.laborSubtotal)).toBeCloseTo(0.21);
+    expect(Number(result.price.processingLoss) - Number(original.processingLoss)).toBeCloseTo(0.0105);
   });
   it('blocks missing tier configuration instead of falling back to hardcoded prices', () => {
     const { config, prices } = fixture();
@@ -142,7 +142,7 @@ describe('M8/M12 quotation', () => {
       .toMatchObject({ unitPrice: '0.45', amount: '0.9' });
     expect(calculatePrice(config, prices.filter((row) => row.kind !== 'inner-mold'), catalog).status).toBe('blocked');
   });
-  it.each([[1, 1, '0.004', '6.604'], [500, 1, '2', '8.6'], [501, 2, '2.004', '8.604'], [600, 2, '2.4', '9'], [1000, 2, '4', '10.6'], [5000, 10, '20', '26.6']])('rounds %i mm cutting to %i points while scaling wire cost by actual meters', (length, points, wireAmount, subtotal) => {
+  it.each([[1, 1, '0.004', '6.604'], [500, 1, '2', '8.6'], [501, 2, '2.004', '8.604'], [600, 2, '2.4', '9'], [1000, 2, '4', '10.6'], [5000, 10, '20', '26.6'], [20000, 40, '80', '86.6']])('rounds %i mm cutting to %i points while scaling wire cost by actual meters', (length, points, wireAmount, subtotal) => {
     const { config } = fixture(); config.materials[0].spec.lengthMm = length;
     const p = ready(config);
     expect(p.labor[0].points).toBe(points);
@@ -156,9 +156,12 @@ describe('M8/M12 quotation', () => {
     config.connectors[0].connector = { ...config.connectors[0].connector, pinCount: 5, shielded: false };
     expect(ready(config).labor.map((line) => line.points)).toEqual([2, 5, 1, 0, 0, 5, 2, 0, 1, 1, 1]);
   });
-  it('requires manual pricing beyond 5m even when prices are missing', () => {
-    const { config } = fixture(); config.materials[0].spec.lengthMm = 5001;
-    expect(calculatePrice(config, [], catalog)).toEqual({ status: 'manual', issues: ['超过 5 米，需人工核价'] });
+  it('requires manual pricing beyond 20m even when prices are missing', () => {
+    const { config, prices } = fixture();
+    config.materials[0].spec.lengthMm = 20000;
+    expect(calculatePrice(config, prices, catalog).status).toBe('ready');
+    config.materials[0].spec.lengthMm = 20001;
+    expect(calculatePrice(config, [], catalog)).toEqual({ status: 'manual', issues: ['超过 20 米，需人工核价'] });
   });
   it('blocks missing, duplicate, non-zero-length wire and changed-spec prices', () => {
     const { config, prices } = fixture();
@@ -194,7 +197,7 @@ describe('M8/M12 quotation', () => {
     const wire = prices.find((row) => row.kind === 'wire')!;
     const perMeterPrices = [...prices.filter((row) => row.kind !== 'wire'), { ...wire, taxIncludedPrice: '3' }];
     for (const [length, expectedAmount] of [[1, '0.003'], [280, '0.84'], [499, '1.497'], [500, '1.5'], [600, '1.8'],
-      [1000, '3'], [1500, '4.5'], [5000, '15']] as const) {
+      [1000, '3'], [1500, '4.5'], [5000, '15'], [20000, '60']] as const) {
       config.materials[0].spec.lengthMm = length;
       const quote = ready(config, perMeterPrices);
       expect(quote.materials.find((row) => row.kind === 'wire')).toMatchObject({ points: length / 1000, unitPrice: '3', amount: expectedAmount });
@@ -294,8 +297,8 @@ describe('price workbook and repository', () => {
     const result = XLSX.read(bytes(createQuoteWorkbook(config, { unitPrice: p.unitPrice, totalPrice: p.totalPrice, breakdown: p }, 'internal', 'engineer')), { type: 'array' });
     expect(result.SheetNames).toEqual(['成本分析']);
     const row = XLSX.utils.sheet_to_json<Record<string, unknown>>(result.Sheets[result.SheetNames[0]])[0];
-    expect(row).toMatchObject({ '产品名称': config.name, '材料损耗': '0.27', '加工损耗': '0.21',
-      '产品含税成本': '13.68', '含税含运费单价': '17.61', '订单总价': '1761.00' });
+    expect(row).toMatchObject({ '产品名称': config.name, '材料损耗': '0.27', '加工损耗': '0.215',
+      '产品含税成本': '13.785', '含税含运费单价': '17.75', '订单总价': '1775.00' });
     expect(row).not.toHaveProperty('交期');
     expect(JSON.stringify(row)).not.toContain('wire-resource');
     expect(() => createQuoteWorkbook(config, { unitPrice: p.unitPrice, totalPrice: p.totalPrice, breakdown: p }, 'internal', 'sales')).toThrow('权限');

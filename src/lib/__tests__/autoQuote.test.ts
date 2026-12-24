@@ -406,7 +406,7 @@ describe('autoQuote', () => {
     expect(evaluation.price?.labor.length).toBeGreaterThan(0);
   });
 
-  it('triggers manual review when wire length exceeds 5000mm', () => {
+  it('triggers manual review when wire length exceeds 20000mm and quotes at 20000mm', () => {
     const form: AutoQuoteFormState = {
       connectorAId: 'conn-m12',
       endpointBType: 'cut',
@@ -414,15 +414,19 @@ describe('autoQuote', () => {
       outerMoldSpecId: 'mold-pvc-1',
       innerMoldType: 'none',
       wireResourceId: 'res-wire-1',
-      lengthMm: 5001,
+      lengthMm: 20000,
       quantity: 1000,
     };
 
-    const { config } = buildAutoQuoteConfig(form, mockCatalog);
+    const atLimit = buildAutoQuoteConfig(form, mockCatalog);
+    expect(evaluateAutoQuote(form, createPrices(atLimit.config!), mockCatalog).status).toBe('ready');
+
+    const overLimitForm: AutoQuoteFormState = { ...form, lengthMm: 20001 };
+    const { config } = buildAutoQuoteConfig(overLimitForm, mockCatalog);
     const prices = createPrices(config!);
-    const evaluation = evaluateAutoQuote(form, prices, mockCatalog);
+    const evaluation = evaluateAutoQuote(overLimitForm, prices, mockCatalog);
     expect(evaluation.status).toBe('manual');
-    expect(evaluation.issues).toContain('超过 5 米，需人工核价');
+    expect(evaluation.issues).toContain('超过 20 米，需人工核价');
     expect(evaluation.price).toBeUndefined();
   });
 
