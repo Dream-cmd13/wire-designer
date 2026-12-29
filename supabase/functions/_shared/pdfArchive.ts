@@ -145,9 +145,16 @@ export function buildArchiveFolderParts(submittedAt: string): [string, string] {
 
 export function buildArchiveDisplayName(submittedAt: string, refCode: string, originalName: string, sha256: string): string {
   const { year, month, day } = shanghaiParts(submittedAt);
+  const trimmedRef = refCode.trim();
   const rawCode = (refCode || sha256.slice(0, 8)).replace(/[^A-Za-z0-9._-]+/gu, '-').replace(/^-+|-+$/gu, '').slice(0, 40);
   const cleanName = sanitizeArchiveFileName(originalName);
-  const prefix = `${year}${month}${day}_${rawCode || sha256.slice(0, 8)}_`;
+  const matchesStart = (token: string) => {
+    if (!token || !cleanName.toLowerCase().startsWith(token.toLowerCase())) return false;
+    const nextChar = cleanName.charAt(token.length);
+    return !nextChar || /[^A-Za-z0-9]/u.test(nextChar);
+  };
+  const alreadyPrefixed = Boolean(trimmedRef) && (matchesStart(rawCode) || matchesStart(trimmedRef));
+  const prefix = alreadyPrefixed ? `${year}${month}${day}_` : `${year}${month}${day}_${rawCode || sha256.slice(0, 8)}_`;
   const maxName = Math.max(16, 150 - prefix.length);
   if (cleanName.length <= maxName) return `${prefix}${cleanName}`;
   const { stem, ext } = splitFileExtension(cleanName);

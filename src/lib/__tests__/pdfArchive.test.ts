@@ -76,6 +76,18 @@ describe('pdfArchive shared helpers', () => {
     expect(
       buildArchiveDisplayName('2026-12-31T20:00:00Z', 'RFQ-1234', '线束图.dwg', 'a'.repeat(64)),
     ).toBe('20270101_RFQ-1234_线束图.dwg');
+    expect(
+      buildArchiveDisplayName('2026-12-29T05:43:24Z', '6252141200476', '6252141200476+X1纽扣电池转接线.pdf', 'a'.repeat(64)),
+    ).toBe('20261229_6252141200476+X1纽扣电池转接线.pdf');
+    expect(
+      buildArchiveDisplayName('2026-12-25T06:17:47Z', 'LINE-3T-4-CNTLY-V101-GB27', 'LINE-3T-4-CNTLY-V101-GB27.pdf', 'a'.repeat(64)),
+    ).toBe('20261225_LINE-3T-4-CNTLY-V101-GB27.pdf');
+    expect(
+      buildArchiveDisplayName('2026-12-25T06:17:44Z', '6252141200498 右前边GMSL线', '6252141200498 右前边GMSL线.pdf', 'a'.repeat(64)),
+    ).toBe('20261225_6252141200498 右前边GMSL线.pdf');
+    expect(
+      buildArchiveDisplayName('2026-12-29T05:43:24Z', 'M12', 'M1200-cable.pdf', 'a'.repeat(64)),
+    ).toBe('20261229_M12_M1200-cable.pdf');
     const longDisplay = buildArchiveDisplayName('2026-12-31T20:00:00Z', 'RFQ-1234', `${'线'.repeat(150)}.jpeg`, 'a'.repeat(64));
     expect(longDisplay.endsWith('.jpeg')).toBe(true);
     expect(longDisplay.length).toBeLessThanOrEqual(150);
