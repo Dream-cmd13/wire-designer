@@ -90,6 +90,14 @@ export function OriginalArchivesDrawer({
   const [retryingKey, setRetryingKey] = useState<string | null>(null);
   const listRequestRef = useRef<AbortController | null>(null);
   const actionRequestRef = useRef<AbortController | null>(null);
+  const retryRefreshTimerRef = useRef<number | null>(null);
+  const latestFiltersRef = useRef<OriginalArchiveFilters>({
+    source: initialSource ?? '',
+    status: '',
+    jobId: initialJobId ?? '',
+    projectId: initialProjectId ?? '',
+    query: '',
+  });
   const mountedRef = useRef(true);
 
   const fetchList = useCallback(async (filters: OriginalArchiveFilters) => {
@@ -126,6 +134,10 @@ export function OriginalArchivesDrawer({
   }), [appliedQuery, scopedJobId, scopedProjectId, source, status]);
 
   useEffect(() => {
+    latestFiltersRef.current = currentFilters();
+  }, [currentFilters]);
+
+  useEffect(() => {
     mountedRef.current = true;
     const timer = window.setTimeout(() => {
       void fetchList({
@@ -137,6 +149,10 @@ export function OriginalArchivesDrawer({
     return () => {
       mountedRef.current = false;
       window.clearTimeout(timer);
+      if (retryRefreshTimerRef.current !== null) {
+        window.clearTimeout(retryRefreshTimerRef.current);
+        retryRefreshTimerRef.current = null;
+      }
       listRequestRef.current?.abort();
       actionRequestRef.current?.abort();
     };
@@ -181,10 +197,24 @@ export function OriginalArchivesDrawer({
     try {
       const result = await retryOriginalArchives(userId, archiveId, controller.signal);
       if (!controller.signal.aborted && mountedRef.current) {
-        setNotice(result.queued > 0
-          ? `已提交 ${result.queued} 条原件归档补传任务。`
-          : '当前没有需要补传的未归档原件。');
-        await fetchList(currentFilters());
+        if (result.queued > 0) {
+          setNotice(`已提交 ${result.queued} 条原件归档补传任务，后台同步中，稍后自动刷新…`);
+          await fetchList(currentFilters());
+          if (mountedRef.current) {
+            if (retryRefreshTimerRef.current !== null) {
+              window.clearTimeout(retryRefreshTimerRef.current);
+            }
+            retryRefreshTimerRef.current = window.setTimeout(() => {
+              retryRefreshTimerRef.current = null;
+              if (mountedRef.current) {
+                void fetchList(latestFiltersRef.current);
+              }
+            }, 2500);
+          }
+        } else {
+          setNotice('当前没有需要补传的未归档原件。');
+          await fetchList(currentFilters());
+        }
       }
     } catch (problem) {
       if (!controller.signal.aborted && mountedRef.current) {
@@ -346,6 +376,8 @@ export function OriginalArchivesDrawer({
               {items.map(item => {
                 const statusMeta = STATUS_META[item.archiveStatus];
                 const formatLabel = formatBadgeLabel(item);
+                const canDownloadFromRemote = item.archiveStatus === 'archived' && Boolean(item.remoteFileId);
+                const canDownload = item.hasLocalOriginal || canDownloadFromRemote;
                 const submitted = Number.isFinite(Date.parse(item.submittedAt))
                   ? dateFormat.format(new Date(item.submittedAt))
                   : item.submittedAt;
@@ -382,7 +414,9 @@ export function OriginalArchivesDrawer({
                           </p>
                         )}
                         {!item.hasLocalOriginal && (
-                          <p className="text-[11px] text-amber-700">本地原件文件缺失。</p>
+                          <p className="text-[11px] text-amber-700">
+                            {canDownloadFromRemote ? '本地原件缺失，点击下载将从云盘拉取。' : '本地原件文件缺失。'}
+                          </p>
                         )}
                       </div>
                       <div className="flex shrink-0 flex-wrap items-center gap-1.5">
@@ -400,7 +434,7 @@ export function OriginalArchivesDrawer({
                         <button
                           type="button"
                           className={secondaryBtn}
-                          disabled={!item.hasLocalOriginal || downloadingId === item.id}
+                          disabled={!canDownload || downloadingId === item.id}
                           onClick={() => void handleDownload(item)}
                         >
                           {downloadingId === item.id ? <LoaderCircle className="size-3.5 animate-spin" /> : <Download className="size-3.5" />}

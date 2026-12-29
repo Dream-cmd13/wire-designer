@@ -2,6 +2,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { createClient } from 'npm:@supabase/supabase-js@2';
 import {
   detectArchiveFormat,
+  detectImageMimeFromBytes,
   downloadPdfFromGDrive,
   hasOriginalFileSignature,
   isSupportedArchiveFileName,
@@ -256,6 +257,11 @@ async function handleUpload(request: Request) {
   const bytes = new Uint8Array(await file.arrayBuffer());
   if (!hasOriginalFileSignature(meta.originalName, bytes)) return respond({ error: '文件内容与扩展名不符或格式不支持。' }, 400);
   if ((await sha256Hex(bytes)) !== meta.sha256) return respond({ error: '原件 SHA-256 校验不一致。' }, 400);
+  const fmt = detectArchiveFormat(meta.originalName);
+  if (fmt && (fmt.ext === '.jpg' || fmt.ext === '.png')) {
+    const detectedMime = detectImageMimeFromBytes(bytes);
+    if (detectedMime) meta.mimeType = detectedMime;
+  }
   const result = await archiveBinary(meta, bytes);
   return respond(result, result.archived ? 200 : 202);
 }
@@ -408,6 +414,55 @@ async function handleDownload(request: Request) {
   });
 }
 
+async function handleFetch(request: Request) {
+  const body = await request.json().catch(() => null) as {
+    source?: unknown;
+    refId?: unknown;
+    fileIndex?: unknown;
+    externalFileId?: unknown;
+  } | null;
+  if (!body || typeof body !== 'object') {
+    return respond({ error: '无效的原件拉取请求。' }, 400);
+  }
+  const source = typeof body.source === 'string' && PDF_ARCHIVE_SOURCES.includes(body.source as PdfArchiveSource)
+    ? (body.source as PdfArchiveSource)
+    : null;
+  const rawRefId = typeof body.refId === 'string' ? body.refId.trim() : '';
+  const fileIndex = Number.isInteger(body.fileIndex) && Number(body.fileIndex) >= 0 ? Number(body.fileIndex) : -1;
+  const externalFileId = cleanText(body.externalFileId, 256);
+  if (!source || !rawRefId || rawRefId.length > 128 || fileIndex < 0) {
+    return respond({ error: '原件拉取参数无效。' }, 400);
+  }
+  const { data: row, error } = await client
+    .from('pdf_archives')
+    .select('original_name, mime_type, external_file_id')
+    .eq('source', source)
+    .eq('ref_id', rawRefId)
+    .eq('file_index', fileIndex)
+    .maybeSingle();
+  if (error || !row || !row.external_file_id) {
+    return respond({ error: '未找到已归档的远端原件。' }, 404);
+  }
+  if (externalFileId && externalFileId !== row.external_file_id) {
+    return respond({ error: '未找到已归档的远端原件。' }, 404);
+  }
+  const gdrive = readGDriveConfig((name) => Deno.env.get(name));
+  if (!gdrive) {
+    return respond({ error: 'Google Drive 凭据尚未配置。' }, 503);
+  }
+  const bytes = await downloadPdfFromGDrive(fetch, gdrive, row.external_file_id);
+  const fmt = detectArchiveFormat(row.original_name);
+  const mimeType = (typeof row.mime_type === 'string' && row.mime_type.trim()) || fmt?.mimeType || 'application/octet-stream';
+  return new Response(new Uint8Array(bytes), {
+    status: 200,
+    headers: {
+      ...cors,
+      'Cache-Control': 'no-store',
+      'Content-Type': mimeType,
+    },
+  });
+}
+
 Deno.serve(async (request) => {
   if (request.method === 'OPTIONS') return new Response(null, { headers: cors });
   if (request.method !== 'POST') return respond({ error: 'Method not allowed' }, 405);
@@ -419,6 +474,7 @@ Deno.serve(async (request) => {
     }
     switch (action) {
       case 'upload': return await handleUpload(request);
+      case 'fetch': return await handleFetch(request);
       case 'mirror-quote': return await handleMirrorQuote(request);
       case 'backfill': return await handleBackfill(request);
       default: return respond({ error: 'Not found' }, 404);

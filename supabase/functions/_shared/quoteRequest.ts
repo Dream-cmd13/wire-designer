@@ -89,7 +89,7 @@ export function validateQuoteRequest(value: unknown): QuoteRequestInput {
 export function hasQuoteFileSignature(name: string, bytes: Uint8Array): boolean {
   const header = new TextDecoder().decode(bytes.subarray(0, 4096));
   switch (name.slice(name.lastIndexOf('.')).toLowerCase()) {
-    case '.pdf': return /^%PDF-\d\.\d/u.test(header);
+    case '.pdf': return /%PDF-\d\.\d/u.test(new TextDecoder().decode(bytes.subarray(0, 1024)));
     case '.dwg': return /^AC10\d{2}/u.test(header);
     case '.dxf': return header.startsWith('AutoCAD Binary DXF\r\n\x1a\0')
       || /^(?:\s*999[ \t]*\r?\n[^\r\n]*\r?\n)*\s*0[ \t]*\r?\n[ \t]*SECTION\b/u.test(header);

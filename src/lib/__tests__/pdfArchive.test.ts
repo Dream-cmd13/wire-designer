@@ -5,6 +5,7 @@ import {
   buildArchiveFolderParts,
   buildMultipartRelatedBody,
   detectArchiveFormat,
+  detectImageMimeFromBytes,
   downloadPdfFromGDrive,
   hasOriginalFileSignature,
   hasPdfSignature,
@@ -41,6 +42,24 @@ describe('pdfArchive shared helpers', () => {
     expect(hasOriginalFileSignature('a.dwg', new TextEncoder().encode('AC1032'))).toBe(true);
     expect(hasOriginalFileSignature('a.dxf', new TextEncoder().encode('0\nSECTION\n'))).toBe(true);
     expect(hasOriginalFileSignature('a.png', new TextEncoder().encode('not-a-png'))).toBe(false);
+
+    // PDF with leading UTF-8 BOM / whitespace within first 1024 bytes (ISO 32000)
+    const bomPdf = new Uint8Array([0xef, 0xbb, 0xbf, 0x20, 0x0a, ...new TextEncoder().encode('%PDF-1.7\nbody')]);
+    expect(hasPdfSignature(bomPdf)).toBe(true);
+    expect(hasOriginalFileSignature('bom.pdf', bomPdf)).toBe(true);
+    const tooLatePdf = new Uint8Array(1050);
+    tooLatePdf.fill(0x20);
+    tooLatePdf.set(new TextEncoder().encode('%PDF-1.7'), 1030);
+    expect(hasPdfSignature(tooLatePdf)).toBe(false);
+
+    // Mismatched image extension (PNG bytes named .jpg)
+    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0]);
+    const jpgBytes = new Uint8Array([255, 216, 255, 224, 0, 16]);
+    expect(detectImageMimeFromBytes(pngBytes)).toBe('image/png');
+    expect(detectImageMimeFromBytes(jpgBytes)).toBe('image/jpeg');
+    expect(detectImageMimeFromBytes(new TextEncoder().encode('hello'))).toBeNull();
+    expect(hasOriginalFileSignature('wechat.jpg', pngBytes)).toBe(true);
+    expect(hasOriginalFileSignature('camera.png', jpgBytes)).toBe(true);
   });
 
   it('sanitizes names preserving original extensions and partitions folders using Asia/Shanghai date', () => {

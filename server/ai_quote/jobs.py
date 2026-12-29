@@ -2482,9 +2482,20 @@ class JobStore:
         if not row:
             return None
         target = self.originals / row['local_path']
-        if target.is_symlink() or not target.is_file() or target.resolve().parent != self.originals.resolve():
+        if target.is_symlink() or target.resolve().parent != self.originals.resolve():
             return None
-        return io.BytesIO(target.read_bytes()), row['original_name'], row['mime_type']
+        if target.is_file():
+            return io.BytesIO(target.read_bytes()), row['original_name'], row['mime_type']
+        if row['archive_status'] == 'archived' and row['remote_file_id']:
+            config = pdf_archive.remote_archive_config()
+            if config is not None:
+                endpoint, secret = config
+                try:
+                    remote_bytes = pdf_archive.download_archive_from_bridge(endpoint, secret, dict(row))
+                    return io.BytesIO(remote_bytes), row['original_name'], row['mime_type']
+                except Exception as error:
+                    logger.warning('PDF archive remote fetch failed (%s)', type(error).__name__)
+        return None
 
     def close(self):
         self.executor.shutdown(wait=True)

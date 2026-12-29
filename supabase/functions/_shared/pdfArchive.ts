@@ -58,7 +58,7 @@ const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const DRIVE_FILES_URL = 'https://www.googleapis.com/drive/v3/files';
 const DRIVE_UPLOAD_URL = 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name';
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
-const PDF_SIGNATURE = /^%PDF-\d\.\d/u;
+const PDF_SIGNATURE = /%PDF-\d\.\d/u;
 
 export function detectArchiveFormat(name: string): { ext: string; mimeType: string } | null {
   if (typeof name !== 'string') return null;
@@ -76,13 +76,27 @@ export function isPdfFileName(name: string): boolean {
   return typeof name === 'string' && name.trim().toLowerCase().endsWith('.pdf');
 }
 
+export function detectImageMimeFromBytes(bytes: Uint8Array): 'image/png' | 'image/jpeg' | null {
+  if ([137, 80, 78, 71, 13, 10, 26, 10].every((value, index) => bytes[index] === value)) {
+    return 'image/png';
+  }
+  if (bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) {
+    return 'image/jpeg';
+  }
+  return null;
+}
+
 export function hasOriginalFileSignature(name: string, bytes: Uint8Array): boolean {
-  if (!isSupportedArchiveFileName(name)) return false;
+  const fmt = detectArchiveFormat(name);
+  if (!fmt) return false;
+  if (fmt.ext === '.jpg' || fmt.ext === '.png') {
+    return detectImageMimeFromBytes(bytes) !== null;
+  }
   return hasQuoteFileSignature(name.trim(), bytes);
 }
 
 export function hasPdfSignature(bytes: Uint8Array): boolean {
-  return PDF_SIGNATURE.test(new TextDecoder().decode(bytes.subarray(0, 64)));
+  return PDF_SIGNATURE.test(new TextDecoder().decode(bytes.subarray(0, 1024)));
 }
 
 function splitFileExtension(fileName: string): { stem: string; ext: string } {

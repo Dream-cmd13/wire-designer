@@ -23,6 +23,7 @@ ORIGINAL_FORMATS: dict[str, tuple[str, str]] = {
     '.dxf': ('.dxf', 'application/dxf'),
 }
 CANONICAL_EXTS = {ext for ext, _ in ORIGINAL_FORMATS.values()}
+PDF_SIGNATURE_RE = re.compile(rb'%PDF-\d\.\d')
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,16 @@ def detect_original_format(filename: str | None) -> tuple[str, str] | None:
         return None
     _, ext = os.path.splitext(stripped)
     return ORIGINAL_FORMATS.get(ext.lower())
+
+
+def detect_format_from_bytes(raw: bytes) -> tuple[str, str] | None:
+    if raw[:8] == b'\x89PNG\r\n\x1a\n':
+        return ('.png', 'image/png')
+    if raw[:3] == b'\xff\xd8\xff':
+        return ('.jpg', 'image/jpeg')
+    if PDF_SIGNATURE_RE.search(raw[:1024]):
+        return ('.pdf', 'application/pdf')
+    return None
 
 
 def is_pdf_name(filename: str | None) -> bool:
@@ -83,6 +94,10 @@ def capture_originals(files) -> list[CapturedOriginal]:
         stream.seek(position)
         if not raw:
             continue
+        if canonical_ext in ('.jpg', '.png'):
+            detected = detect_format_from_bytes(raw)
+            if detected in (('.png', 'image/png'), ('.jpg', 'image/jpeg')):
+                canonical_ext, mime_type = detected
         captured.append(CapturedOriginal(
             file_index=index,
             original_name=safe_original_name(name),
@@ -140,6 +155,37 @@ def sanitize_error(error: object) -> str:
     text = re.sub(r'ya29\.[A-Za-z0-9._-]+', '[redacted]', text)
     text = re.sub(r'Bearer\s+\S+', 'Bearer [redacted]', text, flags=re.IGNORECASE)
     return text[:240]
+
+
+def remote_fetch_endpoint(upload_endpoint: str) -> str:
+    stripped = upload_endpoint.rstrip('/')
+    if stripped.endswith('/upload'):
+        return f'{stripped[:-len("/upload")]}/fetch'
+    return f'{stripped}/fetch'
+
+
+def download_archive_from_bridge(upload_endpoint: str, secret: str, row: dict) -> bytes:
+    """Download one archived original from the overseas Supabase pdf-archive/fetch Edge Function."""
+    payload: dict[str, object] = {
+        'source': row['source'],
+        'refId': row['job_id'],
+        'fileIndex': row['file_index'],
+    }
+    remote_file_id = row.get('remote_file_id')
+    if isinstance(remote_file_id, str) and remote_file_id.strip():
+        payload['externalFileId'] = remote_file_id.strip()
+    with httpx.Client(timeout=ARCHIVE_TIMEOUT_SECONDS) as client:
+        response = client.post(
+            remote_fetch_endpoint(upload_endpoint),
+            headers={'x-pdf-archive-secret': secret},
+            json=payload,
+        )
+    if response.status_code != 200:
+        raise RuntimeError(f'pdf_archive_fetch_http_{response.status_code}')
+    raw = response.content
+    if not raw:
+        raise RuntimeError('pdf_archive_fetch_empty')
+    return raw
 
 
 def upload_archive_to_bridge(endpoint: str, secret: str, row: dict, file_path: Path) -> dict:

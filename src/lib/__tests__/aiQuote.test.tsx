@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { readFileSync } from 'node:fs';
 import { afterEach, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { strToU8, zipSync } from 'fflate';
 import {
   fetchAiQuotePageBlob,
@@ -1309,7 +1309,127 @@ it('opens the shared original archives drawer, filters records and downloads an 
 
   fireEvent.click(within(drawer).getByRole('button', { name: '下载原件' }));
   await waitFor(() => expect(clicked).toEqual(['报价原图.png']));
+  await waitFor(() => expect(revokeUrl).toHaveBeenCalledWith('blob:orig-png'), { timeout: 2000 });
 
   fireEvent.keyDown(window, { key: 'Escape' });
   await waitFor(() => expect(screen.queryByRole('dialog', { name: '原件追溯记录' })).toBeNull());
+});
+
+it('keeps remote download enabled when local original is missing and archived on cloud drive', async () => {
+  const remoteOnly = {
+    id: 'c'.repeat(32),
+    source: 'ai_quote' as const,
+    jobId: 'job-1',
+    projectId: null,
+    refCode: 'PRJ-CLOUD-1',
+    fileIndex: 0,
+    originalName: '云端原图.pdf',
+    mimeType: 'application/pdf',
+    sha256: 'd'.repeat(64),
+    sizeBytes: 4096,
+    uploaderUserId: 'eng',
+    uploaderName: '张工',
+    uploaderEmail: 'eng@example.invalid',
+    uploaderRole: 'engineer',
+    submittedAt: '2026-12-23T06:00:00.000Z',
+    archiveStatus: 'archived' as const,
+    remoteFileId: 'gd-1',
+    remotePath: 'wire-harness-pdf-archive/2026/12/cloud.pdf',
+    archivedAt: '2026-12-23T06:01:00.000Z',
+    attempts: 1,
+    lastError: null,
+    hasLocalOriginal: false,
+  };
+  const missingLocal = {
+    ...remoteOnly,
+    id: 'e'.repeat(32),
+    originalName: '缺失原图.pdf',
+    archiveStatus: 'pending' as const,
+    remoteFileId: null,
+    remotePath: null,
+    archivedAt: null,
+  };
+  mockApi((query) => {
+    switch (query.get('action')) {
+      case 'list': return Response.json({ jobs: [completed()] });
+      case 'get': return Response.json(completed());
+      case 'list-pdf-archives': return Response.json({ archives: [remoteOnly, missingLocal] });
+      default: throw new Error(`unexpected action: ${query.get('action')}`);
+    }
+  });
+
+  render(<AiQuotePage userId="eng" userRole="engineer" />);
+  fireEvent.click(await screen.findByRole('button', { name: '原件追溯' }));
+  const drawer = await screen.findByRole('dialog', { name: '原件追溯记录' });
+  expect(await within(drawer).findByText('云端原图.pdf')).toBeTruthy();
+
+  const items = within(drawer).getAllByRole('listitem');
+  const cloudCard = within(items[0]);
+  expect(cloudCard.getByText('本地原件缺失，点击下载将从云盘拉取。')).toBeTruthy();
+  expect(cloudCard.getByRole<HTMLButtonElement>('button', { name: '下载原件' }).disabled).toBe(false);
+
+  const missingCard = within(items[1]);
+  expect(missingCard.getByText('本地原件文件缺失。')).toBeTruthy();
+  expect(missingCard.getByRole<HTMLButtonElement>('button', { name: '下载原件' }).disabled).toBe(true);
+});
+
+it('auto-refreshes archive list 2.5s after admin retries archival', async () => {
+  const pendingArchive = {
+    id: 'f'.repeat(32),
+    source: 'ai_quote' as const,
+    jobId: 'job-1',
+    projectId: null,
+    refCode: 'PRJ-RETRY-1',
+    fileIndex: 0,
+    originalName: '待重试.pdf',
+    mimeType: 'application/pdf',
+    sha256: '1'.repeat(64),
+    sizeBytes: 1024,
+    uploaderUserId: 'eng',
+    uploaderName: '张工',
+    uploaderEmail: 'eng@example.invalid',
+    uploaderRole: 'engineer',
+    submittedAt: '2026-12-23T06:00:00.000Z',
+    archiveStatus: 'pending' as const,
+    remoteFileId: null,
+    remotePath: null,
+    archivedAt: null,
+    attempts: 1,
+    lastError: 'timeout',
+    hasLocalOriginal: true,
+  };
+  let listCount = 0;
+  mockApi((query) => {
+    switch (query.get('action')) {
+      case 'list': return Response.json({ jobs: [completed()] });
+      case 'get': return Response.json(completed());
+      case 'list-pdf-archives':
+        listCount += 1;
+        return Response.json({ archives: [listCount >= 3 ? { ...pendingArchive, archiveStatus: 'archived' as const, lastError: null, remoteFileId: 'gd-2' } : pendingArchive] });
+      case 'retry-pdf-archives':
+        return Response.json({ queued: 1 });
+      default: throw new Error(`unexpected action: ${query.get('action')}`);
+    }
+  });
+
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    render(<AiQuotePage userId="eng" userRole="admin" />);
+    fireEvent.click(await screen.findByRole('button', { name: '原件追溯' }));
+    const drawer = await screen.findByRole('dialog', { name: '原件追溯记录' });
+    expect(await within(drawer).findByText('待重试.pdf')).toBeTruthy();
+    expect(listCount).toBe(1);
+
+    fireEvent.click(within(drawer).getByRole('button', { name: '重试归档' }));
+    expect(await within(drawer).findByText('已提交 1 条原件归档补传任务，后台同步中，稍后自动刷新…')).toBeTruthy();
+    await waitFor(() => expect(listCount).toBe(2));
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2500);
+    });
+    await waitFor(() => expect(listCount).toBe(3));
+    expect(await within(within(drawer).getByRole('listitem')).findByText('已归档')).toBeTruthy();
+  } finally {
+    vi.useRealTimers();
+  }
 });

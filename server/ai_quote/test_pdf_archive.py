@@ -56,11 +56,13 @@ class PdfArchiveTest(TestCase):
         self.enterContext(patch('httpx.Client', side_effect=lambda **kwargs: real_client(
             transport=httpx.MockTransport(self.mock_http), **kwargs)))
         self.bridge_calls = []
+        self.fetch_calls = []
         self.bridge_response = lambda request: httpx.Response(200, json={
             'archived': True,
             'externalFileId': 'gdrive-file-1',
             'externalPath': 'wire-harness-pdf-archive/2026/12/sample.pdf',
         })
+        self.fetch_response = lambda request: httpx.Response(404)
 
     def mock_http(self, request):
         if request.url.path == '/auth/v1/user':
@@ -77,6 +79,9 @@ class PdfArchiveTest(TestCase):
         if request.url.path == '/functions/v1/pdf-archive/upload':
             self.bridge_calls.append(request)
             return self.bridge_response(request)
+        if request.url.path == '/functions/v1/pdf-archive/fetch':
+            self.fetch_calls.append(request)
+            return self.fetch_response(request)
         return httpx.Response(404)
 
     def _drain_archive_executor(self):
@@ -412,3 +417,102 @@ class PdfArchiveTest(TestCase):
         )
         self.assertEqual(uploads[1].stream.tell(), 0)
         self.assertEqual(uploads[1].stream.read(), raw_pdf)
+
+    def test_mismatched_png_extension_is_normalized_locally_and_for_bridge_upload(self):
+        png_bytes = make_image_bytes('PNG', (10, 120, 220))
+        digest = hashlib.sha256(png_bytes).hexdigest()
+        with patch.dict(os.environ, {'PDF_ARCHIVE_SECRET': 'bridge-secret-123'}):
+            with patch.object(self.store, 'run', return_value=None):
+                res = self.client.post(
+                    '/api/ai-quote',
+                    headers={'Authorization': 'Bearer eng-1'},
+                    data={
+                        'drawings': (io.BytesIO(png_bytes), '微信截图.jpg'),
+                        'modelKey': 'gpt',
+                        'quantity': '1',
+                        'mode': 'bom',
+                    },
+                    content_type='multipart/form-data',
+                )
+                self.assertEqual(res.status_code, 202, res.get_json())
+                self._drain_job_executor()
+            self._drain_archive_executor()
+
+        stored = self.directory / 'originals' / f'{digest}.png'
+        self.assertTrue(stored.is_file())
+        self.assertEqual(stored.read_bytes(), png_bytes)
+        self.assertFalse((self.directory / 'originals' / f'{digest}.jpg').exists())
+
+        items = self.store.list_pdf_archives('eng-1')
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]['originalName'], '微信截图.jpg')
+        self.assertEqual(items[0]['mimeType'], 'image/png')
+
+        self.assertEqual(len(self.bridge_calls), 1)
+        body_text = self.bridge_calls[0].content.decode('utf-8', errors='ignore')
+        self.assertIn('"mimeType": "image/png"', body_text)
+
+    def test_detects_and_captures_pdf_with_leading_bom_and_whitespace(self):
+        class FakeUpload:
+            def __init__(self, name, content):
+                self.filename = name
+                self.stream = io.BytesIO(content)
+
+        raw_pdf = b'\xef\xbb\xbf   \r\n' + make_pdf('BOM Header')
+        self.assertEqual(pdf_archive.detect_format_from_bytes(raw_pdf), ('.pdf', 'application/pdf'))
+        captured = pdf_archive.capture_originals([FakeUpload('bom.pdf', raw_pdf)])
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0].ext, '.pdf')
+        self.assertEqual(captured[0].mime_type, 'application/pdf')
+        self.assertEqual(captured[0].data, raw_pdf)
+
+    def test_download_original_falls_back_to_remote_fetch_when_local_file_missing(self):
+        raw_pdf = make_pdf('Remote Fallback')
+        digest = hashlib.sha256(raw_pdf).hexdigest()
+        self.fetch_response = lambda request: httpx.Response(
+            200,
+            headers={'Content-Type': 'application/pdf'},
+            content=raw_pdf,
+        )
+        with patch.dict(os.environ, {'PDF_ARCHIVE_SECRET': 'bridge-secret-123'}):
+            with patch.object(self.store, 'run', return_value=None):
+                res = self.client.post(
+                    '/api/ai-quote',
+                    headers={'Authorization': 'Bearer eng-1'},
+                    data={
+                        'drawings': (io.BytesIO(raw_pdf), 'remote.pdf'),
+                        'modelKey': 'gpt',
+                        'quantity': '1',
+                        'mode': 'bom',
+                    },
+                    content_type='multipart/form-data',
+                )
+                self.assertEqual(res.status_code, 202, res.get_json())
+                self._drain_job_executor()
+            self._drain_archive_executor()
+
+            local_file = self.directory / 'originals' / f'{digest}.pdf'
+            self.assertTrue(local_file.is_file())
+            local_file.unlink()
+            self.assertFalse(local_file.exists())
+
+            item = self.store.list_pdf_archives('eng-1')[0]
+            self.assertFalse(item['hasLocalOriginal'])
+            self.assertEqual(item['archiveStatus'], 'archived')
+
+            dl = self.client.post(
+                '/api/ai-quote',
+                headers={'Authorization': 'Bearer eng-1'},
+                json={'action': 'download-original', 'archiveId': item['id']},
+            )
+            self.assertEqual(dl.status_code, 200)
+            self.assertEqual(dl.mimetype, 'application/pdf')
+            self.assertEqual(dl.data, raw_pdf)
+
+        self.assertEqual(len(self.fetch_calls), 1)
+        self.assertEqual(self.fetch_calls[0].headers['x-pdf-archive-secret'], 'bridge-secret-123')
+        fetch_payload = json.loads(self.fetch_calls[0].content.decode('utf-8'))
+        self.assertEqual(fetch_payload['source'], 'ai_quote')
+        self.assertEqual(fetch_payload['refId'], item['jobId'])
+        self.assertEqual(fetch_payload['fileIndex'], 0)
+        self.assertEqual(fetch_payload['externalFileId'], 'gdrive-file-1')
