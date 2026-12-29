@@ -132,7 +132,7 @@ location = /api/internal/bom {
 
    建议用 systemd 托管，配置 `Restart=on-failure`、`NoNewPrivileges=true`、`PrivateTmp=true`、`ProtectSystem=strict`、`StateDirectory=wire-harness-ai-quote`、`StateDirectoryMode=0700`、`MemoryMax` 和 `TimeoutStopSec`。每个数据目录由一个服务进程使用，进程内部使用线程池。首次打开任务存储时会把上次进程残留的排队或运行任务标为失败，并保留已完成的结果。需要 Python 3.11+、SQLite 3.35+ 和仓库内 `.agents/skills/harness-bom-quote` 完整目录。若云服务器与前端不在同一主机，代理应通过受保护的内网连接到服务。
 
-4. systemd `EnvironmentFile` 保留在仓库之外（`root:root`、`chmod 600`），只定义：
+4. 服务端环境文件保留在仓库之外（由 systemd 直接 `EnvironmentFile=` 加载时可用 `root:root`、`chmod 600`；若由非 root 运行用户的独立启动器读取，则须设为 `root:<服务运行组>`、`chmod 640`，避免 `sed -i` / `chmod 600` 导致运行用户报 `PermissionError`），只定义：
 
    ```dotenv
    AI_QUOTE_GEMINI_ENDPOINT=https://relay.example.invalid/v1/messages
@@ -151,8 +151,8 @@ location = /api/internal/bom {
    AI_QUOTE_SEARCH_API_KEY=搜索服务业务密钥
    # AI_QUOTE_SEARCH_ENDPOINT=https://google.serper.dev/search
    # 可选：全格式原件远端归档桥接（同步至海外 Supabase pdf-archive Edge Function / Google Drive）
-   # PDF_ARCHIVE_SECRET=与 Edge Function 一致的归档密钥
-   # PDF_ARCHIVE_ENDPOINT=https://项目.supabase.co/functions/v1/pdf-archive/upload
+   # PDF_ARCHIVE_SECRET=与 Edge Function 一致的归档密钥（通过请求头 x-pdf-archive-secret 鉴权）
+   # PDF_ARCHIVE_ENDPOINT=https://项目.supabase.co/functions/v1/pdf-archive/upload（留空时自动由 SUPABASE_URL 派生）
    ```
 
    示例地址不可用，请替换为已确认的服务地址。旧版 `OPENAI_API_KEY` 和 `AI_QUOTE_MODEL` 不再用于报价。严禁将凭据写入仓库、Vite 环境变量、systemd unit 文本、客户端代码或日志。运行身份**不能**读取 Supabase `service_role` / secret key，也不能更改 RLS。若线上通过独立启动器白名单加载环境文件，新增环境变量（如 `AI_QUOTE_DATA_DIR`、`AI_QUOTE_SEARCH_*`、`PDF_ARCHIVE_SECRET`、`PDF_ARCHIVE_ENDPOINT`）时须同步更新启动器的变量白名单并重启服务，否则会被静默过滤；若部署门禁校验主 unit 哈希并禁止 systemd `DropInPaths`，则必须通过环境文件加启动器白名单注入，不要新增 `.service.d/` drop-in。

@@ -1,3 +1,9 @@
+## 全格式原件归档与追溯索引（2026-12-23）
+
+现有库执行 [`supabase/updates/20261223_pdf_archives.sql`](../updates/20261223_pdf_archives.sql)，并同步部署 `quote-request` 与 `pdf-archive` 两个 Edge Functions（`--no-verify-jwt`，函数内部自行校验转发密钥、归档密钥或用户 JWT）、前端与 AI 拆图 Python 后端。迁移在事务内幂等创建 `public.pdf_archives`（支持 `PDF / JPG / PNG / DWG / DXF` 全格式原件元数据、内容哈希去重、提交人/时间追溯与 `attempts` 重试计数）、为 `public.quote_requests` 安装提交后自动登记触发器 `quote_requests_register_pdf_archives`，并幂等回填已提交的历史公开询价原件记录，完整保留全部既有表与 Storage 对象。
+
+执行前备份：`select count(*)::int from public.quote_requests where submitted_at is not null;` 及 Storage 对象清单；执行后核对 `public.pdf_archives` 列数（28 列）、触发器存在且历史已提交询价原件已正确登记，重复执行一次确认幂等。如需开启自动异地备份至 Google Drive，按 [公开线束询价上线与运维](../../docs/quote-requests.md) 在 Edge Function Secrets 配置 `PDF_ARCHIVE_SECRET` 与 `GDRIVE_*` 凭据，并调用 `/functions/v1/pdf-archive/backfill` 补传历史 `pending` 记录。回退方案：回退前端与 Edge Functions，保留 `public.pdf_archives` 表及已归档原件，不删表不清库。
+
 ## 后道人工新五档升级至 20 米（2026-12-24）
 
 现有库执行 [`supabase/updates/20261224_finishing_labor_rates_20m.sql`](../updates/20261224_finishing_labor_rates_20m.sql)，并同步构建部署 `quote` Edge Function（`npm run quote:build` + `supabase functions deploy quote`）、前端与 AI 拆图 Python 后端；全新库直接使用已更新的 `10_schema/07_pricing_permissions.sql`。迁移在事务内更新 `public.save_pricing_settings` 的档位校验为 `['1000','5000','10000','15000','20000']`（保留现有 8 项 `laborRates` 校验、权限、版本冲突与审计），并幂等地将 `public.pricing_settings.settings.finishingLaborRates`（`id = 1`）替换为新五档（`1000/5000/10000/15000/20000 mm`），完整保留 `laborRates`、四项费率及全部业务表数据；重复执行不会重复递增 `version`，也不会覆盖工程师后续编辑的新五档价格。
@@ -147,7 +153,8 @@ values ('替换为准确的管理员账号UUID'::uuid, 'admin');
 10. `supabase/updates/20261202_import_m8_m12_connectors.sql`、`20261202_dedupe_connector_prices.sql`（增量导入 318 款 M8/M12 连接器及采购价并去重，保留既有 12 款及原价）
 11. `supabase/updates/20261208_import_dp_ds_df_lp_connectors.sql`（增量导入 438 款 DP/DS/DF/LP 焊线电缆端连接器及采购价，保留既有 330 款及原价）
 12. `supabase/updates/202612081400_clean_and_complete_dp_ds_df_lp_connectors.sql`（清理半成品 `dp2110-s7-zt`，补全 DS/DF 屏蔽属性，并补导剩余 694 款合规 DP/DS/DF/LP 连接器）
-13. `supabase/updates/20261224_finishing_labor_rates_20m.sql`（后道人工升级为新五档 `1000/5000/10000/15000/20000 mm`，配套重建部署 `quote` 函数、前端与 AI 拆图后端）
+13. `supabase/updates/20261223_pdf_archives.sql`（创建全格式原件归档索引表 `public.pdf_archives`、公开询价自动登记触发器及历史回填，配套部署 `quote-request`、`pdf-archive` 函数及前后端）
+14. `supabase/updates/20261224_finishing_labor_rates_20m.sql`（后道人工升级为新五档 `1000/5000/10000/15000/20000 mm`，配套重建部署 `quote` 函数、前端与 AI 拆图后端）
 
 执行前备份相关表并记录行数/哈希；执行后核对既有数据未变；回退与验证细节见 [数据保留升级说明](../../docs/data-preserving-upgrades.md)。
 

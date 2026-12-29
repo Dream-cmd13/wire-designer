@@ -54,6 +54,9 @@ npm run deploy:publish -- $releaseId --verify-only
 - **宿主机环境与 AI 服务变量排查备注（2026-12-16 更新）**：
   - 生产宿主机为 **CentOS 7（`systemd 219`，系统自带 `python3` 为 Python 3.6.8）**，给宿主机编写排查命令时禁止使用 `systemctl show --value`（改用 `systemctl show <unit> -p <属性> | cut -d= -f2`），宿主机侧诊断脚本须兼容 Python 3.6 语法（不使用 `:=` 等 3.8+ 特性）；
   - AI 拆图服务运行在独立 Python 3.12 运行时中，并由启动器按环境变量白名单加载 `/etc/ai-drawing-quote/env`（因此业务变量不会直接出现在 `/proc/<PID>/environ`）；后续若新增环境变量，须同时写入环境文件与启动器白名单并重启服务（`AI_QUOTE_SEARCH_PROVIDER` / `AI_QUOTE_SEARCH_API_KEY` / `AI_QUOTE_SEARCH_ENDPOINT` 已于 2026-12-16 加入白名单并验证通过）。
+- **全格式原件留存归档与 Google Drive 异地备份上线记录（2026-12-23 / 2026-12-29）**：
+  - 已完成提交 `dev@6cc3fa3` 的全链路部署：Supabase 执行 `supabase/updates/20261223_pdf_archives.sql`、部署 `quote-request`（v5）与 `pdf-archive`（v1）Edge Functions 并配置 `PDF_ARCHIVE_SECRET` + `GDRIVE_*` OAuth Secrets，线上前端与 AI 拆图后端均更新至 `6cc3fa3` 并通过 `ApiCheck`（`verified=api`）、`WebCheck`（`verified=web`）及 `backfill` 实测（历史 `.pdf` 与 `.dwg` 询价原件已成功归档至 Google Drive `wire-harness-pdf-archive/2026/11/`）。
+  - **环境文件权限与白名单硬红线**：宿主机 `/etc/ai-drawing-quote/env` 由 `ai-drawing-quote.service` 的非 root 运行用户（`aiq-runtime`）经启动器读取，必须保持 **`root:aiq-runtime`、`0640`** 权限——修改该文件时若使用 `sed -i` 或 `chmod 600` 导致属主/权限变为 `root:root 600`，服务重启会直接报 `PermissionError: '/etc/ai-drawing-quote/env'`。`PDF_ARCHIVE_SECRET` 与 `PDF_ARCHIVE_ENDPOINT` 已于 2026-12-29 加入 `/opt/ai-drawing-quote/launch.py` 的 `ALLOWED_ENV` 白名单并验证通过；严禁新增 `/etc/systemd/system/ai-drawing-quote.service.d/` drop-in（会破坏 `UNIT_HASH` 与空 `DropInPaths` 门禁）。
 
 ## 旧服务器历史连接配置（2026-12-15 迁站前归档，已停用远端发布）
 

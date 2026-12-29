@@ -17,6 +17,21 @@
 - 生产清理由 `designer-quote-request.timer` 每 15 分钟执行。使用 `systemctl status designer-quote-request.timer` 和 `journalctl -u designer-quote-request.service` 查看清理结果及错误告警。告警统计最近 15 分钟的 HTTP 429 和 5xx，访问统计只含时间和状态码。生产的转发及清理凭据分别由 Edge Secrets 和服务器受限配置保护。
 - 本地连接测试项目时，在 `.env.local` 配置该测试项目的 `VITE_SUPABASE_URL` 和 `QUOTE_REQUEST_FORWARD_SECRET`。Vite 只在服务端向函数添加转发密钥。
 
+## 全格式原件归档与 Google Drive 异地备份（可选）
+
+- 公开询价提交完成后，数据库触发器 `quote_requests_register_pdf_archives` 会原子登记所有受支持格式原件（`PDF / JPG / PNG / DWG / DXF`）到 `public.pdf_archives`（含提交人姓名/公司/邮箱/电话、提交时间、SHA-256 与文件大小），`quote-request` 函数通过后台异步任务推送至 Google Drive；未配置 Google Drive 凭据时不影响接单，记录保持 `pending` 待后续补传。
+- **配套迁移与函数**：执行 `supabase/updates/20261223_pdf_archives.sql`，并部署 `quote-request` 与 `pdf-archive` 两个 Edge Functions（`--no-verify-jwt`）。`pdf-archive` 提供四个 `POST` 动作：
+  - `/upload`、`/mirror-quote`、`/backfill`：需携带请求头 `x-pdf-archive-secret`（与 Edge Secret `PDF_ARCHIVE_SECRET` 一致），用于接收 AI 拆图后端推送或补传历史 `pending`/`failed` 询价原件。
+  - `/download`：需登录用户 Bearer 令牌（管理员/接单人或原件上传本人可下载）。
+- **Google Drive OAuth 2.0 Secrets 配置**（在 Supabase Dashboard → Edge Functions → Secrets 或通过 `supabase secrets set --env-file` 写入，避免 Windows PowerShell 行内特殊字符转义损坏）：
+  - `PDF_ARCHIVE_SECRET`：64 位随机十六进制共享密钥（与 AI 拆图后端环境文件保持一致）。
+  - `GDRIVE_CLIENT_ID`、`GDRIVE_CLIENT_SECRET`、`GDRIVE_REFRESH_TOKEN`：个人 Gmail 账号请使用 Google Cloud **Google Auth Platform** 的 **Web application** OAuth 客户端（不要使用 Service Account——独立服务账号对个人 My Drive 配额为 0 GB，会报 `storageQuotaExceeded`）。
+  - **关键避坑**：
+    1. 必须在 Google Auth Platform → **Branding** 补齐应用主页与隐私链接并添加主域名，再在 **Audience** 点击 **Publish App** 将状态从 `Testing` 切为 `In production`（个人/小团队自用无需提交官方审核），**之后再**通过 [OAuth 2.0 Playground](https://developers.google.com/oauthplayground/) 换取 `Refresh token`，否则测试态令牌 7 天必过期（`invalid_grant`）。
+    2. 在 OAuth Playground 务必点击右上角齿轮勾选 **Use your own OAuth credentials** 并填入自己的 Client ID/Secret（重定向 URI 填 `https://developers.google.com/oauthplayground`），否则拿到的是 24 小时临时令牌。
+    3. 推荐使用最小权限 Scope `https://www.googleapis.com/auth/drive.file`，此时**不要设置 `GDRIVE_ROOT_FOLDER_ID`**，程序会自动在网盘根目录创建 `wire-harness-pdf-archive/<年>/<月>/`；`drive.file` 无法访问用户手工创建的既有目录（会报 `404`）。
+- **历史补传验证**：配置完 Secrets 后，携带 `x-pdf-archive-secret` 向 `https://<项目ref>.supabase.co/functions/v1/pdf-archive/backfill` 发送 `POST {"limit":10}`，即可补传历史 `pending` 公开询价原件并核验 Google Drive 落盘。
+
 ## 回退
 
 出现问题时先撤回前端入口并停用独立 `quote-request` 函数的公开入口，保留询价表、私有桶和已提交资料。恢复时复用原数据，核对后台队列与附件对应关系；不删表、不清库。尚未上线时不需要向生产发送测试询价。
