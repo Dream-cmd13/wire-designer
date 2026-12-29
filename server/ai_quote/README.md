@@ -44,56 +44,57 @@
 
 ## 内部纯 BOM 联动 API
 
-业务后端使用无查询参数的 `POST /api/internal/bom`。每次发送 `X-Internal-Token`，值与服务端 `AI_QUOTE_INTERNAL_TOKEN` 一致。服务端配置去除首尾空白后须为至少 16 个可见、非空白的 ASCII 字符。可选 `X-Caller-Id` 默认 `crm-ai`，允许 1 至 64 个 ASCII 字母、数字、下划线、点或连字符。任务和项目按调用方 ID 隔离，调用方后端应固定使用自己的 ID。该接口使用服务端令牌，处理过程无需 Supabase、采购价格、行情或 Excel。
+业务后端使用无查询参数的 `POST /api/internal/bom`（完整对接指南与 `crm-ai` 落地方案见 [`docs/crm-ai-bom-integration.md`](../../docs/crm-ai-bom-integration.md)）。每次发送 `X-Internal-Token`，值与服务端 `AI_QUOTE_INTERNAL_TOKEN` 一致。服务端配置去除首尾空白后须为至少 16 个可见、非空白的 ASCII 字符。可选 `X-Caller-Id` 默认 `crm-ai`，允许 1 至 64 个 ASCII 字母、数字、下划线、点或连字符。任务和项目按调用方 ID 隔离（`internal:<caller_id>`），调用方后端应固定使用自己的 ID，且内部调用方任务与项目**永久不自动裁剪**。该接口使用服务端令牌，处理过程无需 Supabase、采购价格、行情或 Excel；但上传的原始图纸仍会按全格式原件留存策略持久化至 `originals/`（`source = "internal_bom"`），且不随 `delete-job` / `delete-project` 删除。
 
 ### 单图
 
-用 `multipart/form-data` 上传 `drawings`（同名字段可重复，支持 PDF / JPG / PNG，1 至 5 份文件、合计最多 20 MiB 和 6 页）。可提供 `notes`（最多 2000 字）及以下选项。提交返回 `202` 和任务详情，从响应的 `id` 获取后续操作所需的 `jobId`。
+用 `multipart/form-data` 上传 `drawings`（同名字段可重复，支持 PDF / JPG / PNG，1 至 5 份文件、合计最多 20 MiB 和 6 页）。可提供 `notes`（最多 2000 字）、`externalProjectNo`（1～100 字符，无控制字符）、`bypassCache`（`"true"` / `"false"`，默认 `"false"`）及以下选项。提交返回 `202` 和任务详情，从响应的 `id` 获取后续操作所需的 `jobId`。
 
 | 字段 | 允许值与默认行为 |
 | --- | --- |
 | `modelKey` | 默认 `auto`，优先 GPT，未配置时使用 Gemini；也可指定 `gemini` 或 `gpt`。 |
-| `analysisDepth` | 默认 `deep`，先拆图再做独立视觉复核；`fast` 仅拆图。 |
+| `analysisDepth` | 默认 `smart`（初版拆图 + 本地规则核验，按风险动态决定是否触发反方复核）；`deep` 强制视觉复核；`fast` 仅拆图。 |
 | `criticModelKey` | 默认 `auto`，默认与主渠道相同（即 GPT 主提 + GPT 独立反方复核）；也可指定 `same`、`gemini` 或 `gpt`（选 Gemini 复核时推理强度上限为 `medium`）。 |
 | `reasoningEffort` | 默认 `high`，支持 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。 |
 
-后续操作使用 `Content-Type: application/json`。
+后续操作使用 `Content-Type: application/json`（严禁携带未知字段）。
 
 | JSON 请求 | 响应 |
 | --- | --- |
-| `{"action":"list-jobs","limit":20,"externalProjectNo":"..."}` | `{"jobs":[...]}`（支持按 `externalProjectNo` 精确筛选） |
-| `{"action":"get-job","jobId":"..."}` | 任务详情，包含实际模型和复核渠道、状态、阶段、错误、`externalProjectNo` 及 `result`。 |
-| `{"action":"get-page","jobId":"...","pageIndex":0}` | 单图或子图渲染图页 PNG（`image/png`）。 |
+| `{"action":"list-jobs","limit":20,"externalProjectNo":"..."}` | `{"jobs":[...]}`（支持按 `externalProjectNo` 精确筛选；传入空串返 `400`） |
+| `{"action":"get-job","jobId":"..."}` | 独立单图任务详情（不可查项目子图，子图须走 `get-project`），包含实际模型和复核渠道、状态、阶段、错误、`externalProjectNo` 及 `result`。 |
+| `{"action":"get-page","jobId":"...","pageIndex":0}` | 单图或子图渲染图页 PNG（`image/png`；单图解析中尚无图页时返回 `409`）。 |
 | `{"action":"list-revisions","jobId":"..."}` | 单图或子图修订前快照历史（`v0..vN-1`）与 `currentRevision`（满足纯 BOM 校验）。 |
+| `{"action":"revise-job","jobId":"...","expectedRevision":0,...}` | 提交修订后的纯 BOM 内容（单图省略 `projectId`，子图必填 `projectId`），重跑本地规则并失效缓存；单图返回任务详情，子图返回更新后的项目详情。 |
 | `{"action":"cancel-job","jobId":"..."}` | 更新后的任务详情。 |
-| `{"action":"delete-job","jobId":"..."}` | `{"deleted":true}`，同时清理 `pages/<job_id>/` 与修订快照。请先取消或等待活动任务结束。 |
+| `{"action":"delete-job","jobId":"..."}` | `{"deleted":true}`，同时清理 `pages/<job_id>/`、缓存与修订快照（保留 `originals/` 原件）。请先取消或等待活动任务结束。 |
 
-任务状态包括 `queued`、`running`、`completed`、`failed` 和 `cancelled`。完成时读取 `result.bomItems`、`techRequirements`、`questions`、`auditFindings`、`manualReview` 和 `audit`。物料包含规格、单位、净用量、含余量用量和来源。复核出现可降级错误时，`audit.status` 为 `failed`，仍返回初版 BOM。时间为 UTC ISO 8601。
+任务状态包括 `queued`、`running`、`completed`、`failed` 和 `cancelled`。完成时读取 `result.bomItems`、`techRequirements`、`questions`、`auditFindings`、`manualReview`、`routing` 和 `audit`。物料包含规格、单位、净用量、含余量用量和来源。复核出现可降级错误时，`audit.status` 为 `failed`，仍返回初版 BOM。时间为 UTC ISO 8601。
 
 ### 整套项目
 
-1. 用 JSON 创建项目，示例为 `{"action":"create-project","name":"控制柜线束","quantityMode":"set","setQuantity":10}`。项目可带 `notes` 和单图表格中的四个模型选项。创建返回 `201` 和项目详情，使用其中的 `id` 作为 `projectId`。
-2. 对 1 至 30 张子图分别发送 multipart。每次附 `projectId` 和该张子图的 `drawings`，可带 `partNo`、`title`、`notes`、`qtyPerSet`（默认 1）、`quantity`（默认 100）、`included`（默认 `true`）。省略 `itemOrder` 时按上传顺序递增。可指定 `clientItemId` 作为项目内的幂等 ID，省略时由服务端生成。新上传返回 `201`，使用同一 ID 重复上传返回 `200` 和已有子图。
+1. 用 JSON 创建项目，示例为 `{"action":"create-project","name":"控制柜线束","quantityMode":"set","setQuantity":10,"externalProjectNo":"XM261222A3F2"}`。项目可带 `notes`、`externalProjectNo` 和单图表格中的四个模型选项。创建返回 `201` 和项目详情，使用其中的 `id` 作为 `projectId`。
+2. 对 1 至 30 张子图分别发送 multipart。每次附 `projectId` 和该张子图的 `drawings`，可带 `partNo`、`title`、`notes`、`qtyPerSet`（默认 1）、`quantity`（默认 100）、`included`（默认 `true`），子图自动继承父项目 `externalProjectNo`（表单不可重复传该字段）。省略 `itemOrder` 时按上传顺序递增。可指定 `clientItemId` 作为项目内的幂等 ID，省略时由服务端生成。新上传返回 `201`，使用同一 ID 重复上传返回 `200` 和已有子图。
 3. 发送 `start-project` 后用 `get-project` 轮询。项目并发拆图、复核并生成汇总，最终状态包括 `completed`、`partial_failed`、`failed`，取消后为 `cancelled`。完成的子图可在部分失败时继续用于汇总，失败子图可重试。
 
 | JSON 请求 | 响应 |
 | --- | --- |
-| `{"action":"list-projects","limit":20,"externalProjectNo":"..."}` | `{"projects":[...]}`（支持按 `externalProjectNo` 精确筛选） |
+| `{"action":"list-projects","limit":20,"externalProjectNo":"..."}` | `{"projects":[...]}`（支持按 `externalProjectNo` 精确筛选；传入空串返 `400`） |
 | `{"action":"get-project","projectId":"..."}` | 项目详情、状态、子图和汇总。 |
-| `{"action":"remove-project-item","projectId":"...","jobId":"..."}` | 更新后的项目信息。 |
-| `{"action":"start-project","projectId":"..."}` | `202` 和项目详情。 |
-| `{"action":"retry-project-item","projectId":"...","jobId":"..."}` | `202`，重跑指定失败子图。 |
-| `{"action":"retry-project-failed","projectId":"..."}` | `202`，重跑全部失败子图。 |
+| `{"action":"remove-project-item","projectId":"...","jobId":"..."}` | 更新后的项目信息（仅草稿状态可移除）。 |
+| `{"action":"start-project","projectId":"..."}` | `202` 和项目详情（可选 `reasoningEffort`、`bypassCache`）。 |
+| `{"action":"retry-project-item","projectId":"...","jobId":"..."}` | `202`，重跑指定失败/已取消子图（自动跳过缓存；若显式传 `bypassCache: false` 返回 `400`）。 |
+| `{"action":"retry-project-failed","projectId":"..."}` | `202`，重跑全部失败/已取消子图（自动跳过缓存；若显式传 `bypassCache: false` 返回 `400`）。 |
 | `{"action":"cancel-project","projectId":"..."}` | 更新后的项目详情。 |
-| `{"action":"delete-project","projectId":"..."}` | `{"deleted":true}`，同时清理子图图页。 |
+| `{"action":"delete-project","projectId":"..."}` | `{"deleted":true}`，同时清理子图图页、缓存与修订快照（保留 `originals/` 原件）。 |
 
 启动和重试时可提供 `reasoningEffort`。项目详情在 `items` 返回子图，并在 `aggregatedBom` 及 `summary.aggregatedBom` 提供汇总物料。汇总按规范化规格、单位和客供标记合并，仅计入 `included=true` 且已完成的子图。被排除的子图仍可在 `items` 查看。`set` 模式以 `qtyPerSet` 计算单套 `setNetQty`、`setCutQty`，乘 `setQuantity` 得 `orderNetQty`、`orderCutQty`。`independent` 模式以各子图的 `quantity` 计算订单量，单套数量字段为 `null`。每行包含物料编码、分组键、子图和料号列表以及 `breakdown` 用量明细。汇总还包含工程疑点、复核发现和总体结论。
 
 ### 服务端配置
 
-在服务端私有环境文件配置 `AI_QUOTE_INTERNAL_TOKEN`。可选 `AI_QUOTE_INTERNAL_MAX_ACTIVE_JOBS` 默认 4，控制内部活动工作负载，并与工程师报价配额分别计数。两个通道共享执行线程池。SQLite 在既有任务和项目表增量加入 `job_kind`，历史报价沿用 `quote` 类型；内部任务使用 `bom`。进程重启时，遗留的排队或运行记录会标为失败，保留已有结果，项目可重试失败子图。
+在服务端私有环境文件配置 `AI_QUOTE_INTERNAL_TOKEN`。可选 `AI_QUOTE_INTERNAL_MAX_ACTIVE_JOBS` 默认 4，控制内部活动工作负载，并与工程师报价配额分别计数；可选 `AI_QUOTE_BOM_CACHE_CALLERS`（逗号分隔调用方 ID，如 `crm-ai`）为指定内部调用方启用纯 BOM 结果缓存。两个通道共享执行线程池。SQLite 在既有任务和项目表增量加入 `job_kind`，历史报价沿用 `quote` 类型；内部任务使用 `bom`。进程重启时，遗留的排队或运行记录会标为失败，保留已有结果，项目可重试失败子图。
 
-配置缺失或主模型渠道不可用返回 `503`，令牌缺失或不匹配返回 `401`，非法调用方 ID、查询参数或请求字段返回 `400`。找不到当前调用方的任务或项目返回 `404`，状态冲突返回 `409`，请求体超限返回 `413`，无法渲染的图纸返回 `422`，配额不足返回 `429`。响应禁用缓存。独立启动器使用环境变量白名单时，应将上述两个新变量加入白名单。
+配置缺失或主模型渠道不可用返回 `503`，令牌缺失或不匹配返回 `401`，非法调用方 ID、查询参数或请求字段返回 `400`。找不到当前调用方的任务或项目返回 `404`，状态冲突返回 `409`，请求体超限返回 `413`，无法渲染的图纸返回 `422`，配额不足返回 `429`。响应禁用缓存。独立启动器使用环境变量白名单时，应将上述三个变量（`AI_QUOTE_INTERNAL_TOKEN`、`AI_QUOTE_INTERNAL_MAX_ACTIVE_JOBS`、`AI_QUOTE_BOM_CACHE_CALLERS`）加入白名单。
 
 Nginx 可在给业务后端使用的 HTTPS 站点添加精确路由。网络访问范围按部署环境限制。
 
